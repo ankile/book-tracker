@@ -14,6 +14,10 @@ export const LAUNCH_TAKEOVER_MS = 15_000;
 // Set in sessionStorage once a launch has handed over, so a reload that
 // lands on the same release again cannot hand over (and reload) again.
 const LAUNCH_TAKEOVER_KEY = 'book-tracker:launch-takeover';
+// Work the page started for the reader without a tap on it holds the
+// launch handover (holdLaunchRelease).
+let launchHeld = false;
+let stopLaunchHandover = () => {};
 
 // The active registration, held so a navigation can ask synchronously
 // whether a new worker is waiting (beforeNavigate can only cancel in the
@@ -103,7 +107,7 @@ async function activate(container: ServiceWorkerContainer, waiting: ServiceWorke
 // alone, and a session hands over at launch at most once.
 export function loadNewReleaseAtLaunch(): () => void {
   const container = navigator.serviceWorker;
-  if (!container?.controller || sessionStorage.getItem(LAUNCH_TAKEOVER_KEY) !== null) return () => {};
+  if (launchHeld || !container?.controller || sessionStorage.getItem(LAUNCH_TAKEOVER_KEY) !== null) return () => {};
   let stopped = false;
   const stop = () => {
     stopped = true;
@@ -111,6 +115,7 @@ export function loadNewReleaseAtLaunch(): () => void {
     document.removeEventListener('pointerdown', stop, true);
     document.removeEventListener('keydown', stop, true);
   };
+  stopLaunchHandover = stop;
   const timer = setTimeout(stop, LAUNCH_TAKEOVER_MS);
   document.addEventListener('pointerdown', stop, true);
   document.addEventListener('keydown', stop, true);
@@ -130,4 +135,13 @@ export function loadNewReleaseAtLaunch(): () => void {
     ready.addEventListener('updatefound', () => watch(ready.installing));
   });
   return stop;
+}
+
+// The page is doing something for the reader that no tap on it started: a
+// Stop tapped on the iPhone lock screen opens the Reading list's stop flow
+// and its Add Reading form (src/lib/native/stopRequests.ts). A launch
+// handover would reload that away, so it is called off for this page.
+export function holdLaunchRelease(): void {
+  launchHeld = true;
+  stopLaunchHandover();
 }

@@ -522,6 +522,43 @@ test('a new worker that never takes control still reloads once, and the session 
   assert.equal(reloaded.reloads(), 0);
 });
 
+// A fresh copy of the module: the hold is module state for the page's life.
+async function freshAppUpdate(tag: string) {
+  return import(`../src/lib/app-update.ts?${tag}`) as Promise<typeof import('../src/lib/app-update.ts')>;
+}
+
+test('a lock-screen stop filed during the launch window calls the handover off', async () => {
+  const { holdLaunchRelease, loadNewReleaseAtLaunch: launch } = await freshAppUpdate('held-during');
+  const worker = launchWorker();
+  const browser = launchBrowser(worker.container);
+  launch();
+  await settle();
+  const finish = worker.startInstall();
+  holdLaunchRelease();
+  finish();
+  await settle();
+  assert.deepEqual(worker.messages, []);
+  assert.equal(browser.reloads(), 0);
+  assert.equal(browser.listeners.has('pointerdown'), false, 'its listeners are removed');
+});
+
+test('a stop filed before the launch handover starts keeps it from starting', async () => {
+  const { holdLaunchRelease, loadNewReleaseAtLaunch: launch } = await freshAppUpdate('held-before');
+  holdLaunchRelease();
+  const worker = launchWorker({ waiting: true });
+  const browser = launchBrowser(worker.container);
+  launch();
+  await settle();
+  assert.deepEqual(worker.messages, []);
+  assert.equal(browser.reloads(), 0);
+  assert.equal(browser.listeners.has('pointerdown'), false);
+});
+
+test('filing a lock-screen stop holds the launch handover before the stop flow sees it', () => {
+  const source = readFileSync(new URL('../src/lib/native/stopRequests.ts', import.meta.url), 'utf8');
+  assert.match(source, /export function requestStop\(request: StopRequest\): void \{\n(?: *\/\/[^\n]*\n)* {2}holdLaunchRelease\(\);\n {2}pending\.set\(request\);/);
+});
+
 test('the root layout runs all three update hooks', () => {
   const layout = readFileSync(new URL('../src/routes/+layout.svelte', import.meta.url), 'utf8');
   for (const hook of ['onMount(checkForUpdatesOnResume);', 'onMount(loadNewReleaseAtLaunch);', 'beforeNavigate(loadNewReleaseOnNavigate);']) {

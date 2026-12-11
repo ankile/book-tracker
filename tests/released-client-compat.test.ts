@@ -19,7 +19,10 @@ import type { TimerIntent, TimerV2 } from '../shared/timeTracking.ts';
 import { readAsReleased } from './released-66e0232/readers.ts';
 
 // git's blob ids for the two files at 66e0232 (`git rev-parse
-// 66e0232:shared/timeTracking.ts`), so the check needs no history.
+// 66e0232:shared/timeTracking.ts`), so the check needs no history. The
+// iPhone Live Activity release (master 42b8fbe, live since 2026-12-11)
+// carries the same two blobs and the same client decoders, so devices on
+// either bundle read what these checks pass.
 const RELEASED = {
   'timeTracking.ts': '4e1b81ec88f86d6c1e1f2e4df204c70aaab4fb0a',
   'time-tracking-api.ts': 'ad575065244a67bcfd648ce96cc469a8b3437179',

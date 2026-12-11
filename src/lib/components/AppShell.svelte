@@ -6,6 +6,7 @@
   import Login from '$lib/components/Login.svelte';
   import LaunchScreen from '$lib/components/LaunchScreen.svelte';
   import { addError } from '$lib/stores/errors.ts';
+  import { startNativeShell } from '$lib/native/start.ts';
   import { markLaunch, recordStoragePersisted } from '$lib/launch-timing.ts';
   import type { Snippet } from 'svelte';
 
@@ -27,6 +28,11 @@
   // Only an actual uid change should restart shared subscriptions.
   const userId = $derived($user?.uid);
   const emailVerified = $derived($user?.emailVerified ?? false);
+  // What the iPhone app is told: the verified uid, null once signed out,
+  // undefined while there is nothing to tell it yet.
+  const nativeUid = $derived(
+    $user === undefined || ($user !== null && !emailVerified) ? undefined : ($user?.uid ?? null),
+  );
 
   // Recovery belongs to the signed-in app, including direct Settings loads.
   $effect(() => {
@@ -42,6 +48,13 @@
       cancelled = true;
       stopRecovery?.();
     };
+  });
+
+  // The iPhone app's Live Activity bridge (docs/ios-live-activity.md);
+  // inert outside the app.
+  $effect(() => {
+    if (nativeUid === undefined) return;
+    return startNativeShell(nativeUid);
   });
 
   // Paint the requested page before loading route code and shared app data.

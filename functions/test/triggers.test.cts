@@ -53,6 +53,11 @@ interface FunctionsBundle {
   createUserDocument: DeployedFunction;
   deleteUserDocument: DeployedFunction;
   deletebookupdates: DeployedFunction;
+  liveactivity: {
+    registerdevice: DeployedFunction;
+    report: DeployedFunction;
+    sync: DeployedFunction;
+  };
   publicweb: EndpointFunction;
   syncbooksharingprojection: DeployedFunction;
   syncsharingaccountprojection: DeployedFunction;
@@ -100,6 +105,7 @@ test("preserves the deployed function export names", () => {
     "createUserDocument",
     "deleteUserDocument",
     "deletebookupdates",
+    "liveactivity",
     "publicweb",
     "syncbooksharingprojection",
     "syncsharingaccountprojection",
@@ -108,6 +114,7 @@ test("preserves the deployed function export names", () => {
     "timetracking",
     "toggl",
   ]);
+  assert.deepEqual(Object.keys(functions.liveactivity).sort(), ["registerdevice", "report", "sync"]);
   assert.deepEqual(Object.keys(functions.admin).sort(), [
     "catalogapply",
     "overview",
@@ -664,7 +671,7 @@ test("user deletion tombstones the user document and its profiles, deletes only 
   const credentialDeletes: string[] = [];
   let credentialFailure = false;
   t.mock.method(secretsDb, "doc", (path: string) => {
-    if (path === "timeTrackingTokens/owner") return {path};
+    if (path === "timeTrackingTokens/owner" || path === "liveActivityDevices/owner") return {path};
     assert.equal(path, "togglTokens/owner");
     return {delete: async () => {
       // Order pin (SEC-004 review F4): the tombstone must already be on
@@ -681,8 +688,11 @@ test("user deletion tombstones the user document and its profiles, deletes only 
     }};
   });
   let integrationCredentialDeletes = 0;
+  let liveActivityDeviceDeletes = 0;
   t.mock.method(secretsDb, "recursiveDelete", async (ref: {path:string}) => {
-    assert.equal(ref.path,"timeTrackingTokens/owner");assert.ok(userValue?.deletedAt);integrationCredentialDeletes++;
+    assert.ok(userValue?.deletedAt);
+    if (ref.path === "liveActivityDevices/owner") { liveActivityDeviceDeletes++; return; }
+    assert.equal(ref.path,"timeTrackingTokens/owner");integrationCredentialDeletes++;
   });
   interface ProfileDoc {
     id: string;
@@ -790,6 +800,7 @@ test("user deletion tombstones the user document and its profiles, deletes only 
   assert.deepEqual(userValue.toggl, {workspaceId: 3, projectId: 4});
   assert.equal(credentialDeletes.length, 1);
   assert.equal(integrationCredentialDeletes, 1);
+  assert.equal(liveActivityDeviceDeletes, 1);
   // Profiles: 249 tombstoned (one already was); three batches; cursor
   // paging by document id.
   const profileSets = sets.slice(1);
@@ -885,20 +896,33 @@ test("binds the migrated Runtime Config secret only to booksapi", () => {
 });
 
 test("the emulator fixture covers every bound secret with loopback-only data", () => {
-  const fixtureLine = readFileSync(
+  const fixture = new Map(readFileSync(
     join(__dirname, "..", ".secret.emulator"),
     "utf8",
-  ).trim();
-  const separator = fixtureLine.indexOf("=");
-  assert.ok(separator > 0);
-  const fixtureKey = fixtureLine.slice(0, separator);
-  const fixtureValue = JSON.parse(fixtureLine.slice(separator + 1));
-  assert.deepEqual(fixtureValue, {
+  ).trim().split("\n").map((line): [string, string] => {
+    const separator = line.indexOf("=");
+    assert.ok(separator > 0);
+    return [line.slice(0, separator), line.slice(separator + 1)];
+  }));
+  assert.deepEqual(JSON.parse(fixture.get("FUNCTIONS_CONFIG_EXPORT") ?? "null"), {
     booksapi: {
       key: "emulator-unused",
       url: "http://127.0.0.1:9/google-books-emulator-must-not-fetch",
     },
   });
+  // The emulator's APNs transport never reads these (liveActivity.ts): no
+  // emulator run holds a real key.
+  for (const key of ["APNS_AUTH_KEY", "APNS_KEY_ID", "APNS_TEAM_ID"]) {
+    assert.equal(fixture.get(key), "emulator-unused", key);
+  }
+  assert.deepEqual(
+    functions.liveactivity.report.__endpoint.secretEnvironmentVariables?.map(({key}) => key),
+    ["APNS_AUTH_KEY", "APNS_KEY_ID", "APNS_TEAM_ID"],
+  );
+  assert.deepEqual(
+    functions.liveactivity.sync.__endpoint.secretEnvironmentVariables?.map(({key}) => key),
+    ["APNS_AUTH_KEY", "APNS_KEY_ID", "APNS_TEAM_ID"],
+  );
 
   const deployedFunctions = [
     functions.admin.overview,
@@ -916,12 +940,13 @@ test("the emulator fixture covers every bound secret with loopback-only data", (
     functions.publicweb,
     functions.telemetry.reportissue,
     ...Object.values(functions.toggl),
+    ...Object.values(functions.liveactivity),
   ];
   const boundKeys = deployedFunctions.flatMap((deployedFunction) =>
     (deployedFunction.__endpoint.secretEnvironmentVariables ?? [])
       .map(({key}) => key),
   );
-  assert.deepEqual([...new Set(boundKeys)].sort(), [fixtureKey]);
+  assert.deepEqual([...new Set(boundKeys)].sort(), [...fixture.keys()].sort());
 
   const packageJson: {scripts: Record<string, string>} = JSON.parse(readFileSync(
     join(__dirname, "..", "package.json"),
@@ -974,6 +999,9 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "timetracking.retry": functions.timetracking.retry,
     "timetracking.sweep": functions.timetracking.sweep,
     "timetracking.syncqueue": functions.timetracking.syncqueue,
+    "liveactivity.registerdevice": functions.liveactivity.registerdevice,
+    "liveactivity.report": functions.liveactivity.report,
+    "liveactivity.sync": functions.liveactivity.sync,
   };
   for (const [name, deployedFunction] of Object.entries(authenticated)) {
     assert.equal(deployedFunction.__endpoint.serviceAccountEmail, functionsRuntime, name);
@@ -1008,13 +1036,21 @@ test("runs every function as its dedicated least-privilege identity", () => {
   // A raw HTTP surface (httpsTrigger without callableTrigger) is reachable
   // by strangers with no Firebase auth at all, so it must stay on the
   // read-only tier and must not widen its invoker. Callables are HTTP too,
-  // but the SDK checks the ID token before any handler runs.
+  // but the SDK checks the ID token before any handler runs. The one
+  // deliberate exception is liveactivity-report: the native shell calls it
+  // with no Firebase session, it writes the device record in the secrets
+  // database, and it refuses every request whose device secret does not
+  // match before touching anything else.
   const raw = exported.filter(([, deployedFunction]) =>
     deployedFunction.__endpoint.httpsTrigger !== undefined &&
     deployedFunction.__endpoint.callableTrigger === undefined);
-  assert.deepEqual(raw.map(([name]) => name), ["functions.publicweb"]);
+  assert.deepEqual(raw.map(([name]) => name).sort(), ["functions.liveactivity.report", "functions.publicweb"]);
   for (const [name, deployedFunction] of raw) {
-    assert.equal(deployedFunction.__endpoint.serviceAccountEmail, publicwebRuntime, name);
+    assert.equal(
+      deployedFunction.__endpoint.serviceAccountEmail,
+      name === "functions.liveactivity.report" ? functionsRuntime : publicwebRuntime,
+      name,
+    );
     const httpsTrigger = deployedFunction.__endpoint.httpsTrigger;
     assert.ok(httpsTrigger);
     assert.equal(httpsTrigger.invoker, undefined, name);
@@ -1029,6 +1065,7 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "functions.syncsharingaccountprojection",
     "functions.syncsharingsettingprojection",
     "functions.timetracking.syncqueue",
+    "functions.liveactivity.sync",
   ]);
   for (const [name, deployedFunction] of exported) {
     const ingress = deployedFunction.__endpoint.ingressSettings;
@@ -1071,6 +1108,9 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "functions.timetracking.retry": 10,
     "functions.timetracking.sweep": 10,
     "functions.timetracking.syncqueue": 5,
+    "functions.liveactivity.registerdevice": 10,
+    "functions.liveactivity.report": 5,
+    "functions.liveactivity.sync": 5,
     "functions.deletebookupdates": 5,
     "functions.syncbooksharingprojection": 5,
     "functions.syncsharingaccountprojection": 5,

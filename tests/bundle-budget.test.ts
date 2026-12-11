@@ -138,6 +138,10 @@ test('the production JavaScript bundle stays within its transfer budget', () => 
   // warm-up waits), the admin gate moved into the layout component, the
   // capped Firestore recovery and per-edition word-estimate stamps.
   // Measured 396.4 -> 400.2 KiB. No dependency was added.
+  // The iPhone shell bridge (docs/ios-live-activity.md), merged from
+  // master, fits under it: its timer mirror, registration and message
+  // decoders load only inside the shell, and the Reading list's stop hook
+  // adds a little elsewhere. Measured 400.2 -> 402.0 KiB.
   assert.ok(
     totalBytes <= 410 * 1024,
     `Expected at most 410 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`

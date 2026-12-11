@@ -5,6 +5,7 @@
   import {startTimerV2} from "../firebase/timerStart.ts";
   import {forgetTimerContext, warmTimerCallables} from "../firebase/timerWarmup.ts";
   import {installId, knownClockOffset} from "../firebase/timerClock.ts";
+  import {consumeStopRequests} from "../native/stopRequests.ts";
   import type { Snippet } from 'svelte';
   import { onDestroy } from 'svelte';
   import ReadingSummary from './ReadingSummary.svelte';
@@ -210,13 +211,16 @@
     } catch (error) { alert(errorMessage(error)); } finally { busy=false; }
   }
 
-  async function stopTimer(book: Book): Promise<void> {
+  // A Stop tapped on the iPhone lock screen stops at the tap time.
+  $effect(() => { if (!finished) return consumeStopRequests(userId, stopTimer); });
+
+  async function stopTimer(book: Book, at = Date.now()): Promise<void> {
     const timer = book.activeTimer;
     if (timer === null) throw new Error('Cannot stop a timer that is not running.');
     if (isTimerV2(timer)) {
       if (timer.state !== "local" && timer.state !== "remote") { window.location.assign("/me#time-tracking");return; }
       if (timerPending) return;
-      const intent=stopTimerIntent(book.id,book.title,timer);
+      const intent=stopTimerIntent(book.id,book.title,timer,at);
       busy = true;
       try {
         markTimerPending();

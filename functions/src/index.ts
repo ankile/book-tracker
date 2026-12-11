@@ -188,6 +188,7 @@ exports.deleteUserDocument = functions
       tombstoneProfiles(user.uid),
       deleteTogglCredential(user.uid),
       getFirestore("secrets").recursiveDelete(getFirestore("secrets").doc(`timeTrackingTokens/${user.uid}`)),
+      getFirestore("secrets").recursiveDelete(getFirestore("secrets").doc(`liveActivityDevices/${user.uid}`)),
     ]);
     const failures = cleanup.flatMap((result) =>
       result.status === "rejected" ? [result.reason] : [],
@@ -208,4 +209,5 @@ exports.catalog = require("./catalogEndpoints");
 exports.telemetry = require("./telemetry");
 exports.toggl = require("./toggl");
 exports.timetracking = require("./timeTracking");
+exports.liveactivity = require("./liveActivity");
 exports.publicweb = publicweb;
