@@ -108,7 +108,10 @@ function requestClock(data: unknown, receivedAt: number): RequestClock {
   const estimate = data.clockOffset;
   if (typeof estimate !== "number" || !Number.isSafeInteger(estimate))
     throw invalid();
-  return { offset: Math.min(estimate, bound), installId };
+  // A request may carry -0 (JSON.parse keeps it). `+ 0` makes it 0: the
+  // Admin SDK stores -0 as a double, and a device that stops this timer
+  // copies the start's offset into an acknowledgement the rules type as int.
+  return { offset: Math.min(estimate, bound) + 0, installId };
 }
 // The server's side of a round trip: when the call arrived and when it is
 // answered, so the client can take the server's processing time out of its

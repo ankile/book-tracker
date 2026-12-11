@@ -78,15 +78,37 @@ export interface ProfileRename {
 // wraps it so a schema violation is surfaced before it is rethrown.
 export type ProfileDecoder = (username: string, data: unknown, path: string) => Profile;
 
-// The names a save edited: those that differ from what the form showed
-// before the user typed.
+export interface ProfileNames {
+  givenName: string;
+  familyName: string;
+}
+
+// The names a save writes: those that differ from the latest profile this
+// device has (its listener's last snapshot). Diffing against what the form
+// was seeded with instead would drop a name the user typed back after
+// another device changed it: "Saved", with nothing written.
 export function changedNames(
-  shown: { givenName: string; familyName: string },
-  chosen: { givenName: string; familyName: string },
+  latest: ProfileNames,
+  chosen: ProfileNames,
 ): Pick<ProfileEdits, 'givenName' | 'familyName'> {
   return {
-    ...(chosen.givenName === shown.givenName ? {} : { givenName: chosen.givenName }),
-    ...(chosen.familyName === shown.familyName ? {} : { familyName: chosen.familyName }),
+    ...(chosen.givenName === latest.givenName ? {} : { givenName: chosen.givenName }),
+    ...(chosen.familyName === latest.familyName ? {} : { familyName: chosen.familyName }),
+  };
+}
+
+// The form's names once a new profile snapshot arrives. A name the user
+// has not edited (still the previous snapshot's) follows the new one, so
+// the form shows what the server has and a save leaves it alone; a name
+// being edited keeps what the user typed.
+export function followServerNames(
+  form: ProfileNames,
+  previous: ProfileNames,
+  latest: ProfileNames,
+): ProfileNames {
+  return {
+    givenName: form.givenName === previous.givenName ? latest.givenName : form.givenName,
+    familyName: form.familyName === previous.familyName ? latest.familyName : form.familyName,
   };
 }
 

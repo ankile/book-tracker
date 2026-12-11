@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
 import { arrayRemove, serverTimestamp } from 'firebase/firestore';
-import { changedNames, profileEditFields, type ProfileEdits } from '../src/lib/firebase/profileWrites.ts';
+import { changedNames, followServerNames, profileEditFields, type ProfileEdits } from '../src/lib/firebase/profileWrites.ts';
 
 // The rules suite re-implements the client's profile batches by hand; it
 // cannot notice when db.ts stops sending the batch the rules expect. This
@@ -199,10 +199,28 @@ test('a profile edit writes only the fields it changes', () => {
   assert.ok(arrayRemove(link).isEqual(removal.links), 'a removal takes out that one handle');
 });
 
-test('a profile save edits only the names that differ from what the form showed', () => {
-  const shown = { givenName: 'Ada', familyName: 'Lovelace' };
-  assert.deepEqual(changedNames(shown, { givenName: 'Ada', familyName: 'Lovelace' }), {});
-  assert.deepEqual(changedNames(shown, { givenName: 'Ada', familyName: 'Byron' }), { familyName: 'Byron' });
-  assert.deepEqual(changedNames(shown, { givenName: 'Augusta', familyName: 'Lovelace' }), { givenName: 'Augusta' });
-  assert.deepEqual(changedNames(shown, { givenName: '', familyName: '' }), { givenName: '', familyName: '' });
+test('a profile save edits only the names that differ from the latest profile', () => {
+  const latest = { givenName: 'Ada', familyName: 'Lovelace' };
+  assert.deepEqual(changedNames(latest, { givenName: 'Ada', familyName: 'Lovelace' }), {});
+  assert.deepEqual(changedNames(latest, { givenName: 'Ada', familyName: 'Byron' }), { familyName: 'Byron' });
+  assert.deepEqual(changedNames(latest, { givenName: 'Augusta', familyName: 'Lovelace' }), { givenName: 'Augusta' });
+  assert.deepEqual(changedNames(latest, { givenName: '', familyName: '' }), { givenName: '', familyName: '' });
+});
+
+// Another device renamed the profile while /me was open. The form seeded
+// before that must neither write its stale names back nor show "Saved"
+// for a name the user typed that the server does not have.
+test('a name another device changed is followed when untouched, and written when typed back', () => {
+  const seeded = { givenName: 'Ada', familyName: 'Lovelace' };
+  const latest = { givenName: 'Ada', familyName: 'Byron' };
+  // Untouched: the form now shows the server's name, and a save (of the
+  // slug, say) writes no name.
+  const untouched = followServerNames(seeded, seeded, latest);
+  assert.deepEqual(untouched, latest);
+  assert.deepEqual(changedNames(latest, untouched), {});
+  // Being edited when the snapshot came: the typing is kept, and typing
+  // back the seeded name writes it over the other device's.
+  const editing = followServerNames({ givenName: 'Ada', familyName: 'Lovelac' }, seeded, latest);
+  assert.deepEqual(editing, { givenName: 'Ada', familyName: 'Lovelac' });
+  assert.deepEqual(changedNames(latest, { ...editing, familyName: 'Lovelace' }), { familyName: 'Lovelace' });
 });

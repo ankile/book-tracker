@@ -86,10 +86,19 @@ export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): 
     // The warm-up also measures this device's clock for offline stops
     // (timerClock.ts).
     const probe = clockProbe();
-    acceptWarming = timerAccept({
+    const call = timerAccept({
       warmup: true,
       ...clockRequest(probe, knownClockOffset()),
-    }).then(
+    });
+    // The wait needs only the call settled. A malformed clock in the reply
+    // throws on its own chain, an unhandled rejection the page reports,
+    // and never reaches the wait: one bad warm-up must not fail every
+    // accept until the next one.
+    acceptWarming = call.then(
+      () => {},
+      () => {},
+    );
+    void call.then(
       (reply) => rememberClockSample(reply.data, probe),
       () => {},
     );

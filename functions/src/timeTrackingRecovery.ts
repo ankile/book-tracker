@@ -126,7 +126,7 @@ export async function clearReviewedTimer(
         "failed-precondition",
         "Stop the remote timer before clearing it.",
       );
-    tx.update(bookRef, { activeTimer: null });
+    tx.update(bookRef, { activeTimer: null, activeTimerClock: null });
     tx.set(
       claimRef,
       idleV2(intent.bookId, { ...timer, operationId: intent.operationId }),

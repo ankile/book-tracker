@@ -69,9 +69,13 @@ export function rememberClockSample(
   // Sub-millisecond monotonic time against whole server milliseconds can
   // leave a fast local call a fraction below zero.
   const delay = Math.max(0, roundTrip - (repliedAt - receivedAt));
-  const offset = Math.round(
-    (receivedAt - probe.sentAt + (repliedAt - (probe.sentAt + roundTrip))) / 2,
-  );
+  // `+ 0` turns the -0 Math.round gives a raw offset in [-0.5, 0) into 0:
+  // Firestore stores -0 as a double, and the rules take only an int.
+  const offset =
+    Math.round(
+      (receivedAt - probe.sentAt + (repliedAt - (probe.sentAt + roundTrip))) /
+        2,
+    ) + 0;
   // A wall clock that moved during the call makes the sample meaningless.
   if (Math.abs(now - probe.sentAt - roundTrip) > CLOCK_JUMP_MS) return;
   const kept = knownClockOffset(now, monotonic) === null ? null : measured;

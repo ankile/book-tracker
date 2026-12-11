@@ -55,6 +55,9 @@ const { warmTimerCallables, forgetTimerContext, CONTEXT_FRESH_MS, WARMUP_WAIT_MS
 const { reconcileTimerOutbox, pendingOperation, legacyAcknowledgeable, RECEIPT_TIMEOUT_MS, START_REPLAY_MS, REFUSAL_RECENT_MS } = await import('../src/lib/firebase/timeTracking.ts');
 const { clockProbe, rememberClockSample, knownClockOffset, forgetClockOffset, installId, serverNow, CLOCK_JUMP_MS } = await import('../src/lib/firebase/timerClock.ts');
 const { startTimerRecovery, recoveryNeeded } = await import('../src/lib/timer-recovery.ts');
+// This install's id for the whole suite: a timer a test starts here is
+// stopped "on this device" only while every test sees the same id.
+const suiteInstall = installId();
 const { errors, clearErrors } = await import('../src/lib/stores/errors.ts');
 
 const settle = async () => {
@@ -372,15 +375,6 @@ test('an offline Threeggle tap starts a local timer without asking the server', 
     await start(threeggle).done;
   } finally {
     Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurable: true });
-// installId() keeps this install's id in localStorage.
-const stored = new Map<string, string>();
-Object.defineProperty(globalThis, 'localStorage', {
-  configurable: true,
-  value: {
-    getItem: (key: string) => stored.get(key) ?? null,
-    setItem: (key: string, value: string) => void stored.set(key, value),
-  },
-});
   }
   assert.equal(state.calls.length, 0);
   assert.equal(state.batches.length, 1);
@@ -472,6 +466,30 @@ test('a hung accept warm-up holds a real accept for a bounded wait only', async 
   await done;
   await settle();
   assert.equal(accepts().length, 1, 'and is sent once the wait runs out');
+});
+
+test('a warm-up answered with a malformed clock still settles the wait, and its error still surfaces', async (t) => {
+  // node:test fails the running test on an unhandled rejection; this test
+  // expects exactly one, so it takes the listeners for its duration.
+  const runner = process.listeners('unhandledRejection');
+  process.removeAllListeners('unhandledRejection');
+  const surfaced: unknown[] = [];
+  process.on('unhandledRejection', (reason) => surfaced.push(reason));
+  t.after(() => {
+    process.removeAllListeners('unhandledRejection');
+    for (const listener of runner) process.on('unhandledRejection', listener);
+  });
+  state.handlers.set('accept', (data: unknown) =>
+    (data as { warmup?: true }).warmup
+      ? { warm: true, clock: { receivedAt: 6, repliedAt: 5 } }
+      : { accepted: true });
+  warmTimerCallables(false, Date.now() + 10_800_000);
+  await settle();
+  await start(toggl).done;
+  assert.equal(accepts().length, 1, 'the accept after the bad warm-up was sent');
+  assert.equal(knownClockOffset(), null, 'the malformed sample was not kept');
+  assert.equal(surfaced.length, 1);
+  assert.match(String(surfaced[0]), /Invalid server clock/);
 });
 
 // --- Replay ---------------------------------------------------------------
@@ -914,7 +932,7 @@ test('warm-ups and accepts send their clock, and the answers measure it', async 
   assert.ok(sent.sentAt >= before && sent.sentAt <= Date.now());
   assert.equal(sent.installId, installId());
   assert.equal(sent.clockOffset, knownClockOffset(), 'the estimate goes with the call');
-  assert.equal(installId(), installId(), 'one id per install');
+  assert.equal(installId(), suiteInstall, 'one id per install, for the whole suite');
 });
 
 test('an offline stop carries the measured offset on its acknowledgement, never on its queue row', async () => {
@@ -1037,6 +1055,16 @@ test('the round trip measures the offset without its network delay, keeps the be
   assert.equal(knownClockOffset(1_005_000, 5_500), 7_197_500, 'an answer from an older server keeps the last measurement');
   for (const clock of [{ receivedAt: '5', repliedAt: 5 }, { receivedAt: 6, repliedAt: 5 }, { receivedAt: 5 }])
     assert.throws(() => rememberClockSample({ clock }, { sentAt: 0, sentMonotonic: 0 }), JSON.stringify(clock));
+});
+
+test('an offset that rounds from just below zero is stored as 0, never -0', () => {
+  // Server stamps that sum to -1 ms over an instant round trip: the raw
+  // offset is -0.5 ms, which Math.round makes -0. Firestore would store -0
+  // as a double, and the rules take only an int clock offset.
+  const probe = { sentAt: 1_000_000, sentMonotonic: 500 };
+  rememberClockSample({ clock: { receivedAt: 999_999, repliedAt: 1_000_000 } }, probe, 1_000_000, 500);
+  const offset = knownClockOffset(1_000_000, 500);
+  assert.ok(Object.is(offset, 0), `offset ${Object.is(offset, -0) ? '-0' : offset}`);
 });
 
 test('serverNow moves this device clock by the measured offset, and is the device clock without one', () => {
