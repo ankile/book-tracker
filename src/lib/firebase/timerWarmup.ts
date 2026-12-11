@@ -1,4 +1,5 @@
 import { FirebaseError } from 'firebase/app';
+import { addError } from '../stores/errors.ts';
 import { timerAccept, timerContext } from './functions.ts';
 import { clockProbe, clockRequest, knownClockOffset, rememberClockSample } from './timerClock.ts';
 
@@ -91,17 +92,21 @@ export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): 
       ...clockRequest(probe, knownClockOffset()),
     });
     // The wait needs only the call settled. A malformed clock in the reply
-    // throws on its own chain, an unhandled rejection the page reports,
-    // and never reaches the wait: one bad warm-up must not fail every
-    // accept until the next one.
+    // is a server bug: it throws on its own chain, which shows it in the
+    // app's error banner, and never reaches the wait: one bad warm-up must
+    // not fail every accept until the next one.
     acceptWarming = call.then(
       () => {},
       () => {},
     );
-    void call.then(
-      (reply) => rememberClockSample(reply.data, probe),
-      () => {},
-    );
+    void call
+      .then(
+        (reply) => rememberClockSample(reply.data, probe),
+        () => {},
+      )
+      .catch((error: unknown) =>
+        addError(`The timer server sent an invalid clock reply (${String(error)}).`),
+      );
   }
   // The real context call also boots and warms its instance.
   if (prefetchContext && prefetchDue(context, now)) context = fetchContext(now);
