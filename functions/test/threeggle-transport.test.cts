@@ -178,7 +178,7 @@ test("timer issue projection excludes descriptions, snapshots, tokens and raw er
 // The client falls back to a durable local timer only on `unavailable`; a
 // `failed-precondition` tells the reader their connection is broken. A
 // throttled or failing Threeggle must read as the former.
-test("inspect maps a throttled or failing Threeggle to unavailable, a refusal to failed-precondition", async (t) => {
+test("inspect maps a throttled or failing Threeggle context or projects call to unavailable, a refusal to failed-precondition", async (t) => {
   const {inspectThreeggle}: typeof import("../src/timeTrackingConnections") =
     require("../lib/timeTrackingConnections");
   delete process.env.FUNCTIONS_EMULATOR;
@@ -191,18 +191,42 @@ test("inspect maps a throttled or failing Threeggle to unavailable, a refusal to
     [401, "unauthorized", "failed-precondition"],
     [403, "forbidden", "failed-precondition"],
   ];
-  for (const [status, code, expected] of cases) {
-    t.mock.method(globalThis, "fetch", async () =>
-      new Response(
-        JSON.stringify({apiVersion: 1, ok: false, error: {code, message: "x"}}),
-        {status, headers: {"Content-Type": "application/json"}},
-      ),
-    );
-    await assert.rejects(inspectThreeggle("synthetic", false), (error: unknown) => {
-      assert.ok(typeof error === "object" && error !== null && "code" in error);
-      assert.equal(error.code, expected, `HTTP ${status}`);
-      return true;
-    });
-    t.mock.restoreAll();
+  const context = {
+    apiVersion: 1,
+    ok: true,
+    result: {
+      serviceId: "service",
+      accountId: "account",
+      actions: ["context", "projects", "entry", "operation", "start", "stop", "create_interval"],
+      serverTime: Date.now(),
+      current: null,
+      readiness: "ready",
+      limits: {maxIntervalDurationMs: 2678400000, maxOverlapReadDocuments: 256},
+    },
+  };
+  const reply = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
+  // The context call fails, and then, with a healthy context, the projects call.
+  for (const failing of ["context", "projects"]) {
+    for (const [status, code, expected] of cases) {
+      t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+        const {action} = JSON.parse(String(init.body)) as {action: string};
+        return action === failing
+          ? reply({apiVersion: 1, ok: false, error: {code, message: "x"}}, status)
+          : reply(context);
+      });
+      await assert.rejects(inspectThreeggle("synthetic", failing === "projects"), (error: unknown) => {
+        assert.ok(typeof error === "object" && error !== null && "code" in error && "message" in error);
+        assert.equal(error.code, expected, `${failing} HTTP ${status}`);
+        // An outage must not tell the reader Threeggle refused them.
+        assert.equal(
+          String(error.message).includes("refused"),
+          failing === "context" && expected === "failed-precondition",
+          `${failing} HTTP ${status}: ${String(error.message)}`,
+        );
+        return true;
+      });
+      t.mock.restoreAll();
+    }
   }
 });

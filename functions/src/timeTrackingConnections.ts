@@ -127,22 +127,31 @@ export async function connectionQuota(uid: string): Promise<void> {
       "Too many connection requests. Try again later.",
     );
 }
+// A throttled or failing Threeggle is an outage, not a refusal: the client
+// falls back to a durable local timer on `unavailable`, but treats
+// `failed-precondition` as a broken connection the reader must fix.
+function threeggleOutage(code: string): HttpsError {
+  return new HttpsError(
+    "unavailable",
+    "Threeggle is unavailable right now. Try again shortly.",
+    { code },
+  );
+}
 export async function inspectThreeggle(token: string, includeProjects = true) {
   const response = await threeggleRequest(token, {
     client: "book-tracker",
     action: "context",
   });
-  // A throttled or failing Threeggle is an outage, not a refusal: the client
-  // falls back to a durable local timer on `unavailable`, but treats
-  // `failed-precondition` as a broken connection the reader must fix.
-  if (!response.response.ok)
+  if (!response.response.ok) {
+    const code = response.response.error.code;
+    if (response.status === 429 || response.status >= 500)
+      throw threeggleOutage(code);
     throw new HttpsError(
-      response.status === 429 || response.status >= 500
-        ? "unavailable"
-        : "failed-precondition",
+      "failed-precondition",
       "Threeggle refused this timer connection.",
-      { code: response.response.error.code },
+      { code },
     );
+  }
   const context = response.response.result;
   if (
     !("serviceId" in context) ||
@@ -157,10 +166,15 @@ export async function inspectThreeggle(token: string, includeProjects = true) {
     client: "book-tracker",
     action: "projects",
   });
+  if (
+    !projects.response.ok &&
+    (projects.status === 429 || projects.status >= 500)
+  )
+    throw threeggleOutage(projects.response.error.code);
   if (!projects.response.ok || !("projects" in projects.response.result))
     throw new HttpsError(
       "failed-precondition",
-      "Threeggle projects are unavailable.",
+      "Threeggle did not return its projects.",
     );
   return { context, projects: projects.response.result.projects };
 }

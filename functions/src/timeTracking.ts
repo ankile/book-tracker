@@ -235,6 +235,15 @@ exports.acknowledgelegacy = callable.https.onCall(
 );
 // timeoutSeconds covers waiting out a full 180 s lease and then one
 // delivery, including Toggl's 429 backoff on this queue path.
+// Invariant: 540 s lets a worker here outlive its own 180 s lease, so
+// another worker can reclaim the row and send the same request while this
+// one is still mid-request. That is safe only because every request on the
+// reclaimable path is idempotent (Threeggle writes carry requestId, Toggl
+// stops target one entry by id, and an ambiguous Toggl POST is marked
+// outcome-unknown before it is sent, so it is never reclaimed), and the
+// record transaction is fenced on claimedAt/attempts, so the late worker's
+// outcome is dropped. Never add a non-idempotent request to a reclaimable
+// row; give it an outcome-unknown marker first, as the POST has.
 exports.syncqueue = onDocumentWritten(
   {
     document: "users/{uid}/timeTrackingQueue/{operationId}",
@@ -269,7 +278,7 @@ exports.syncqueue = onDocumentWritten(
       // that died leaves an expired lease, which processTimerQueue below
       // reclaims; if this delivery dies while waiting, Eventarc redelivers
       // it. So the row is never acknowledged while still open.
-      const leased = await leaseReleased(ref);
+      const leased = await leaseReleased(ref, claimedAt);
       if (
         !leased.exists ||
         leased.get("resolution") ||
