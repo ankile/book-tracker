@@ -1,0 +1,122 @@
+name: BookTracker
+options:
+  bundleIdPrefix: com.ankile
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+
+configFiles:
+  Debug: Config/Shared.xcconfig
+  Release: Config/Shared.xcconfig
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+  configs:
+    Debug:
+      APS_ENVIRONMENT: development
+    Release:
+      APS_ENVIRONMENT: production
+
+targets:
+  BookTracker:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ankile.booktracker
+        PRODUCT_NAME: BookTracker
+        INFOPLIST_KEY_CFBundleDisplayName: Book Tracker
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: App/BookTracker.entitlements
+        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.0"
+      configs:
+        Release:
+          # The bridge harness is a DEBUG-only tool.
+          EXCLUDED_SOURCE_FILE_NAMES: harness.html
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Book Tracker
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSSupportsLiveActivities: true
+        WKAppBoundDomains:
+          - book.ankile.com
+        UILaunchScreen:
+          UIColorName: ThemeColor
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UIViewControllerBasedStatusBarAppearance: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
+    dependencies:
+      - target: BookTrackerLiveActivity
+
+  BookTrackerLiveActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widget
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ankile.booktracker.LiveActivity
+        PRODUCT_NAME: BookTrackerLiveActivity
+        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.0"
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Book Tracker
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+
+  BookTrackerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: BookTracker
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ankile.booktracker.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/BookTracker.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/BookTracker
+        BUNDLE_LOADER: $(TEST_HOST)
+
+schemes:
+  BookTracker:
+    build:
+      targets:
+        BookTracker: all
+        BookTrackerTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      environmentVariables:
+        BOOKTRACKER_UNIT_TESTS: "1"
+      targets:
+        - BookTrackerTests
+    archive:
+      config: Release
