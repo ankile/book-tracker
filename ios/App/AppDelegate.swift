@@ -81,13 +81,21 @@ struct UIApplicationBackgroundTask: BackgroundTaskRunner {
     }
 }
 
+/// Unit tests run inside the app. There it starts nothing, so no test (or
+/// mutant) can reach the real report endpoint or the app's own stored state.
+let isUnitTestHost = ProcessInfo.processInfo.environment["BOOKTRACKER_UNIT_TESTS"] == "1"
+
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
+        if isUnitTestHost { return true }
         AppServices.launch()
+        #if DEBUG
+        simulateStopTapIfAsked()
+        #endif
         return true
     }
 }
@@ -102,12 +110,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     ) {
         let window = UIWindow(windowScene: scene as! UIWindowScene)
         window.backgroundColor = .theme
-        window.rootViewController = WebViewController(mode: WebViewController.Mode.fromLaunchArguments())
+        window.rootViewController = isUnitTestHost
+            ? UIViewController()
+            : WebViewController(mode: WebViewController.Mode.fromLaunchArguments())
         window.makeKeyAndVisible()
         self.window = window
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
+        if isUnitTestHost { return }
         Task { @MainActor in await AppServices.shared.reporter.flush() }
     }
 }
@@ -120,3 +131,20 @@ extension UIColor {
 extension Data {
     var hex: String { map { String(format: "%02x", $0) }.joined() }
 }
+
+#if DEBUG
+/// `-SimulateStopAfter <seconds>`: performs the Stop intent in-process on the
+/// first shown activity, as a lock screen tap would, for the simulator where
+/// nothing can tap the lock screen.
+private func simulateStopTapIfAsked() {
+    let arguments = ProcessInfo.processInfo.arguments
+    guard let index = arguments.firstIndex(of: "-SimulateStopAfter") else { return }
+    let seconds = Double(arguments[index + 1])!
+    Task { @MainActor in
+        try await Task.sleep(for: .seconds(seconds))
+        let activity = LiveActivityController.ReadingActivity.activities.first!
+        log.info("simulating a Stop tap for \(activity.attributes.timerId)")
+        _ = try await StopReadingIntent(timerId: activity.attributes.timerId).perform()
+    }
+}
+#endif

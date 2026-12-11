@@ -80,7 +80,9 @@
     log("no bookTracker handler");
   } else {
     document.getElementById("hello").click();
+    if (location.search.includes("autostart")) document.getElementById("start").click();
   }
+  log(`safe-area-inset-top ${getComputedStyle(document.body).paddingTop}`);
 </script>
 </body>
 </html>

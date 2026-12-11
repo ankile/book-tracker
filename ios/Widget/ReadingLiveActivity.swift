@@ -76,7 +76,7 @@ struct LockScreenView: View {
                 PagesText(attributes: attributes)
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.75))
-                ElapsedText(attributes: attributes, state: state)
+                ElapsedText(attributes: attributes, state: state, alignment: .leading)
                     .font(.title.monospacedDigit().weight(.semibold))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -100,12 +100,13 @@ struct PagesText: View {
 struct ElapsedText: View {
     let attributes: ReadingActivityAttributes
     let state: ReadingActivityAttributes.ContentState
+    var alignment: TextAlignment = .trailing
 
     var body: some View {
         switch state.phase {
         case .running:
             Text(timerInterval: attributes.startedAt...Date.distantFuture, countsDown: false)
-                .multilineTextAlignment(.trailing)
+                .multilineTextAlignment(alignment)
         case .stopped:
             Text(formatElapsed(ms: state.stoppedAtMs! - attributes.startedAtMs))
         }

@@ -114,6 +114,8 @@ schemes:
     test:
       config: Debug
       gatherCoverageData: false
+      environmentVariables:
+        BOOKTRACKER_UNIT_TESTS: "1"
       targets:
         - BookTrackerTests
     archive:

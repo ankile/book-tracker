@@ -38,6 +38,10 @@ final class WebViewController: UIViewController {
         let services = AppServices.shared!
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
+        // With WKAppBoundDomains in Info.plist, WebKit runs the service worker
+        // and lets the shell evaluate JavaScript (the stop event) only when
+        // the web view is limited to those domains.
+        configuration.limitsNavigationsToAppBoundDomains = true
         let bridge = BridgeHandler(services: services) { [weak self] in
             self?.pageListening = true
         }
@@ -97,7 +101,13 @@ final class WebViewController: UIViewController {
             // Served as the app's origin, so it passes the same origin check as the site.
             let url = Bundle.main.url(forResource: "harness", withExtension: "html")!
             let html = try! String(contentsOf: url, encoding: .utf8)
-            webView.loadHTMLString(html, baseURL: AppOrigin.url.appendingPathComponent("__native-harness"))
+            var base = URLComponents(url: AppOrigin.url.appendingPathComponent("__native-harness"), resolvingAgainstBaseURL: false)!
+            // -BridgeHarnessAutostart: the harness starts a timer once loaded,
+            // for driving it without taps.
+            if ProcessInfo.processInfo.arguments.contains("-BridgeHarnessAutostart") {
+                base.query = "autostart"
+            }
+            webView.loadHTMLString(html, baseURL: base.url!)
         #endif
         }
     }
@@ -158,6 +168,13 @@ extension WebViewController: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         hasLoadedPage = true
+        #if DEBUG
+        // Service workers run only on App-Bound Domains; log whether one controls the page.
+        webView.evaluateJavaScript("navigator.serviceWorker ? String(!!navigator.serviceWorker.controller) : 'unavailable'") { result, error in
+            let outcome = result.map { "\($0)" } ?? String(describing: error)
+            log.info("service worker controls \(webView.url?.absoluteString ?? "", privacy: .public): \(outcome, privacy: .public)")
+        }
+        #endif
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
