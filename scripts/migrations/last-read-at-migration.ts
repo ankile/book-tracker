@@ -7,7 +7,7 @@
 // put a book edited on 2026-08-29 above one read on 2026-08-26. A book
 // that already carries the field (a timestamp or an explicit null) is left
 // alone, so a second apply plans nothing.
-import {lastReadAtOf, type ReadActivityRow} from './src/lib/utils/lastRead.ts';
+import {lastReadAtOf, type ReadActivityRow} from '../../src/lib/utils/lastRead.ts';
 
 export interface StoredUpdateRow {
   id: string;

@@ -9,13 +9,13 @@
 // list order must not change. Author docs are set() with merge, which may
 // legitimately stamp their own updatedAt.
 //
-//   node migrate-authors.ts                    # emulator dry-run
-//   node migrate-authors.ts --apply            # emulator apply
-//   node migrate-authors.ts --prod             # prod dry-run
-//   node migrate-authors.ts --prod --apply     # prod apply (typed confirm)
+//   node scripts/migrations/migrate-authors.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-authors.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-authors.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-authors.ts --prod --apply     # prod apply (typed confirm)
 import { Timestamp } from 'firebase-admin/firestore';
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { splitAuthors, joinAuthors, authorIdFor } from './src/lib/utils/authors.ts';
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { splitAuthors, joinAuthors, authorIdFor } from '../../src/lib/utils/authors.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 const { db } = await connect({ ...flags, confirmWrite: flags.apply });

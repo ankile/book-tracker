@@ -143,16 +143,16 @@ dmypy.json
 # VS Code
 .vscode
 
+# Operator output that can hold production data: database snapshots,
+# audit and enrichment reports, API lookup caches, configuration backups.
+# Unanchored, so a copy in any directory stays ignored too.
 serviceAccountKey.json
-/snapshots/
-/audit-*.txt
-/enrich-*.txt
-/ol-cache.json
-/gb-cache.json
-/nb-cache.json
-/gr-cache.json
-*-backup-*.json
-*-backup-*.yaml
+snapshots/
+audit-*.txt
+enrich-*.txt
+*-cache.json
+*-backup-*
+firestore-debug.log
 .env*
 !.env.example
 

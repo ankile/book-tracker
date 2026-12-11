@@ -10,9 +10,9 @@
 // what it returns. Ids come from the same formula the admin link path uses
 // (functions/src/adminCatalog.ts mintedEditionFor), so a rerun and an admin
 // relink name the same document.
-import { deterministicCatalogId } from './cross-user-work-migration.ts';
-import { normalizeCatalogTitle } from './src/lib/utils/catalog.ts';
-import { normalizeIsbn } from './src/lib/utils/isbn.ts';
+import { deterministicCatalogId } from '../../cross-user-work-migration.ts';
+import { normalizeCatalogTitle } from '../../src/lib/utils/catalog.ts';
+import { normalizeIsbn } from '../../src/lib/utils/isbn.ts';
 
 type Doc = Record<string, unknown>;
 

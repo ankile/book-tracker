@@ -8,7 +8,7 @@ const packageUrl = new URL('../package.json', import.meta.url);
 const functionsPackageUrl = new URL('../functions/package.json', import.meta.url);
 const firebaseRcUrl = new URL('../.firebaserc', import.meta.url);
 const functionsIndexUrl = new URL('../functions/src/index.ts', import.meta.url);
-const progressMigrationUrl = new URL('../migrate-reading-progress-sources.ts', import.meta.url);
+const progressMigrationUrl = new URL('../scripts/migrations/migrate-reading-progress-sources.ts', import.meta.url);
 const firestoreIndexesUrl = new URL('../firestore.indexes.json', import.meta.url);
 
 function section(source: string, start: string, end: string): string {
@@ -171,14 +171,14 @@ test('migration docs mark one-time rollouts complete and prescribe idempotency',
   assert.match(migrations, /proposed waiting period was superseded[^\n]*completed in the same release window/i);
   assert.match(migrations, /strict-TypeScript[\s\S]*?rollouts are complete/i);
   assert.equal(
-    migrations.match(/node <migration>\.ts --prod --apply/g)?.length,
+    migrations.match(/node scripts\/migrations\/<migration>\.ts --prod --apply/g)?.length,
     2,
     'the production procedure must prove an idempotent second apply',
   );
   assertOrdered(migrations, [
-    'node <migration>.ts --prod',
+    'node scripts/migrations/<migration>.ts --prod',
     'node db-snapshot.ts --prod',
-    'node <migration>.ts --prod --apply',
+    'node scripts/migrations/<migration>.ts --prod --apply',
     'node db-audit.ts --prod',
   ]);
 });
@@ -231,4 +231,12 @@ test('the progress migration traverses phantom users and logs its transaction pa
   const appliedLog = migration.indexOf('appliedPatch.currentPageUpdateId', transaction);
   assert.notEqual(transaction, -1, 'apply mode must return the patch chosen inside the transaction');
   assert.ok(appliedLog > transaction, 'apply mode must log the transaction-applied patch');
+});
+
+test('one-off migrations live under scripts/migrations, not the repository root', async () => {
+  const {readdir} = await import('node:fs/promises');
+  const root = await readdir(new URL('../', import.meta.url));
+  const stragglers = root.filter((name) =>
+    /^migrate-.*\.ts$/.test(name) && name !== 'migrate-lib.ts' || /-backfill\.ts$/.test(name));
+  assert.deepEqual(stragglers, []);
 });

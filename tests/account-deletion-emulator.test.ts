@@ -246,7 +246,7 @@ test('the purge script refuses a live account, dry-runs, and removes exactly one
   const auth = getAuth(purgeApp);
   await auth.createUser({ uid: gone, email: `${gone}@example.test` });
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const script = fileURLToPath(new URL('../migrate-purge-deleted-accounts.ts', import.meta.url));
+  const script = fileURLToPath(new URL('../scripts/migrations/migrate-purge-deleted-accounts.ts', import.meta.url));
   const purge = (uid: string, ...flags: string[]) => spawnSync('node', [script, uid, ...flags], {
     cwd: root,
     encoding: 'utf8',

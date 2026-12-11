@@ -4,14 +4,14 @@
 // everything it minted with its own run. Idempotent: a record dated no later
 // than that book is left alone, so a rerun plans nothing.
 //
-//   node migrate-catalog-creation-dates.ts                 # emulator dry-run
-//   node migrate-catalog-creation-dates.ts --apply         # emulator apply
-//   node migrate-catalog-creation-dates.ts --prod          # prod dry-run
-//   node migrate-catalog-creation-dates.ts --prod --apply  # prod apply (typed confirm)
+//   node scripts/migrations/migrate-catalog-creation-dates.ts                 # emulator dry-run
+//   node scripts/migrations/migrate-catalog-creation-dates.ts --apply         # emulator apply
+//   node scripts/migrations/migrate-catalog-creation-dates.ts --prod          # prod dry-run
+//   node scripts/migrations/migrate-catalog-creation-dates.ts --prod --apply  # prod apply (typed confirm)
 import { Timestamp } from 'firebase-admin/firestore';
 import { planCatalogCreatedAt } from './catalog-creation-dates-backfill.ts';
 import type { CreatorBook } from './catalog-creator-backfill.ts';
-import { connect, parseFlags } from './migrate-lib.ts';
+import { connect, parseFlags } from '../../migrate-lib.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 if (flags.rest.length > 0) throw new Error(`unexpected arguments ${flags.rest.join(' ')}`);

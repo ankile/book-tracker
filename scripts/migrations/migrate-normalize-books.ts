@@ -19,12 +19,12 @@
 //                                                  Toggl entryId)
 //   updatedAt                                   -> never written (batcher crashes)
 //
-//   node migrate-normalize-books.ts                    # emulator dry-run
-//   node migrate-normalize-books.ts --apply            # emulator apply
-//   node migrate-normalize-books.ts --prod             # prod dry-run
-//   node migrate-normalize-books.ts --prod --apply     # prod apply (typed confirm)
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { isFinished } from './src/lib/utils/finished.ts';
+//   node scripts/migrations/migrate-normalize-books.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-normalize-books.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-normalize-books.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-normalize-books.ts --prod --apply     # prod apply (typed confirm)
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { isFinished } from '../../src/lib/utils/finished.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 const { db } = await connect({ ...flags, confirmWrite: flags.apply });

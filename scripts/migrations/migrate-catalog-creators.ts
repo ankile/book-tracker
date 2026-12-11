@@ -4,12 +4,12 @@
 // that carries a creator is left alone, so a rerun plans nothing. A record
 // no personal book stands on is printed as a REVIEW line and skipped.
 //
-//   node migrate-catalog-creators.ts                 # emulator dry-run
-//   node migrate-catalog-creators.ts --apply         # emulator apply
-//   node migrate-catalog-creators.ts --prod          # prod dry-run
-//   node migrate-catalog-creators.ts --prod --apply  # prod apply (typed confirm)
+//   node scripts/migrations/migrate-catalog-creators.ts                 # emulator dry-run
+//   node scripts/migrations/migrate-catalog-creators.ts --apply         # emulator apply
+//   node scripts/migrations/migrate-catalog-creators.ts --prod          # prod dry-run
+//   node scripts/migrations/migrate-catalog-creators.ts --prod --apply  # prod apply (typed confirm)
 import { planCatalogCreators, type CreatorBook } from './catalog-creator-backfill.ts';
-import { connect, parseFlags } from './migrate-lib.ts';
+import { connect, parseFlags } from '../../migrate-lib.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 if (flags.rest.length > 0) throw new Error(`unexpected arguments ${flags.rest.join(' ')}`);

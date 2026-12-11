@@ -4,16 +4,16 @@
 // createdAt, or any update row. Idempotent: a second apply stamps nothing.
 // See last-read-at-migration.ts for the rule.
 //
-//   node migrate-last-read-at.ts                    # emulator dry-run
-//   node migrate-last-read-at.ts --apply            # emulator apply
-//   node migrate-last-read-at.ts --prod             # prod dry-run
-//   node migrate-last-read-at.ts --prod --apply     # prod apply (typed confirm)
+//   node scripts/migrations/migrate-last-read-at.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-last-read-at.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-last-read-at.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-last-read-at.ts --prod --apply     # prod apply (typed confirm)
 //
 // Every run prints one line per planned stamp (path, ISO date or null,
 // which rule chose it, and the book's updatedAt beside it), REVIEW lines
 // for books whose updatedAt is newer than the stamp — the books a metadata
 // edit had moved up the reading list — and a summary.
-import {parseFlags, connect} from './migrate-lib.ts';
+import {parseFlags, connect} from '../../migrate-lib.ts';
 import {planLastReadAt} from './last-read-at-migration.ts';
 
 const flags = parseFlags(process.argv.slice(2));

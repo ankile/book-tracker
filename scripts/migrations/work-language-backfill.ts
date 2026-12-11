@@ -10,7 +10,7 @@
 // hop through merged aliases; an unlinked book has none. Idempotent: a work
 // that carries the field and a book that carries a language, or carries ''
 // where nothing better is known, are left alone. Pure and deterministic.
-import { effectiveLanguage, languageForIsbn } from './shared/language.ts';
+import { effectiveLanguage, languageForIsbn } from '../../shared/language.ts';
 
 type Doc = Record<string, unknown>;
 

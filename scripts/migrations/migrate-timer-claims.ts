@@ -8,18 +8,18 @@
 // deterministic operation id when needed, and writes the matching lifecycle
 // document atomically. Malformed or multiple active timers crash.
 //
-//   node migrate-timer-claims.ts                    # emulator dry-run
-//   node migrate-timer-claims.ts --apply            # emulator apply
-//   node migrate-timer-claims.ts --prod             # prod dry-run
-//   node migrate-timer-claims.ts --prod --apply     # prod apply (typed confirm)
-import { parseFlags, connect } from './migrate-lib.ts';
+//   node scripts/migrations/migrate-timer-claims.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-timer-claims.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-timer-claims.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-timer-claims.ts --prod --apply     # prod apply (typed confirm)
+import { parseFlags, connect } from '../../migrate-lib.ts';
 import type { DocumentSnapshot } from 'firebase-admin/firestore';
 import {
   planTimerClaim,
   decodeMigratedTimerClaim,
   timerClaimPlanIsApplied,
   type MigratedTimerClaim,
-} from './timer-claim-migration.ts';
+} from '../../timer-claim-migration.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 if (flags.rest.length > 0) throw new Error(`unexpected arguments: ${flags.rest.join(' ')}`);

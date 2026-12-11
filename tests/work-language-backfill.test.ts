@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { planWorkLanguages, type LanguageBook } from '../work-language-backfill.ts';
+import { planWorkLanguages, type LanguageBook } from '../scripts/migrations/work-language-backfill.ts';
 
 type Doc = Record<string, unknown>;
 

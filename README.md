@@ -326,7 +326,8 @@ book-tracker/
 │   └── test/                Functions tests
 ├── tests/                   App, rules, migration, PWA, and artifact tests
 ├── docs/architecture/       Sanitized map sources and rendered images
-├── migrate-*.ts             One-time and maintenance migration tools
+├── scripts/migrations/      One-time and maintenance migration tools and their planners
+├── migrate-lib.ts           Target selection and connection helpers for migrations and db-*.ts
 ├── db-audit.ts              Read-only data consistency audit
 ├── db-snapshot.ts           Snapshot tool used before migrations
 ├── MIGRATIONS.md            Public-safe migration procedure and status ledger

@@ -8,7 +8,7 @@ import {
   planBookEditions,
   type BackfillBook,
   type BackfillInput,
-} from '../book-edition-backfill.ts';
+} from '../scripts/migrations/book-edition-backfill.ts';
 
 const book = (uid: string, bookId: string, data: Record<string, unknown>): BackfillBook => ({
   uid,

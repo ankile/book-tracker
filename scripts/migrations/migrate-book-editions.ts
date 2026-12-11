@@ -7,13 +7,13 @@
 // not decide (merged work, ISBN indexed elsewhere, tombstoned owner) are
 // printed as REVIEW lines and skipped.
 //
-//   node migrate-book-editions.ts                 # emulator dry-run
-//   node migrate-book-editions.ts --apply         # emulator apply
-//   node migrate-book-editions.ts --prod          # prod dry-run
-//   node migrate-book-editions.ts --prod --apply  # prod apply (typed confirm)
+//   node scripts/migrations/migrate-book-editions.ts                 # emulator dry-run
+//   node scripts/migrations/migrate-book-editions.ts --apply         # emulator apply
+//   node scripts/migrations/migrate-book-editions.ts --prod          # prod dry-run
+//   node scripts/migrations/migrate-book-editions.ts --prod --apply  # prod apply (typed confirm)
 import { Timestamp } from 'firebase-admin/firestore';
 import { planBookEditions, type BackfillBook } from './book-edition-backfill.ts';
-import { connect, parseFlags } from './migrate-lib.ts';
+import { connect, parseFlags } from '../../migrate-lib.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 if (flags.rest.length > 0) throw new Error(`unexpected arguments ${flags.rest.join(' ')}`);
