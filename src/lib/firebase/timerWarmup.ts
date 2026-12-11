@@ -21,7 +21,7 @@ let acceptWarming: Promise<void> = Promise.resolve();
 // Threeggle starts only if it still matches, and refuses with running_changed
 // and the current activity otherwise, which re-prompts (timerStart.ts). The
 // bound only limits how often a stale snapshot costs that extra round trip,
-// and keeps prefetches within the context callable's 60-per-hour quota.
+// and how often a visible list asks Threeggle again.
 export const CONTEXT_FRESH_MS = 2 * 60 * 1000;
 type ContextFetch = {
   startedAt: number;

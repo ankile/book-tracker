@@ -69,8 +69,15 @@ test('a persisted session shows the app layout at once and acts on nobody until 
   try {
     await signIn(page, reader.email, reader.title);
 
+    // Held until released; unroute would answer the held requests itself.
     const held: Route[] = [];
-    await page.route(ACCOUNT_LOOKUP, (route) => { held.push(route); });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(ACCOUNT_LOOKUP, async (route) => {
+      held.push(route);
+      await released;
+      await route.continue();
+    });
     await page.reload();
 
     const navigation = page.getByRole('navigation', { name: 'Primary navigation' });
@@ -82,8 +89,7 @@ test('a persisted session shows the app layout at once and acts on nobody until 
     await expect(page.getByText('Still connecting…')).toBeVisible({ timeout: 6_000 });
     expect(held.length).toBeGreaterThan(0);
 
-    await page.unroute(ACCOUNT_LOOKUP);
-    for (const route of held) await route.continue();
+    release();
     await expect(page.getByText(reader.title, { exact: true })).toBeVisible();
     await expect(navigation.getByRole('button', { name: '+ Add book', exact: true })).toBeEnabled();
     await expect(page.getByText('Still connecting…')).toHaveCount(0);
@@ -105,16 +111,22 @@ test('a persisted session Auth rejects falls back to sign-in, never to the signe
   try {
     await signIn(page, reader.email, reader.title);
 
+    // Held until released; unroute would answer the held requests itself.
     const held: Route[] = [];
-    await page.route(ACCOUNT_LOOKUP, (route) => { held.push(route); });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(ACCOUNT_LOOKUP, async (route) => {
+      held.push(route);
+      await released;
+      await route.continue();
+    });
     await page.reload();
     await expect(page.getByRole('button', { name: '+ Add book', exact: true })).toBeDisabled();
     await expect.poll(() => held.length).toBeGreaterThan(0);
 
     // The account is gone by the time Auth gets through.
     await reader.auth.deleteUser(reader.uid);
-    await page.unroute(ACCOUNT_LOOKUP);
-    for (const route of held) await route.continue();
+    release();
 
     await expect(page.getByRole('button', { name: 'Log in', exact: true })).toBeVisible();
     await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toHaveCount(0);

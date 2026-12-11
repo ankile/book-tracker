@@ -705,7 +705,7 @@ test.describe("mobile layout", () => {
   });
 });
 
-test("an idle visible reading list warms both timer callables once per throttle window", async ({
+test("an idle visible reading list warms accept and prefetches context once per window", async ({
   page,
 }) => {
   const f = await fixture("none");
@@ -720,13 +720,18 @@ test("an idle visible reading list warms both timer callables once per throttle 
   await f.db
     .doc("configuration/timeTracking")
     .set({ threeggleEnabled: true, timerWriteVersion: 2 });
+  // Accept is warmed with {warmup:true}; context is fetched for real (the
+  // start uses the prefetched snapshot), which also warms its instance.
   const warmups: string[] = [];
   page.on("request", (request) => {
     const name = /\/(timetracking-(?:accept|context))$/.exec(request.url())?.[1];
+    if (!name || request.method() !== "POST") return;
+    const body = request.postData();
     if (
-      name &&
-      request.method() === "POST" &&
-      request.postData() === JSON.stringify({ data: { warmup: true } })
+      (name === "timetracking-accept" &&
+        body === JSON.stringify({ data: { warmup: true } })) ||
+      (name === "timetracking-context" &&
+        body === JSON.stringify({ data: { includeProjects: false } }))
     )
       warmups.push(name);
   });
