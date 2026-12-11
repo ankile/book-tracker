@@ -178,6 +178,9 @@ function fakeServiceWorker(options: { waiting: boolean; activates: boolean; cont
     messages,
     updates: () => updates,
     registration,
+    // The new worker takes control now, for a test that must see the page
+    // before and after it does without racing a timer.
+    takeControl: () => { for (const listener of listeners) listener(); },
     // The browser fills in `waiting` on the live registration object when an
     // install finishes.
     finishInstall: () => { registration.waiting = makeWaiting(); },
@@ -238,7 +241,7 @@ test('before a new release exists, navigation stays client-side', async () => {
 });
 
 test('after a release, the next link tap hands over to the waiting worker, then loads the page in full', async () => {
-  const worker = fakeServiceWorker({ waiting: true, activates: true });
+  const worker = fakeServiceWorker({ waiting: true, activates: false });
   const browser = await mountPage(worker.container);
   updatedState.current = true;
 
@@ -252,7 +255,8 @@ test('after a release, the next link tap hands over to the waiting worker, then 
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(worker.messages, ['book-tracker:skip-waiting']);
   assert.equal(browser.location.href, 'https://book.test/', 'waits for the new worker to take control');
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  worker.takeControl();
+  await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(browser.location.href, 'https://book.test/finished?x=1');
 });
 
