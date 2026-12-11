@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bridge harness</title>
+<style>
+  body { margin: 0; padding: calc(env(safe-area-inset-top) + 12px) 16px 24px; font: 15px -apple-system, sans-serif; background: #35686a; color: #fff; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  button { display: block; width: 100%; margin: 8px 0; padding: 12px; font-size: 16px; border: 0; border-radius: 10px; background: #fff; color: #35686a; font-weight: 600; }
+  #log { margin-top: 12px; padding: 10px; background: rgba(0,0,0,.25); border-radius: 10px; font: 12px ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Book Tracker bridge harness</h1>
+<div id="status">no timer</div>
+<button id="hello">hello</button>
+<button id="start">timer: start a new timer</button>
+<button id="clear">timer: null</button>
+<button id="handled">stopHandled (last stop)</button>
+<button id="signedOut">signedOut</button>
+<div id="log"></div>
+<script>
+  const handler = window.webkit?.messageHandlers?.bookTracker;
+  const logEl = document.getElementById("log");
+  let lastStop = null;
+  let timer = null;
+
+  function log(line) {
+    logEl.textContent = `${new Date().toLocaleTimeString()} ${line}\n` + logEl.textContent;
+  }
+
+  async function post(message) {
+    try {
+      const reply = await handler.postMessage({ v: 1, ...message });
+      log(`${message.type} -> ${JSON.stringify(reply)}`);
+      return reply;
+    } catch (error) {
+      log(`${message.type} rejected: ${error.message ?? error}`);
+    }
+  }
+
+  function showTimer() {
+    document.getElementById("status").textContent = timer ? `timer ${timer.timerId}` : "no timer";
+  }
+
+  document.getElementById("hello").onclick = async () => {
+    const reply = await post({ type: "hello" });
+    if (reply?.pendingStop) { lastStop = reply.pendingStop; log(`pendingStop ${JSON.stringify(reply.pendingStop)}`); }
+  };
+  document.getElementById("start").onclick = () => {
+    timer = {
+      timerId: `harness-${Date.now()}`,
+      bookId: "harness-book",
+      title: "The Left Hand of Darkness",
+      currentPage: 112,
+      pageCount: 304,
+      startedAtMs: Date.now() - 12 * 60 * 1000,
+    };
+    showTimer();
+    post({ type: "timer", uid: "harness-uid", timer });
+  };
+  document.getElementById("clear").onclick = () => {
+    timer = null;
+    showTimer();
+    post({ type: "timer", uid: "harness-uid", timer: null });
+  };
+  document.getElementById("handled").onclick = () => {
+    if (!lastStop) { log("no stop to handle"); return; }
+    post({ type: "stopHandled", timerId: lastStop.timerId });
+  };
+  document.getElementById("signedOut").onclick = () => post({ type: "signedOut" });
+
+  window.addEventListener("booktracker-native", (event) => {
+    lastStop = event.detail;
+    log(`EVENT booktracker-native ${JSON.stringify(event.detail)}`);
+  });
+
+  if (!handler) {
+    log("no bookTracker handler");
+  } else {
+    document.getElementById("hello").click();
+  }
+</script>
+</body>
+</html>

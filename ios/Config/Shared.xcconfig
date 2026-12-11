@@ -1,0 +1,3 @@
+// Signing comes from the gitignored ios/Local.xcconfig, which sets
+// DEVELOPMENT_TEAM. Simulator builds work without it.
+#include? "../Local.xcconfig"
