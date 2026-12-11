@@ -132,9 +132,14 @@ export async function inspectThreeggle(token: string, includeProjects = true) {
     client: "book-tracker",
     action: "context",
   });
+  // A throttled or failing Threeggle is an outage, not a refusal: the client
+  // falls back to a durable local timer on `unavailable`, but treats
+  // `failed-precondition` as a broken connection the reader must fix.
   if (!response.response.ok)
     throw new HttpsError(
-      "failed-precondition",
+      response.status === 429 || response.status >= 500
+        ? "unavailable"
+        : "failed-precondition",
       "Threeggle refused this timer connection.",
       { code: response.response.error.code },
     );

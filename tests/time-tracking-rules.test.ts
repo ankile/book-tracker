@@ -8,7 +8,7 @@ import {
   assertSucceeds,
 } from "@firebase/rules-unit-testing";
 import type { RulesTestEnvironment } from "@firebase/rules-unit-testing";
-import { doc, setDoc, updateDoc, getDoc, writeBatch } from "firebase/firestore";
+import { doc, setDoc, updateDoc, getDoc, writeBatch, Timestamp } from "firebase/firestore";
 import {
   claimV2,
   idleV2,
@@ -297,4 +297,18 @@ test("an acknowledgement alone and a duplicate operation ID cannot create activi
   );
   await assertSucceeds(startBatch(intent));
   await assertFails(startBatch(intent));
+});
+test("a full legacy queue-row counter no longer blocks a queued stop", async () => {
+  await seed();
+  const intent = makeIntent();
+  await assertSucceeds(startBatch(intent));
+  // Nothing updates functionQuotas/timeTrackingQueueRows any more, so a
+  // counter left full by the removed hourly layer must not refuse a row.
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(
+      doc(context.firestore(), "users", uid, "functionQuotas", "timeTrackingQueueRows"),
+      { count: 61, windowStartedAt: Timestamp.now() },
+    );
+  });
+  await assertSucceeds(stopBatch(localTimer(intent)).commit());
 });

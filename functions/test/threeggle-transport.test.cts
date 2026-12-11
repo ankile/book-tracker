@@ -150,3 +150,35 @@ test("timer issue projection excludes descriptions, snapshots, tokens and raw er
   }: typeof import("../src/decoders") = require("../lib/decoders");
   assert.throws(() => decodeIssueReport(issue));
 });
+
+// The client falls back to a durable local timer only on `unavailable`; a
+// `failed-precondition` tells the reader their connection is broken. A
+// throttled or failing Threeggle must read as the former.
+test("inspect maps a throttled or failing Threeggle to unavailable, a refusal to failed-precondition", async (t) => {
+  const {inspectThreeggle}: typeof import("../src/timeTrackingConnections") =
+    require("../lib/timeTrackingConnections");
+  delete process.env.FUNCTIONS_EMULATOR;
+  delete process.env.THREEGGLE_LOCAL_MODE;
+  process.env.THREEGGLE_API_URL = "https://threeggle.example/api/time-tracking/v1";
+  const cases: Array<[number, string, string]> = [
+    [429, "rate_limited", "unavailable"],
+    [503, "index_not_ready", "unavailable"],
+    [500, "index_not_ready", "unavailable"],
+    [401, "unauthorized", "failed-precondition"],
+    [403, "forbidden", "failed-precondition"],
+  ];
+  for (const [status, code, expected] of cases) {
+    t.mock.method(globalThis, "fetch", async () =>
+      new Response(
+        JSON.stringify({apiVersion: 1, ok: false, error: {code, message: "x"}}),
+        {status, headers: {"Content-Type": "application/json"}},
+      ),
+    );
+    await assert.rejects(inspectThreeggle("synthetic", false), (error: unknown) => {
+      assert.ok(typeof error === "object" && error !== null && "code" in error);
+      assert.equal(error.code, expected, `HTTP ${status}`);
+      return true;
+    });
+    t.mock.restoreAll();
+  }
+});

@@ -925,10 +925,7 @@ export async function processTimerQueue(
     provider: item.intent.connection.provider,
     status: outcome.status,
   });
-  if (
-    recorded &&
-    ["terminal", "paused", "outcome-unknown"].includes(outcome.status)
-  ) {
+  if (recorded && reportsFailure(item.intent.action, outcome)) {
     const failed = { ...item, status: outcome.status, errorCode: outcome.code };
     logger.warn(
       "time_tracking.operation_failed",
@@ -965,6 +962,17 @@ export function conflictEntries(
   return response.error.details && "entries" in response.error.details
     ? response.error.details.entries
     : [];
+}
+
+// Which recorded outcomes are operational failures worth an issue. A start
+// refused with running_changed is the expected answer to a stale prefetched
+// context: the client re-prompts with the activity Threeggle reported.
+export function reportsFailure(
+  action: QueueV2["intent"]["action"],
+  outcome: { status: string; code?: string | null },
+): boolean {
+  if (action === "start" && outcome.code === "running_changed") return false;
+  return ["terminal", "paused", "outcome-unknown"].includes(outcome.status);
 }
 
 export function timerFailureIssue(item: QueueV2) {

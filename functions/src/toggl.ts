@@ -21,7 +21,6 @@ import {
   TOGGL_QUEUE_WINDOW_MS,
 } from "./togglQueueLimits";
 import {markCorrelatedStopFailure} from "./toggl-recovery";
-import {logAppCheckPresence} from "./appCheck";
 import {
   ActiveTimer,
   TimerClaim,
@@ -160,7 +159,6 @@ exports.savetoken = functions
     enforceAppCheck: true,
   })
   .https.onCall(async (data: unknown, context) => {
-    logAppCheckPresence("toggl.savetoken", context);
     const uid = requireUid(context);
     const {token} = decodeSaveTokenRequest(data, invalidArgument);
 
@@ -182,7 +180,6 @@ exports.cleartoken = functions
     enforceAppCheck: true,
   })
   .https.onCall(async (data: unknown, context) => {
-    logAppCheckPresence("toggl.cleartoken", context);
     const uid = requireUid(context);
     decodeEmptyCallableRequest(data, invalidArgument);
     requireVerifiedUid(context);
@@ -202,7 +199,6 @@ exports.start = functions
     enforceAppCheck: true,
   })
   .https.onCall(async (data: unknown, context) => {
-    logAppCheckPresence("toggl.start", context);
     const uid = requireUid(context);
     const {bookId} = decodeBookCallableRequest(data, invalidArgument);
     const toggl = await getTogglConfig(uid);
@@ -356,7 +352,6 @@ exports.stop = functions
     enforceAppCheck: true,
   })
   .https.onCall(async (data: unknown, context) => {
-    logAppCheckPresence("toggl.stop", context);
     const uid = requireUid(context);
     const {bookId} = decodeBookCallableRequest(data, invalidArgument);
 
@@ -451,7 +446,6 @@ exports.clearstopping = functions
     enforceAppCheck: true,
   })
   .https.onCall(async (data: unknown, context) => {
-    logAppCheckPresence("toggl.clearstopping", context);
     const uid = requireUid(context);
     const {bookId} = decodeBookCallableRequest(data, invalidArgument);
     const userRef = db.doc(`users/${uid}`);

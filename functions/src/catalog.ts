@@ -39,7 +39,6 @@ import {matchedWordEstimate} from "./shared/wordEstimate";
 
 export {normalizeCatalogTitle};
 import {CALLABLE_MAX_INSTANCES, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} from "./runtime";
-import {logAppCheckPresence} from "./appCheck";
 
 const db = getFirestore();
 
@@ -1437,7 +1436,6 @@ exports.search = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<{results: CatalogSearchResult[]}> => {
-  logAppCheckPresence("catalog.search", context);
   const uid = requireVerifiedUid(context);
   const request: CatalogSearchRequest = decodeCatalogSearchRequest(data, invalidArgument);
   await requireLiveUser(uid);
@@ -1460,7 +1458,6 @@ exports.create = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<CatalogCreateResult> => {
-  logAppCheckPresence("catalog.create", context);
   const uid = requireVerifiedUid(context);
   const request = decodeCatalogCreateRequest(data, invalidArgument);
   await requireLiveUser(uid);
@@ -1471,7 +1468,6 @@ exports.addedition = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<CatalogCreateResult> => {
-  logAppCheckPresence("catalog.addedition", context);
   const uid = requireVerifiedUid(context);
   const request = decodeCatalogAddEditionRequest(data, invalidArgument);
   await requireLiveUser(uid);
@@ -1482,7 +1478,6 @@ exports.setwordestimate = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<{stored: true; measuredAt: string}> => {
-  logAppCheckPresence("catalog.setwordestimate", context);
   const uid = requireVerifiedUid(context);
   const request = decodeSetWordEstimateRequest(data, invalidArgument);
   await requireLiveUser(uid);
@@ -1493,7 +1488,6 @@ exports.ensureauthors = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<{authorIds: string[]}> => {
-  logAppCheckPresence("catalog.ensureauthors", context);
   const uid = requireVerifiedUid(context);
   const request = decodeEnsureCatalogAuthorsRequest(data, invalidArgument);
   await requireLiveUser(uid);
@@ -1646,7 +1640,6 @@ exports.workreaders = callable.https.onCall(async (
   omittedAttempts: number;
   nextCursor: string | null;
 }> => {
-  logAppCheckPresence("catalog.workreaders", context);
   const startedAt = Date.now();
   const uid = requireVerifiedUid(context);
   const request = decodeWorkReadersRequest(data, invalidArgument);

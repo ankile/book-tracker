@@ -24,15 +24,10 @@ service cloud.firestore {
       allow read: if request.auth != null && userId == request.auth.uid;
       allow create: if request.auth != null && userId == request.auth.uid
                     && verifiedAccount()
-                    && v2RowsAvailable(userId)
                     && v2InitialQueue(request.resource.data, operationId)
                     && request.resource.data.intent.connection.provider != 'none'
                     && getAfter(/databases/$(database)/documents/users/$(userId)/timerOperations/$(operationId)).data.intent == request.resource.data.intent
                     && !exists(/databases/$(database)/documents/users/$(userId)/timerOperations/$(operationId));
-    }
-    function v2RowsAvailable(userId) {
-      let path = /databases/$(database)/documents/users/$(userId)/functionQuotas/timeTrackingQueueRows;
-      return !exists(path) || get(path).data.windowStartedAt <= request.time - duration.value(3600,'s') || get(path).data.count < 60;
     }
     function v2Id(id) {
       return id is string && id.matches('[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}');

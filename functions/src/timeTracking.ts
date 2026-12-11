@@ -1,5 +1,4 @@
 import { phaseTimer } from "./phaseTiming";
-import { logAppCheckPresence } from "./appCheck";
 import * as functions from "firebase-functions/v1";
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import {
@@ -90,14 +89,12 @@ async function warmUp(
   return { warm: true };
 }
 exports.inspect = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.inspect", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   await connectionQuota(uid);
   return inspectThreeggle(text(d.token, 4096));
 });
 exports.connect = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.connect", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (
@@ -128,7 +125,6 @@ exports.connect = callable.https.onCall(async (data: unknown, context) => {
   return { connection };
 });
 exports.context = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.context", context);
   const warm = await warmUp(data, context);
   if (warm) return warm;
   const timing = phaseTimer("timetracking.context_timing");
@@ -166,7 +162,6 @@ exports.context = callable.https.onCall(async (data: unknown, context) => {
   return inspected;
 });
 exports.accept = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.accept", context);
   const warm = await warmUp(data, context);
   if (warm) return warm;
   const uid = requireVerifiedUid(context),
@@ -184,7 +179,6 @@ exports.accept = callable.https.onCall(async (data: unknown, context) => {
   return { accepted: true, operationId: intent.operationId };
 });
 exports.retry = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.retry", context);
   const uid = requireVerifiedUid(context),
     id = operation(input(data).operationId);
   await retryTimerOperation(uid, id);
@@ -192,7 +186,6 @@ exports.retry = callable.https.onCall(async (data: unknown, context) => {
   return { accepted: true };
 });
 exports.replace = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.replace", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (d.reviewed !== true)
@@ -211,7 +204,6 @@ exports.replace = callable.https.onCall(async (data: unknown, context) => {
   return { accepted: true };
 });
 exports.clear = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.clear", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (d.remoteChecked !== true)
@@ -224,7 +216,6 @@ exports.clear = callable.https.onCall(async (data: unknown, context) => {
 });
 exports.acknowledgelegacy = callable.https.onCall(
   async (data: unknown, context) => {
-    logAppCheckPresence("timetracking.acknowledgelegacy", context);
     const uid = requireVerifiedUid(context),
       d = input(data);
     if (d.remoteChecked !== true)
@@ -306,7 +297,6 @@ exports.syncqueue = onDocumentWritten(
 );
 
 exports.acknowledge = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.acknowledge", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (d.readingChecked === true) {
@@ -323,7 +313,6 @@ exports.acknowledge = callable.https.onCall(async (data: unknown, context) => {
 });
 
 exports.sweep = callable.https.onCall(async (_data: unknown, context) => {
-  logAppCheckPresence("timetracking.sweep", context);
   const uid = requireVerifiedUid(context);
   const [, rows] = await Promise.all([
     requireLiveUser(uid),

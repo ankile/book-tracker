@@ -412,3 +412,16 @@ test("the queue trigger takes over a row whose worker died once its lease runs o
   assert.equal(leased.store.docs[leased.path]?.status, "synced");
   assert.ok(leased.unsubscribed);
 });
+
+// A stale prefetched context makes running_changed an expected answer to a
+// start: the client re-prompts. Every other terminal, paused or
+// outcome-unknown result is still reported as an issue.
+test("a start refused with running_changed is not reported as an operation failure", () => {
+  const {reportsFailure} = queueModule;
+  assert.equal(reportsFailure("start", {status: "terminal", code: "running_changed"}), false);
+  assert.equal(reportsFailure("start", {status: "terminal", code: "project_not_found"}), true);
+  assert.equal(reportsFailure("stop", {status: "terminal", code: "running_changed"}), true);
+  assert.equal(reportsFailure("start", {status: "paused", code: "unauthorized"}), true);
+  assert.equal(reportsFailure("stop", {status: "outcome-unknown", code: null}), true);
+  assert.equal(reportsFailure("start", {status: "synced", code: null}), false);
+});
