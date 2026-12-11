@@ -88,8 +88,12 @@ test('the README documents the current routine release without completed migrati
     'npm run pages:deploy',
     'npm run deploy:backend',
     'firebase-tools@15.24.0',
+    'npm run pages:purge',
     'npm run release:verify',
+    'npm run release:guard',
   ]);
+  assert.match(deployment, /refuses a working tree with\s+staged, unstaged or untracked changes/i);
+  assert.match(deployment, /carries the live release's bundle files into the upload/i);
   assert.match(deployment, /site and the public profile renderer are coupled/i);
   assert.match(deployment, /release both together,\s+never one\s+by\s+itself/i);
   assert.match(deployment, /site-only release[\s\S]*blank/i);
@@ -231,6 +235,20 @@ test('the progress migration traverses phantom users and logs its transaction pa
   const appliedLog = migration.indexOf('appliedPatch.currentPageUpdateId', transaction);
   assert.notEqual(transaction, -1, 'apply mode must return the patch chosen inside the transaction');
   assert.ok(appliedLog > transaction, 'apply mode must log the transaction-applied patch');
+});
+
+test('the release script guards, deploys both sides, purges the edge, then verifies', async () => {
+  const scripts = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
+  assert.equal(
+    scripts.release,
+    'npm run pages:deploy && npm run deploy:backend && npm run pages:purge && npm run release:verify',
+  );
+  // Each deploy refuses an uncommitted tree before it builds or uploads anything.
+  assert.match(scripts['pages:deploy'], /^npm run release:guard && /);
+  assert.match(scripts['deploy:backend'], /^npm run release:guard && /);
+  assert.doesNotMatch(scripts['pages:deploy'], /--commit-dirty/);
+  assert.equal(scripts['release:guard'], 'node release-guard.ts');
+  assert.equal(scripts['pages:purge'], 'node purge-edge.ts');
 });
 
 test('one-off migrations live under scripts/migrations, not the repository root', async () => {

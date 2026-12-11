@@ -155,6 +155,11 @@ enrich-*.txt
 firestore-debug.log
 .env*
 !.env.example
+# The production Functions environment holds only Threeggle's public API
+# URL; it is committed so a release from a clean worktree deploys it
+# (release-guard.ts refuses a deploy without it). Never put a secret here:
+# secrets go to Secret Manager.
+!/functions/.env.book-tracker-d8f24
 
 # Cloudflare Pages upload directory (cloudflare/assemble.ts)
 .pages-dist/
