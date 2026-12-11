@@ -5,13 +5,15 @@ Live Activity on the lock screen and in the Dynamic Island. The interface with
 the web page and the backend is `docs/ios-live-activity.md`.
 
 - `App/`: the app. A full-screen `WKWebView`, the `bookTracker` bridge
-  (`Bridge/`), the Live Activity controller (`LiveActivity/`), the token
-  reporter (`Reporting/`), Keychain storage (`Storage/`) and the DEBUG bridge
-  harness (`Debug/harness.html`).
+  (`Bridge/`), the Live Activity controller and its ActivityKit seam
+  (`LiveActivity/`), the token reporter (`Reporting/`), Keychain storage
+  (`Storage/`), the gate that holds the start until the phone's first unlock
+  (`StartGate.swift`) and the DEBUG bridge harness (`Debug/harness.html`).
 - `Widget/`: the widget extension: lock screen and Dynamic Island views.
 - `Shared/`: compiled into both targets: `ReadingActivityAttributes` and the
   Stop intent.
-- `Tests/`: unit tests.
+- `Tests/`: unit tests. `FakeActivityKit.swift` stands in for ActivityKit, so
+  the controller and the bridge handler are tested without a Live Activity.
 
 The Xcode project is generated from `project.yml` and is not committed.
 

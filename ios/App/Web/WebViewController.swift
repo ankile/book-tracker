@@ -127,7 +127,12 @@ final class WebViewController: UIViewController {
             arguments: ["detail": detail],
             in: nil,
             in: .page
-        )
+        ) { result in
+            // The request stays in the inbox, so the next `hello` hands it over.
+            if case .failure(let error) = result {
+                log.error("stop event not delivered: \(error.localizedDescription)")
+            }
+        }
     }
 
     private func isAppURL(_ url: URL) -> Bool {

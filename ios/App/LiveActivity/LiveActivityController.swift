@@ -74,10 +74,12 @@ final class LiveActivityController {
     }
 
     /// Everything the backend should know, sent after a new registration.
+    /// `live()` holds one activity per timer here: `apply` has already begun
+    /// ending any duplicate.
     func snapshot() -> ReportChange {
         ReportChange(
             pushToStartToken: pushToStartToken,
-            activities: live().filter(isKept).map {
+            activities: live().map {
                 ReportedActivity(timerId: $0.attributes.timerId, updateToken: $0.pushToken?.hex)
             }
         )
