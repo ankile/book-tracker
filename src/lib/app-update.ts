@@ -24,6 +24,10 @@ let stopLaunchHandover = () => {};
 // same tick). `waiting` is a live attribute: it fills in when an install
 // finishes, without a new lookup.
 let registration: ServiceWorkerRegistration | undefined;
+// Set once another worker has taken control of this page since it loaded:
+// another tab handed over to a new release, and this page still runs the
+// old one. Nothing is left waiting, yet a full load lands on the new release.
+let controllerReplaced = false;
 
 // An installed app kept in memory never reloads by itself, and the service
 // worker answers every app navigation from its own cached release. Each
@@ -44,8 +48,15 @@ export function checkForUpdatesOnResume(): () => void {
       })
     );
   };
+  const onControllerChange = () => {
+    controllerReplaced = true;
+  };
   document.addEventListener('visibilitychange', onVisibilityChange);
-  return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  navigator.serviceWorker?.addEventListener('controllerchange', onControllerChange);
+  return () => {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    navigator.serviceWorker?.removeEventListener('controllerchange', onControllerChange);
+  };
 }
 
 // Once a newer release exists, the next tap on a link to another page becomes
@@ -62,7 +73,7 @@ export function checkForUpdatesOnResume(): () => void {
 // install failed) the current worker would answer with this same release, so
 // the navigation stays client-side and a later tap tries again. A page no
 // worker controls loads from the network, which already serves the new
-// release.
+// release, and so does a page whose controller another tab already replaced.
 export function loadNewReleaseOnNavigate(navigation: {
   type: string;
   from: { url: URL } | null;
@@ -74,7 +85,7 @@ export function loadNewReleaseOnNavigate(navigation: {
   if (navigation.type !== 'link' || navigation.to.url.pathname === navigation.from?.url.pathname) return;
   const container = navigator.serviceWorker;
   const waiting = registration?.waiting ?? null;
-  if (container?.controller && waiting === null) return;
+  if (container?.controller && waiting === null && !controllerReplaced) return;
   const target = navigation.to.url.href;
   navigation.cancel();
   void (waiting === null || container === undefined
@@ -125,7 +136,12 @@ export function loadNewReleaseAtLaunch(): () => void {
       if (stopped || waiting === null || document.visibilityState !== 'visible') return;
       stop();
       sessionStorage.setItem(LAUNCH_TAKEOVER_KEY, String(Date.now()));
-      void activate(container, waiting).then(() => location.reload());
+      // A hold that lands while the new worker takes over keeps this page:
+      // it is then the old release under the new worker, and the next link
+      // tap loads the new one (controllerReplaced).
+      void activate(container, waiting).then(() => {
+        if (!launchHeld) location.reload();
+      });
     };
     // The browser sets `waiting` before it reports the install finished;
     // until then (or if the install fails) takeOver finds nothing waiting.

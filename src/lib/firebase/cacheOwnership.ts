@@ -12,7 +12,15 @@
 // would leave the first one's reads and writes failing. It keeps multi-tab
 // sync like any browser tab. iPadOS asks for the desktop site and reports a
 // Mac user agent; a touch screen tells it apart from a Mac.
-export function ownsCacheOutright(nav: { standalone?: boolean; userAgent: string; maxTouchPoints: number }): boolean {
+//
+// The iPhone app's shell (inShell: src/lib/native/shell.ts) is one web view
+// over the app's own storage, opens no other, and does not report
+// standalone: it owns the cache like a home-screen app.
+export function ownsCacheOutright(
+  nav: { standalone?: boolean; userAgent: string; maxTouchPoints: number },
+  inShell: boolean,
+): boolean {
+  if (inShell) return true;
   if (nav.standalone !== true) return false;
   return /\b(?:iPhone|iPad|iPod)\b/.test(nav.userAgent)
     || (/\bMacintosh\b/.test(nav.userAgent) && nav.maxTouchPoints > 1);

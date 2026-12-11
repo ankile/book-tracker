@@ -51,22 +51,24 @@ test('auth reports the first auth event and the shell reads the persisted sessio
 
 test('the installed iPhone app takes single-tab ownership of the Firestore cache; tabs keep multi-tab', () => {
   const db = readFileSync('src/lib/firebase/db.ts', 'utf8');
-  assert.match(db, /const singleWindow = typeof navigator !== 'undefined'\s*&& ownsCacheOutright\(navigator as Navigator & \{ standalone\?: boolean \}\);/);
+  assert.match(db, /const singleWindow = typeof navigator !== 'undefined'\s*&& ownsCacheOutright\(navigator as Navigator & \{ standalone\?: boolean \}, nativeShell\(\) !== null\);/);
   assert.match(db, /tabManager: singleWindow\s*\? persistentSingleTabManager\(\{ forceOwnership: true \}\)\s*: persistentMultipleTabManager\(\),/);
   assert.match(db, /\}\);\nreloadOnFirestoreAssertion\(\);/);
 });
 
-test('only an iPhone or iPad home-screen app owns the cache outright; a Mac web app can open several windows', () => {
+test('only an iPhone or iPad home-screen app or the iPhone app shell owns the cache outright; a Mac web app can open several windows', () => {
   const iPhone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
   const iPadMini = 'Mozilla/5.0 (iPad; CPU OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
   // iPadOS requests the desktop site: a Mac user agent, but a touch screen.
   const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)';
-  assert.equal(ownsCacheOutright({ standalone: true, userAgent: iPhone, maxTouchPoints: 5 }), true);
-  assert.equal(ownsCacheOutright({ standalone: true, userAgent: iPadMini, maxTouchPoints: 5 }), true);
-  assert.equal(ownsCacheOutright({ standalone: true, userAgent: mac, maxTouchPoints: 5 }), true, 'iPad, desktop site');
-  assert.equal(ownsCacheOutright({ standalone: true, userAgent: mac, maxTouchPoints: 0 }), false, 'Mac web app (Add to Dock)');
-  assert.equal(ownsCacheOutright({ standalone: false, userAgent: iPhone, maxTouchPoints: 5 }), false, 'Safari tab on iPhone');
-  assert.equal(ownsCacheOutright({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0', maxTouchPoints: 0 }), false);
+  assert.equal(ownsCacheOutright({ standalone: true, userAgent: iPhone, maxTouchPoints: 5 }, false), true);
+  assert.equal(ownsCacheOutright({ standalone: true, userAgent: iPadMini, maxTouchPoints: 5 }, false), true);
+  assert.equal(ownsCacheOutright({ standalone: true, userAgent: mac, maxTouchPoints: 5 }, false), true, 'iPad, desktop site');
+  assert.equal(ownsCacheOutright({ standalone: true, userAgent: mac, maxTouchPoints: 0 }, false), false, 'Mac web app (Add to Dock)');
+  assert.equal(ownsCacheOutright({ standalone: false, userAgent: iPhone, maxTouchPoints: 5 }, false), false, 'Safari tab on iPhone');
+  assert.equal(ownsCacheOutright({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0', maxTouchPoints: 0 }, false), false);
+  // The iPhone app's shell: a WKWebView, which reports no standalone.
+  assert.equal(ownsCacheOutright({ userAgent: iPhone, maxTouchPoints: 5 }, true), true, 'iPhone app shell');
 });
 
 test('resume timing measures only real returns from the background, one sample each', async () => {
@@ -189,7 +191,9 @@ function fakeServiceWorker(options: { waiting: boolean; activates: boolean; cont
       ready: Promise.resolve(registration),
       getRegistration: async () => registration,
       addEventListener: (type: string, listener: () => void) => { if (type === 'controllerchange') listeners.add(listener); },
+      removeEventListener: (type: string, listener: () => void) => { if (type === 'controllerchange') listeners.delete(listener); },
     },
+    controllerListeners: () => listeners.size,
   };
 }
 
@@ -208,14 +212,18 @@ function navigation(href: string, options: { type?: string; from?: string; willU
 function installBrowser(container: unknown) {
   const location = { href: 'https://book.test/' };
   const listeners = new Map<string, () => void>();
+  const capture = new Map<string, unknown>();
   const document = {
     visibilityState: 'visible',
-    addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
+    addEventListener: (type: string, listener: () => void, options?: unknown) => {
+      listeners.set(type, listener);
+      capture.set(type, options);
+    },
     removeEventListener: (type: string) => listeners.delete(type),
   };
   Object.defineProperty(globalThis, 'navigator', { value: { serviceWorker: container }, configurable: true });
   Object.assign(globalThis, { location, document });
-  return { location, document, listeners };
+  return { location, document, listeners, capture };
 }
 
 // The page as the root layout mounts it: the resume hook holds the ready
@@ -394,11 +402,13 @@ function launchWorker(options: { waiting?: boolean; activates?: boolean; control
     messages,
     registration,
     startInstall,
+    takeControl: () => { for (const listener of controllerListeners) listener(); },
     container: {
       controller: options.controlled === false ? null : {},
       ready: Promise.resolve(registration),
       getRegistration: async () => registration,
       addEventListener: (type: string, listener: () => void) => { if (type === 'controllerchange') controllerListeners.add(listener); },
+      removeEventListener: (type: string, listener: () => void) => { if (type === 'controllerchange') controllerListeners.delete(listener); },
     },
   };
 }
@@ -423,6 +433,7 @@ test('at an untouched launch, a release already installed takes over and the pag
   assert.deepEqual(worker.messages, ['book-tracker:skip-waiting']);
   assert.equal(browser.reloads(), 1);
   assert.equal(browser.session.size, 1);
+  assert.equal(browser.listeners.has('pointerdown'), false, 'a tap during the handover changes nothing');
   // The reloaded page, still this session, never hands over at launch again.
   const again = launchBrowser(launchWorker({ waiting: true }).container, browser.session);
   loadNewReleaseAtLaunch();
@@ -445,6 +456,40 @@ test('a release that finishes installing during an untouched launch takes over t
   assert.equal(browser.reloads(), 1);
 });
 
+test('an install already running when the page mounts takes over when it finishes', async () => {
+  const worker = launchWorker();
+  const browser = launchBrowser(worker.container);
+  // updatefound fired before the page could listen for it.
+  const finish = worker.startInstall();
+  loadNewReleaseAtLaunch();
+  await settle();
+  assert.equal(browser.reloads(), 0, 'still installing');
+  finish();
+  await settle();
+  assert.deepEqual(worker.messages, ['book-tracker:skip-waiting']);
+  assert.equal(browser.reloads(), 1);
+});
+
+test('unmounting the layout calls the launch handover off and clears its timer', async (t) => {
+  const setTimeoutSpy = t.mock.method(globalThis, 'setTimeout');
+  const clearTimeoutSpy = t.mock.method(globalThis, 'clearTimeout');
+  const worker = launchWorker();
+  const browser = launchBrowser(worker.container);
+  const unmount = loadNewReleaseAtLaunch();
+  const window = setTimeoutSpy.mock.calls.find((call) => call.arguments[1] === LAUNCH_TAKEOVER_MS);
+  assert.ok(window, 'the launch window is timed');
+  await settle();
+  const finish = worker.startInstall();
+  unmount();
+  assert.ok(clearTimeoutSpy.mock.calls.some((call) => call.arguments[0] === window.result), 'its timer is cleared');
+  assert.equal(browser.listeners.has('pointerdown'), false);
+  assert.equal(browser.listeners.has('keydown'), false);
+  finish();
+  await settle();
+  assert.deepEqual(worker.messages, []);
+  assert.equal(browser.reloads(), 0);
+});
+
 test('a tap or a key before the install finishes leaves the new release to the next link tap', async () => {
   for (const type of ['pointerdown', 'keydown']) {
     const worker = launchWorker();
@@ -454,6 +499,8 @@ test('a tap or a key before the install finishes leaves the new release to the n
     const finish = worker.startInstall();
     const touch = browser.listeners.get(type);
     assert.ok(touch, type);
+    // Capture: a control that stops its event still counts as a touch.
+    assert.equal(browser.capture.get(type), true, `${type} listens in the capture phase`);
     touch();
     finish();
     await settle();
@@ -552,6 +599,46 @@ test('a stop filed before the launch handover starts keeps it from starting', as
   assert.deepEqual(worker.messages, []);
   assert.equal(browser.reloads(), 0);
   assert.equal(browser.listeners.has('pointerdown'), false);
+});
+
+test('a stop filed while the new worker is taking over keeps the page: no reload under the stop flow', async () => {
+  const { holdLaunchRelease, loadNewReleaseAtLaunch: launch } = await freshAppUpdate('held-in-flight');
+  const worker = launchWorker({ waiting: true, activates: false });
+  const browser = launchBrowser(worker.container);
+  launch();
+  await settle();
+  assert.deepEqual(worker.messages, ['book-tracker:skip-waiting'], 'the handover is in flight');
+  // The shell's hello reply carries a pending stop: requestStop holds.
+  holdLaunchRelease();
+  worker.takeControl();
+  await settle();
+  assert.equal(browser.reloads(), 0);
+});
+
+test('a page whose worker another tab replaced loads the new release on the next link tap', async () => {
+  const { checkForUpdatesOnResume: resume, loadNewReleaseOnNavigate: onNavigate } = await freshAppUpdate('replaced');
+  // Controlled, nothing waiting: another tab told the new worker to take over.
+  const worker = fakeServiceWorker({ waiting: false, activates: false });
+  const browser = installBrowser(worker.container);
+  const unmount = resume();
+  await settle(0);
+  updatedState.current = true;
+  try {
+    const before = navigation('https://book.test/me');
+    onNavigate(before);
+    assert.equal(before.cancelled(), 0, 'the old worker would answer with this release');
+    worker.takeControl();
+    const after = navigation('https://book.test/finished');
+    onNavigate(after);
+    assert.equal(after.cancelled(), 1);
+    await settle(0);
+    assert.deepEqual(worker.messages, [], 'nothing is waiting to be told');
+    assert.equal(browser.location.href, 'https://book.test/finished');
+  } finally {
+    updatedState.current = false;
+  }
+  unmount();
+  assert.equal(worker.controllerListeners(), 0, 'unmounting removes its controllerchange listener');
 });
 
 test('filing a lock-screen stop holds the launch handover before the stop flow sees it', () => {

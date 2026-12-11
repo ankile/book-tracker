@@ -107,14 +107,16 @@ import {
 } from './wordEstimateReads.ts';
 import { reloadOnFirestoreAssertion } from './firestoreRecovery.ts';
 import { ownsCacheOutright } from './cacheOwnership.ts';
+import { nativeShell } from '../native/shell.ts';
 import { emulatorPorts } from './emulatorPorts.ts';
 
 // Persistent local cache makes the app work offline: snapshots serve from
 // IndexedDB and writes queue locally, syncing when connectivity returns.
-// The installed iPhone/iPad app takes single-tab ownership of the cache;
-// browser tabs and Mac web apps keep multi-tab sync (cacheOwnership.ts).
+// The installed iPhone/iPad app and the iPhone app's shell take single-tab
+// ownership of the cache; browser tabs and Mac web apps keep multi-tab sync
+// (cacheOwnership.ts).
 const singleWindow = typeof navigator !== 'undefined'
-  && ownsCacheOutright(navigator as Navigator & { standalone?: boolean });
+  && ownsCacheOutright(navigator as Navigator & { standalone?: boolean }, nativeShell() !== null);
 const db = initializeFirestore(app, {
   localCache: persistentLocalCache({
     tabManager: singleWindow
