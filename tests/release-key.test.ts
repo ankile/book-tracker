@@ -74,42 +74,88 @@ test('the assembly writes HEAD\'s staged key into the worker', async () => {
 });
 
 // pages:activate, in a scratch repository holding the committed script.
-test('activation switches only HEAD\'s staged worker to the final key', async () => {
+// The live edge is a fake loaded before the script (FAKE_EDGE_RELEASE: the
+// worker release it serves through and renders for).
+const FAKE_EDGE = `
+const release = process.env.FAKE_EDGE_RELEASE;
+globalThis.fetch = async (input) => {
+  const url = new URL(String(input));
+  if (url.origin !== 'https://book.ankile.com') throw new Error('unexpected request ' + url);
+  globalThis.edgeReads = (globalThis.edgeReads ?? 0) + 1;
+  process.stderr.write('edge read ' + url.pathname + '\\n');
+  const body = url.pathname === '/sitemap.xml'
+    ? '<urlset><url><loc>https://book.ankile.com/profiles/ada</loc></url></urlset>'
+    : '<html></html>';
+  return new Response(body, {headers: {'X-Release': release, 'X-Rendered-For-Release': release}});
+};
+`;
+
+test('activation switches only HEAD\'s staged worker to the final key, and only while the live edge serves it', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'pages-activate-'));
   try {
     await mkdir(join(dir, 'cloudflare'));
     await mkdir(join(dir, '.pages-dist'));
-    for (const file of ['cloudflare/activate.ts', 'cloudflare/release-key.ts']) await copyFile(file, join(dir, file));
+    for (const file of ['cloudflare/activate.ts', 'cloudflare/release-key.ts', 'cloudflare/worker.ts', 'release-check.ts', '.gitignore']) {
+      await copyFile(file, join(dir, file));
+    }
+    await writeFile(join(dir, 'fake-edge.mjs'), FAKE_EDGE);
     const git = (...args: string[]) => execFileSync('git', args, {cwd: dir, encoding: 'utf8'}).trim();
     git('init', '-q');
-    git('add', 'cloudflare');
+    git('add', '.');
     git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'activate');
     const head = git('rev-parse', 'HEAD');
     const workerFile = join(dir, '.pages-dist/_worker.js');
-    const activate = () => {
+    const primingFile = join(dir, '.release-priming.json');
+    const activate = (edgeRelease: string) => {
       try {
-        return {ok: true, out: execFileSync(process.execPath, ['cloudflare/activate.ts'], {cwd: dir, encoding: 'utf8', stdio: 'pipe'})};
+        const out = execFileSync(process.execPath, ['--import', './fake-edge.mjs', 'cloudflare/activate.ts'], {
+          cwd: dir,
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: {...process.env, FAKE_EDGE_RELEASE: edgeRelease},
+        });
+        return {ok: true, out};
       } catch (error) {
         return {ok: false, out: String((error as {stderr: string}).stderr)};
       }
     };
     const source = await strippedWorker();
 
+    // The live edge serves another release (shipped since this one's
+    // pages:deploy), or this one already active: refused, nothing written.
     await writeFile(workerFile, withRelease(source, stagedRelease(head)));
-    const activated = activate();
+    for (const live of [stagedRelease(COMMIT), COMMIT, head]) {
+      const refused = activate(live);
+      assert.equal(refused.ok, false, live);
+      assert.match(refused.out, new RegExp(`activation refused:\\n- the live edge serves /sitemap\\.xml through worker release ${live}, not this release's staged ${head}-staged`));
+      assert.equal(releaseOf(await readFile(workerFile, 'utf8')), stagedRelease(head));
+      await assert.rejects(readFile(primingFile, 'utf8'), {code: 'ENOENT'});
+    }
+
+    const before = Date.now();
+    const activated = activate(stagedRelease(head));
     assert.equal(activated.ok, true, activated.out);
     assert.match(activated.out, new RegExp(`${head}-staged -> ${head}`));
     const after = await readFile(workerFile, 'utf8');
     assert.equal(releaseOf(after), head);
     assert.equal(after, withRelease(source, head));
+    // What release:verify reads: the primed profile and how long the
+    // staged entries stay, at most the edge TTL from the priming reads.
+    const priming = JSON.parse(await readFile(primingFile, 'utf8')) as {release: string; profilePath: string; primedUntil: number};
+    assert.equal(priming.release, head);
+    assert.equal(priming.profilePath, '/profiles/ada');
+    assert.ok(priming.primedUntil >= before + 300_000 && priming.primedUntil <= Date.now() + 300_000, String(priming.primedUntil));
+    // Not published: outside the upload directory, and ignored by git.
+    assert.equal(git('status', '--porcelain'), '');
 
     // Already active, assembled from another commit, or never assembled
-    // with a key: refused, the file untouched.
+    // with a key: refused before the edge is read, the file untouched.
     for (const release of [head, stagedRelease(COMMIT), 'unreleased']) {
       await writeFile(workerFile, withRelease(source, release));
-      const refused = activate();
+      const refused = activate(stagedRelease(head));
       assert.equal(refused.ok, false, release);
       assert.match(refused.out, new RegExp(`carries release ${release}, not HEAD's staged ${head}-staged`));
+      assert.doesNotMatch(refused.out, /edge read/);
       assert.equal(releaseOf(await readFile(workerFile, 'utf8')), release);
     }
   } finally {

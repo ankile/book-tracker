@@ -107,6 +107,20 @@ test('the README documents the current routine release without completed migrati
   // deploy:backend runs unattended; README says why --force is safe and needed.
   assert.ok(deployment.includes('npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force'));
   assert.match(deployment, /required to deploy event triggers that declare\s+`retry: true`, and to delete a function that was removed from source/);
+  // --force also deletes Firestore indexes and field overrides the file
+  // lacks; the README says so, and that the guard refuses first.
+  assert.match(deployment, /`--force` deletes more than functions/);
+  assert.match(deployment, /deletes every\s+Firestore composite index and every field override in the default database\s+that production has and `firestore\.indexes\.json` lacks/);
+  assert.match(deployment, /takes its TTL policy and its per-field index settings with it/);
+  assert.ok(deployment.includes('`npm run release:guard --\n--firestore-indexes`'), 'deploy:backend runs the index guard');
+  // The rendered-for echo is a proof only against a primed cache, within
+  // its TTL, and activation checks what is live first.
+  assert.match(deployment, /`pages:activate` does not trust `\.pages-dist\/` alone/);
+  assert.match(deployment, /no other release has shipped since/);
+  assert.match(deployment, /echo alone proves nothing on a cold cache/);
+  assert.match(deployment, /waits up to\s+a minute for the edge to serve the activated worker/);
+  assert.match(deployment, /fails if it reads the edge after they\s+expire/);
+  assert.doesNotMatch(deployment, /Run it on its own whenever the two sides may have\s+drifted/);
   assert.match(deployment, /App Check token lifetime at 24 hours/);
   assert.match(deployment, /ack\s+deadline is at least the trigger's 540-second timeout/);
   assert.match(deployment, /reads those too\s+and refuses one that sets `THREEGGLE_LOCAL_MODE`/);
@@ -268,7 +282,13 @@ test('the release script guards, sets App Check, deploys both sides, activates t
   // `firebase deploy` asks before deploying retry-enabled event triggers
   // and before deleting a function removed from source; --force answers so
   // an unattended release cannot stop at a prompt.
-  assert.equal(scripts['deploy:backend'], 'npm run release:guard && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force');
+  // --force also deletes the Firestore indexes and field overrides that
+  // firestore.indexes.json lacks, so the guard first refuses while
+  // production has any (release-check.ts, firestoreIndexDeletions).
+  assert.equal(
+    scripts['deploy:backend'],
+    'npm run release:guard -- --firestore-indexes && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force',
+  );
   // The functions-only deploy answers the same prompts the same way.
   const functionsScripts = (JSON.parse(await readFile(functionsPackageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
   // Like deploy:backend, it ships the working tree, so it refuses anything
@@ -277,7 +297,7 @@ test('the release script guards, sets App Check, deploys both sides, activates t
   assert.equal(scripts['pages:purge'], undefined);
   // Each deploy refuses an uncommitted tree before it builds or uploads anything.
   assert.match(scripts['pages:deploy'], /^npm run release:guard && /);
-  assert.match(scripts['deploy:backend'], /^npm run release:guard && /);
+  assert.match(scripts['deploy:backend'], /^npm run release:guard -- --firestore-indexes && /);
   assert.doesNotMatch(scripts['pages:deploy'], /--commit-dirty/);
   assert.equal(scripts['release:guard'], 'node release-guard.ts');
 });

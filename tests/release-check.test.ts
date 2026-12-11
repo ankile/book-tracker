@@ -8,10 +8,15 @@ import test from 'node:test';
 import {RELEASE_HEADER, RENDERED_FOR_RELEASE_HEADER} from '../cloudflare/worker.ts';
 import {
   immutableAssetPaths,
+  primeStagedRelease,
+  PROPAGATION_TIMEOUT_MS,
   releaseTreeProblems,
+  RENDERED_EDGE_TTL_MS,
   sitemapProfilePaths,
   threeggleEnvProblems,
   verifyRelease,
+  type Priming,
+  type ReleaseClock,
 } from '../release-check.ts';
 
 const endpoints = {site: 'https://site.test', origin: 'https://origin.test'};
@@ -31,6 +36,8 @@ const SITEMAP = `<?xml version="1.0"?><urlset><url><loc>https://site.test/profil
 
 type Reply = {status: number; type: string; body: string};
 
+const given = (value: string | null | undefined) => value === undefined ? RELEASE : value;
+
 // A site as Cloudflare Pages behaves: known bundle paths are assets, every
 // other path is the SPA shell with 200 text/html.
 function fakeFetch(parts: {
@@ -46,10 +53,19 @@ function fakeFetch(parts: {
   // profile and sitemap; defaults to HEAD's final key.
   edgeRenderedFor?: string | null;
   sitemapRenderedFor?: string | null;
+  // Pages propagation: the first this many edge reads of each rendered
+  // path still come through the staged worker.
+  stagedReads?: number;
   siteIndex: string;
   siteAssets: string[];
 }): typeof fetch & {requests: string[]} {
   const requests: string[] = [];
+  const edgeReads = new Map<string, number>();
+  const edgeRelease = (path: string, value: string | null | undefined): string | null => {
+    const read = (edgeReads.get(path) ?? 0) + 1;
+    edgeReads.set(path, read);
+    return read <= (parts.stagedReads ?? 0) ? `${RELEASE}-staged` : given(value);
+  };
   const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     requests.push(`${init?.method ?? 'GET'} ${url}`);
@@ -61,15 +77,14 @@ function fakeFetch(parts: {
         ...(renderedFor === null ? {} : {[RENDERED_FOR_RELEASE_HEADER]: renderedFor}),
       },
     });
-    const given = (value: string | null | undefined) => value === undefined ? RELEASE : value;
     const sitemap = parts.sitemap ?? {status: 200, type: 'application/xml', body: SITEMAP};
     if (url === `${endpoints.origin}/sitemap.xml`) return reply(sitemap);
     if (url === `${endpoints.origin}/profiles/lars`) return reply(parts.rendered);
     if (url === `${endpoints.site}/profiles/lars`) {
-      return reply(parts.edge ?? parts.rendered, given(parts.edgeRelease), given(parts.edgeRenderedFor));
+      return reply(parts.edge ?? parts.rendered, edgeRelease('/profiles/lars', parts.edgeRelease), given(parts.edgeRenderedFor));
     }
     if (url === `${endpoints.site}/sitemap.xml`) {
-      return reply(sitemap, given(parts.sitemapRelease), given(parts.sitemapRenderedFor));
+      return reply(sitemap, edgeRelease('/sitemap.xml', parts.sitemapRelease), given(parts.sitemapRenderedFor));
     }
     if (url.startsWith(`${endpoints.site}/`)) {
       const path = url.slice(endpoints.site.length);
@@ -82,6 +97,26 @@ function fakeFetch(parts: {
   }) as typeof fetch & {requests: string[]};
   impl.requests = requests;
   return impl;
+}
+
+const T0 = Date.UTC(2026, 11, 11, 12);
+
+// A clock that moves only when the code under test sleeps, or when a test
+// moves it.
+function fakeClock(start: number = T0): ReleaseClock & {at: number} {
+  const clock = {
+    at: start,
+    now: () => clock.at,
+    sleep: async (ms: number) => { clock.at += ms; },
+  };
+  return clock;
+}
+
+// What pages:activate recorded just before T0.
+const PRIMED: Priming = {release: RELEASE, profilePath: '/profiles/lars', primedUntil: T0 + RENDERED_EDGE_TTL_MS - 1_000};
+
+function verify(fetchImpl: typeof fetch, shell: string, priming: Priming = PRIMED, clock: ReleaseClock = fakeClock()): Promise<string[]> {
+  return verifyRelease(fetchImpl, shell, RELEASE, priming, endpoints, clock);
 }
 
 test('immutableAssetPaths lists every bundle reference once, sorted', () => {
@@ -105,7 +140,7 @@ test('a consistent release has no problems and reads the profile from both the r
     siteIndex: shell,
     siteAssets: immutableAssetPaths(shell),
   });
-  assert.deepEqual(await verifyRelease(fetchImpl, shell, RELEASE, endpoints), []);
+  assert.deepEqual(await verify(fetchImpl, shell), []);
   assert.ok(fetchImpl.requests.includes(`GET ${endpoints.origin}/profiles/lars`));
   assert.ok(fetchImpl.requests.includes(`GET ${endpoints.site}/profiles/lars`));
   assert.ok(fetchImpl.requests.includes(`GET ${endpoints.site}/sitemap.xml`));
@@ -120,7 +155,7 @@ test('the 2026-09-21 state fails: renderer references entries the site answers w
     siteIndex: current,
     siteAssets: immutableAssetPaths(current),
   });
-  const problems = await verifyRelease(fetchImpl, current, RELEASE, endpoints);
+  const problems = await verify(fetchImpl, current);
   assert.match(problems[0], /renderer serves a shell that differs from functions\/assets\/profile-shell\.html/);
   const missing = problems.filter((p) => /the site answers 200 text\/html/.test(p));
   assert.equal(missing.length, 3, problems.join('\n'));
@@ -135,7 +170,7 @@ test('a site released from an older commit than HEAD fails', async () => {
     siteIndex: old,
     siteAssets: immutableAssetPaths(old),
   });
-  const problems = await verifyRelease(fetchImpl, head, RELEASE, endpoints);
+  const problems = await verify(fetchImpl, head);
   assert.equal(problems.filter((p) => /site serves a bundle that differs/.test(p)).length, 1, problems.join('\n'));
   assert.equal(problems.filter((p) => /the site answers 200 text\/html/.test(p)).length, 3);
 });
@@ -147,7 +182,7 @@ test('an asset the site cannot serve fails even when both shells agree', async (
     siteIndex: shell,
     siteAssets: immutableAssetPaths(shell).filter((p) => !p.endsWith('app.A1.js')),
   });
-  const problems = await verifyRelease(fetchImpl, shell, RELEASE, endpoints);
+  const problems = await verify(fetchImpl, shell);
   assert.deepEqual(
     problems.map((p) => p.split(' — ')[0]),
     ['renderer references /_app/immutable/entry/app.A1.js but the site answers 200 text/html; charset=utf-8'],
@@ -158,17 +193,23 @@ test('a renderer that cannot answer is reported instead of passing vacuously', a
   const shell = shellFor('A1');
   const assets = immutableAssetPaths(shell);
   assert.deepEqual(
-    await verifyRelease(fakeFetch({rendered: {status: 503, type: 'text/plain', body: ''}, siteIndex: shell, siteAssets: assets}), shell, RELEASE, endpoints),
+    await verify(fakeFetch({rendered: {status: 503, type: 'text/plain', body: ''}, siteIndex: shell, siteAssets: assets}), shell),
     ['renderer answered 503 for /profiles/lars'],
   );
-  assert.deepEqual(
-    await verifyRelease(fakeFetch({sitemap: {status: 503, type: 'text/plain', body: ''}, rendered: {status: 200, type: 'text/html', body: shell}, siteIndex: shell, siteAssets: assets}), shell, RELEASE, endpoints),
-    ['renderer sitemap answered 503'],
-  );
-  assert.deepEqual(
-    await verifyRelease(fakeFetch({sitemap: {status: 200, type: 'application/xml', body: '<urlset></urlset>'}, rendered: {status: 200, type: 'text/html', body: shell}, siteIndex: shell, siteAssets: assets}), shell, RELEASE, endpoints),
-    ['renderer sitemap lists no public profile to check'],
-  );
+});
+
+test('verification reads the profile pages:activate primed, for HEAD only', async () => {
+  const shell = shellFor('A1');
+  const parts = {rendered: {status: 200, type: 'text/html', body: shell}, siteIndex: shell, siteAssets: immutableAssetPaths(shell)};
+  const fetchImpl = fakeFetch(parts);
+  // The renderer's sitemap is not consulted: the primed profile is read.
+  assert.deepEqual(await verify(fetchImpl, shell), []);
+  assert.ok(!fetchImpl.requests.includes(`GET ${endpoints.origin}/sitemap.xml`));
+  await assert.rejects(verify(fakeFetch(parts), shell, {...PRIMED, profilePath: '/profiles/ann'}), /unexpected request https:\/\/origin\.test\/profiles\/ann/);
+  // Primed for another commit's activation.
+  assert.deepEqual(await verify(fakeFetch(parts), shell, {...PRIMED, release: 'b'.repeat(40)}), [
+    `pages:activate primed release ${'b'.repeat(40)}, not HEAD's ${RELEASE}; run \`npm run pages:activate\` from this commit`,
+  ]);
 });
 
 // The edge keys rendered responses by the worker's release
@@ -181,16 +222,11 @@ test('an edge serving a profile that references the previous bundle fails', asyn
     siteIndex: head,
     siteAssets: immutableAssetPaths(head),
   };
-  const problems = await verifyRelease(
-    fakeFetch({...parts, edge: {status: 200, type: 'text/html', body: shellFor('A1')}}),
-    head,
-    RELEASE,
-    endpoints,
-  );
+  const problems = await verify(fakeFetch({...parts, edge: {status: 200, type: 'text/html', body: shellFor('A1')}}), head);
   assert.equal(problems.length, 1, problems.join('\n'));
   assert.match(problems[0], /the edge serves a cached \/profiles\/lars whose shell differs from HEAD[\s\S]*cached before the backend deploy/);
   assert.deepEqual(
-    await verifyRelease(fakeFetch({...parts, edge: {status: 503, type: 'text/plain', body: ''}}), head, RELEASE, endpoints),
+    await verify(fakeFetch({...parts, edge: {status: 503, type: 'text/plain', body: ''}}), head),
     ['site answered 503 for /profiles/lars'],
   );
 });
@@ -203,14 +239,17 @@ test('the edge must read the profile and the sitemap through HEAD\'s final relea
     siteAssets: immutableAssetPaths(head),
   };
   // Stopped between deploy:backend and pages:activate.
-  const staged = await verifyRelease(fakeFetch({...parts, edgeRelease: `${RELEASE}-staged`, sitemapRelease: `${RELEASE}-staged`}), head, RELEASE, endpoints);
+  const staged = await verify(fakeFetch({...parts, edgeRelease: `${RELEASE}-staged`, sitemapRelease: `${RELEASE}-staged`}), head);
   assert.equal(staged.length, 2, staged.join('\n'));
-  assert.match(staged[0], new RegExp(`the edge serves /profiles/lars through worker release ${RELEASE}-staged, not HEAD's ${RELEASE} — the release stopped before \`npm run pages:activate\``));
+  assert.match(staged[0], new RegExp(
+    `the edge serves /profiles/lars through worker release ${RELEASE}-staged, not HEAD's ${RELEASE}, 60 s after verification started — ` +
+      'the release stopped before `npm run pages:activate`',
+  ));
   assert.match(staged[1], /the edge serves \/sitemap\.xml through worker release/);
   // Another commit's worker, or one from before release keys.
-  const other = await verifyRelease(fakeFetch({...parts, edgeRelease: 'b'.repeat(40)}), head, RELEASE, endpoints);
+  const other = await verify(fakeFetch({...parts, edgeRelease: 'b'.repeat(40)}), head);
   assert.deepEqual(other.map((p) => p.split(' — ')[1]), ['the site was not deployed from this commit']);
-  const none = await verifyRelease(fakeFetch({...parts, sitemapRelease: null}), head, RELEASE, endpoints);
+  const none = await verify(fakeFetch({...parts, sitemapRelease: null}), head);
   assert.equal(none.length, 1, none.join('\n'));
   assert.match(none[0], /the edge serves \/sitemap\.xml through worker release \(none\)/);
 });
@@ -228,12 +267,7 @@ test('the edge must serve a profile and a sitemap rendered for HEAD\'s final rel
   // An edge cache that ignores the upstream query: the live worker reads
   // through the final key but gets the render cached during the staged
   // phase (same shell: only the echo tells them apart).
-  const ignored = await verifyRelease(
-    fakeFetch({...parts, edgeRenderedFor: `${RELEASE}-staged`, sitemapRenderedFor: `${RELEASE}-staged`}),
-    head,
-    RELEASE,
-    endpoints,
-  );
+  const ignored = await verify(fakeFetch({...parts, edgeRenderedFor: `${RELEASE}-staged`, sitemapRenderedFor: `${RELEASE}-staged`}), head);
   assert.equal(ignored.length, 2, ignored.join('\n'));
   assert.equal(
     ignored[0],
@@ -242,12 +276,12 @@ test('the edge must serve a profile and a sitemap rendered for HEAD\'s final rel
   );
   assert.match(ignored[1], new RegExp(`^the edge serves /sitemap\\.xml rendered for release ${RELEASE}-staged, not HEAD's`));
   // The sitemap is checked on its own.
-  const sitemapOnly = await verifyRelease(fakeFetch({...parts, sitemapRenderedFor: 'b'.repeat(40)}), head, RELEASE, endpoints);
+  const sitemapOnly = await verify(fakeFetch({...parts, sitemapRenderedFor: 'b'.repeat(40)}), head);
   assert.equal(sitemapOnly.length, 1, sitemapOnly.join('\n'));
   assert.match(sitemapOnly[0], /^the edge serves \/sitemap\.xml rendered for release b{40}, not HEAD's/);
   // A renderer that does not echo (deployed from before the echo, or not
   // from this commit) cannot prove anything and fails.
-  const silent = await verifyRelease(fakeFetch({...parts, edgeRenderedFor: null}), head, RELEASE, endpoints);
+  const silent = await verify(fakeFetch({...parts, edgeRenderedFor: null}), head);
   assert.deepEqual(silent, [
     `the edge serves /profiles/lars rendered for release (none), not HEAD's ${RELEASE} — ` +
       'the renderer does not echo the release it was asked for; the backend was not deployed from this commit',
@@ -347,4 +381,134 @@ test('Functions dotenv files stay out of git; Threeggle production is a code def
   const url = /THREEGGLE_PRODUCTION_URL =\s*"([^"]+)"/.exec(transport)?.[1];
   assert.ok(url !== undefined, 'threeggleTransport.ts names the production endpoint');
   assert.match(url, /^https:\/\/[a-z0-9-]+\.convex\.site\/api\/time-tracking\/v1$/);
+});
+
+// Right after pages:activate's upload the edge may still run the staged
+// worker for a moment.
+test('verification waits up to a minute for the activated worker, then checks', async () => {
+  const head = shellFor('B2');
+  const parts = {rendered: {status: 200, type: 'text/html', body: head}, siteIndex: head, siteAssets: immutableAssetPaths(head)};
+  const clock = fakeClock();
+  const fetchImpl = fakeFetch({...parts, stagedReads: 3});
+  assert.deepEqual(await verify(fetchImpl, head, PRIMED, clock), []);
+  assert.equal(clock.at - T0, 15_000);
+  assert.equal(fetchImpl.requests.filter((request) => request === `GET ${endpoints.site}/profiles/lars`).length, 4);
+
+  // Still staged after a minute: reported, after 13 reads.
+  const stuck = fakeClock();
+  const stuckFetch = fakeFetch({...parts, stagedReads: 1_000});
+  const problems = await verify(stuckFetch, head, PRIMED, stuck);
+  assert.equal(stuck.at - T0, PROPAGATION_TIMEOUT_MS);
+  assert.equal(stuckFetch.requests.filter((request) => request === `GET ${endpoints.site}/sitemap.xml`).length, 13);
+  assert.equal(problems.length, 2, problems.join('\n'));
+  assert.match(problems[0], /through worker release a{40}-staged, not HEAD's a{40}, 60 s after verification started/);
+});
+
+// The rendered-for echo proves the edge keeps releases apart only while
+// the staged entries pages:activate primed are still cached: a
+// query-blind cache would answer the final key with them. Later, a
+// query-blind cache misses and the renderer echoes the final key anyway.
+test('verification fails when it reads the edge after the primed staged entries expired', async () => {
+  const head = shellFor('B2');
+  const parts = {rendered: {status: 200, type: 'text/html', body: head}, siteIndex: head, siteAssets: immutableAssetPaths(head)};
+  const late = await verify(fakeFetch(parts), head, {...PRIMED, primedUntil: T0});
+  assert.equal(late.length, 2, late.join('\n'));
+  assert.match(late[0], /^the edge served \/profiles\/lars at 2026-12-11T12:00:00\.000Z, after the staged entries `pages:activate` primed expired \(2026-12-11T12:00:00\.000Z\)/);
+  assert.match(late[1], /^the edge served \/sitemap\.xml at/);
+  assert.match(late[0], /Run `npm run release` again from this commit/);
+  assert.deepEqual(await verify(fakeFetch(parts), head, {...PRIMED, primedUntil: T0 + 1}), []);
+  // Propagation waits count against the window too.
+  const waited = await verify(fakeFetch({...parts, stagedReads: 3}), head, {...PRIMED, primedUntil: T0 + 10_000});
+  assert.equal(waited.length, 2, waited.join('\n'));
+  assert.match(waited[0], /at 2026-12-11T12:00:15\.000Z, after the staged entries/);
+});
+
+const STAGED = `${RELEASE}-staged`;
+
+// The live edge as pages:activate reads it: each rendered path answers
+// with the given worker release, rendered-for echo and Age, read by read.
+function liveEdge(answers: {
+  release?: string | null;
+  renderedFor?: string | null;
+  ages?: number[];
+  status?: number;
+  sitemap?: string;
+}, clock?: {at: number}): typeof fetch & {requests: string[]} {
+  const requests: string[] = [];
+  const reads = new Map<string, number>();
+  const impl = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    requests.push(url);
+    if (clock !== undefined) clock.at += 100;
+    const path = url.slice(endpoints.site.length);
+    if (path !== '/sitemap.xml' && path !== '/profiles/lars') throw new Error(`unexpected request ${url}`);
+    const read = reads.get(path) ?? 0;
+    reads.set(path, read + 1);
+    const headers: Record<string, string> = {};
+    const release = answers.release === undefined ? STAGED : answers.release;
+    const renderedFor = answers.renderedFor === undefined ? STAGED : answers.renderedFor;
+    if (release !== null) headers[RELEASE_HEADER] = release;
+    if (renderedFor !== null) headers[RENDERED_FOR_RELEASE_HEADER] = renderedFor;
+    const age = answers.ages?.[read];
+    if (age !== undefined) headers.age = String(age);
+    const body = path === '/sitemap.xml' ? answers.sitemap ?? SITEMAP : shellFor('B2');
+    return new Response(body, {status: answers.status ?? 200, headers});
+  }) as typeof fetch & {requests: string[]};
+  impl.requests = requests;
+  return impl;
+}
+
+test('activation primes the sitemap and its first profile through the staged worker, twice each', async () => {
+  const clock = {at: T0};
+  const fetchImpl = liveEdge({}, clock);
+  const primed = await primeStagedRelease(fetchImpl, STAGED, endpoints.site, () => clock.at);
+  assert.deepEqual(primed, {problems: [], profilePath: '/profiles/lars', primedUntil: T0 + RENDERED_EDGE_TTL_MS});
+  assert.deepEqual(fetchImpl.requests, [
+    `${endpoints.site}/sitemap.xml`,
+    `${endpoints.site}/sitemap.xml`,
+    `${endpoints.site}/profiles/lars`,
+    `${endpoints.site}/profiles/lars`,
+  ]);
+  // An entry already cached (Age) expires sooner: the earliest counts.
+  const aged = await primeStagedRelease(liveEdge({ages: [0, 40]}), STAGED, endpoints.site, () => T0);
+  assert.equal(aged.primedUntil, T0 + RENDERED_EDGE_TTL_MS - 40_000);
+  await assert.rejects(primeStagedRelease(liveEdge({ages: [-1]}), STAGED, endpoints.site, () => T0), /answered Age -1/);
+});
+
+test('activation refuses unless the live edge is this release\'s staged deploy', async () => {
+  const prime = async (answers: Parameters<typeof liveEdge>[0]) => (await primeStagedRelease(liveEdge(answers), STAGED, endpoints.site, () => T0)).problems;
+  // Another release shipped since this one's pages:deploy.
+  const other = await prime({release: 'b'.repeat(40)});
+  assert.equal(other.length, 1);
+  assert.match(other[0], new RegExp(`^the live edge serves /sitemap\\.xml through worker release b{40}, not this release's staged ${STAGED} — the live site is not this release's \`pages:deploy\`: another release has shipped since`));
+  assert.match((await prime({release: `${'b'.repeat(40)}-staged`})).join(), /another release has shipped since/);
+  assert.match((await prime({release: null})).join(), /through worker release \(none\)/);
+  // Activated already.
+  assert.match((await prime({release: RELEASE})).join(), new RegExp(`through worker release ${RELEASE}, not this release's staged ${STAGED} — this release is already active`));
+  // Served through the staged key but rendered for another: the cache
+  // ignores the query, or the renderer does not echo.
+  assert.deepEqual(await prime({renderedFor: RELEASE}), [
+    `the live edge serves /sitemap.xml rendered for release ${RELEASE}, not the staged ${STAGED} it was read through — ` +
+      'the edge cache key ignores the upstream query string, so per-release cache keys do not isolate releases',
+  ]);
+  assert.match((await prime({renderedFor: null})).join(), /rendered for release \(none\)[\s\S]*does not echo/);
+  assert.deepEqual(await prime({status: 503}), ['the live edge answered 503 for /sitemap.xml']);
+  assert.deepEqual(await prime({sitemap: '<urlset></urlset>'}), ['the live edge\'s sitemap lists no public profile to prime']);
+});
+
+test('activation checks the second read of each path too', async () => {
+  // The first read is a miss the renderer answers for the staged key; the
+  // second, from the edge cache, was rendered for another key.
+  let reads = 0;
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    reads++;
+    const path = String(input).slice(endpoints.site.length);
+    return new Response(path === '/sitemap.xml' ? SITEMAP : '', {
+      status: 200,
+      headers: {[RELEASE_HEADER]: STAGED, [RENDERED_FOR_RELEASE_HEADER]: path === '/profiles/lars' && reads === 4 ? RELEASE : STAGED},
+    });
+  }) as typeof fetch;
+  const primed = await primeStagedRelease(fetchImpl, STAGED, endpoints.site, () => T0);
+  assert.equal(primed.problems.length, 1, primed.problems.join('\n'));
+  assert.match(primed.problems[0], /^the live edge serves \/profiles\/lars rendered for release a{40}, not the staged/);
 });

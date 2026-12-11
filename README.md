@@ -233,12 +233,12 @@ Root package commands:
 | `npm run pages:assemble` | Assemble the Cloudflare Pages upload directory (`.pages-dist/`: the build, the live release's bundle files the build lacks, and the worker) |
 | `npm run pages:deploy` | Check the tree, then assemble and deploy the site to Cloudflare Pages with the pinned wrangler; the worker carries `HEAD`'s staged release key |
 | `npm run pages:upload` | Upload `.pages-dist/` as it stands with the pinned wrangler (a step of `pages:deploy` and `pages:activate`) |
-| `npm run pages:activate` | Switch the assembled worker to `HEAD`'s final release key and upload it again; run after the backend deploy |
-| `npm run deploy:backend` | Check the tree, then deploy the backend (functions, rules, indexes) with the pinned Firebase CLI, non-interactively |
+| `npm run pages:activate` | Require the live edge to still serve `HEAD`'s staged worker, prime staged-key edge cache entries for a profile and the sitemap, then switch the assembled worker to `HEAD`'s final release key and upload it again; run after the backend deploy |
+| `npm run deploy:backend` | Check the tree and refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks, then deploy the backend (functions, rules, indexes) with the pinned Firebase CLI, non-interactively |
 | `npm run release` | Routine release: `release:guard`, `release:appcheck`, `pages:deploy`, `deploy:backend`, `pages:activate`, then `release:verify` |
-| `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes or with a Functions dotenv file that misdirects the time-tracking endpoint |
+| `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes or with a Functions dotenv file that misdirects the time-tracking endpoint; with `-- --firestore-indexes`, also refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks |
 | `npm run release:appcheck` | Set the web app's App Check token lifetime to the value in code if it differs; prints what it did |
-| `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle, that the edge reads through and was rendered for `HEAD`'s release key, and that the time-tracking queue's delivery deadline covers its trigger's timeout |
+| `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle, that the edge reads through and was rendered for `HEAD`'s release key while the entries `pages:activate` primed are still cached, and that the time-tracking queue's delivery deadline covers its trigger's timeout; run within five minutes of `pages:activate` |
 | `node docs/architecture/verify.ts` | Route coverage, image freshness, and map sanitization |
 
 Functions package commands:
@@ -262,7 +262,10 @@ Functions package commands:
 through `emulator-exec.ts`, which picks free ports for the emulators and the
 browser tests' dev server and passes them to the tests, so these suites can
 run in several checkouts on one machine at once. `firebase.json`'s fixed ports
-stay the default for the development loop above.
+stay the default for the development loop above. Interrupting a run (Ctrl-C,
+SIGTERM or SIGHUP) stops the CLI, the emulators and the tests together and
+deletes the run's temporary config; only a `kill -9` of the runner leaves
+them behind.
 
 `npm test` intentionally omits the browser end-to-end suite, artifact checks,
 and bundle budgets. `npm run validate` adds artifact and bundle checks. Run
@@ -321,6 +324,23 @@ an unattended release: it is required to deploy event triggers that declare
 release deletes it instead of waiting for an answer). Removing a function
 from source therefore removes it from production on the next release.
 
+`--force` deletes more than functions. Without asking, it also deletes every
+Firestore composite index and every field override in the default database
+that production has and `firestore.indexes.json` lacks, and a deleted field
+override takes its TTL policy and its per-field index settings with it. A
+field override that both sides have is rewritten to the file's version, so
+a per-field index or TTL policy that the file leaves out is dropped as
+well. `deploy:backend` therefore runs `npm run release:guard --
+--firestore-indexes` first. That reads production's indexes and field
+overrides with the pinned CLI and the operator's Firebase CLI login. It
+refuses the release while production holds a composite index, a field
+override, a per-field index or a TTL policy that the file lacks. Before
+comparing, it treats the two forms of each entry as equal: the implicit
+trailing `__name__` field that production lists on composite indexes, a
+`ttl` the file omits (false), and the API's default index options. The file
+may list more than production; the deploy creates those. To retire an
+index, delete it in production first, then remove it from the file.
+
 The site and the public profile renderer are coupled: the renderer serves a
 shell synchronized from the site build, and Pages keeps only the bundle it was
 last given, so release both together, never one by itself. A site-only release
@@ -330,8 +350,9 @@ release:verify` fails in that state: it reads a rendered profile from the
 renderer's own origin and again through the site's edge, the site's index
 page, and the shell at `HEAD`, and requires all four to reference the same
 bundle files, each of which the site must serve as an asset rather than as
-the application shell. Run it on its own whenever the two sides may have
-drifted.
+the application shell. Run on its own more than five minutes after
+`pages:activate`, it still reports drift between the two sides. It also
+fails on the expired edge-cache proof described below.
 
 Even a release of both is not atomic: while the backend deploy runs, the
 renderer still serves the previous shell, and the edge and browsers keep a
@@ -353,12 +374,32 @@ renderer and is cached under that staged key only. `pages:activate`, after
 the backend deploy, uploads the same assembled directory with `HEAD`'s final
 key, so the edge reads fresh entries from then on and nothing has to be
 purged. The key is the commit, so a release that changes only the renderer
-also reads fresh entries. `release:verify` requires the edge's profile and
-sitemap to come through the final key and to have been rendered for it, and
-the profile to reference `HEAD`'s bundle. The renderer echoes the key it was
-asked for in `X-Rendered-For-Release`, which the edge caches with the body,
-so if the edge's cache key ever ignored the query string, the verification
-would fail instead of passing on a response cached under another key.
+also reads fresh entries.
+
+`pages:activate` does not trust `.pages-dist/` alone. Before it uploads,
+it reads the sitemap and the sitemap's first profile through the live edge,
+twice each. It refuses unless every response's `X-Release` is `HEAD`'s
+staged key, which shows that the live site is still this release's
+`pages:deploy` and that no other release has shipped since. It also refuses
+unless every response's `X-Rendered-For-Release` is that staged key too.
+The renderer echoes the key it was asked for in that header, and the edge
+caches the header with the body.
+
+On an edge miss the renderer echoes whatever key it was asked for, so the
+echo alone proves nothing on a cold cache. The reads in `pages:activate`
+leave staged-key entries for that profile and the sitemap in the edge cache
+for five minutes, and `pages:activate` records how long they will last in
+the gitignored `.release-priming.json`. `release:verify` first waits up to
+a minute for the edge to serve the activated worker, since Pages may serve
+the staged one briefly after the upload. It then requires the profile and
+the sitemap to come through the final key and to have been rendered for it,
+and the profile to reference `HEAD`'s bundle. An edge cache that ignored
+the query string would answer those reads with the primed staged entries,
+and the check would fail. That proof holds only while the primed entries
+are cached, so `release:verify` fails if it reads the edge after they
+expire. It also holds only for the edge location that served both the
+priming reads and the verification reads, which is normally the same one
+for a single operator's machine.
 
 `deploy:backend` also republishes the retired Firebase Hosting
 site, which only redirects to the canonical domain. A routine release must
@@ -372,6 +413,10 @@ without reassembling:
 ```bash
 npm run pages:activate && npm run release:verify
 ```
+
+If `release:verify` fails only because the primed entries expired, the
+release is live but the edge-cache proof was not made. Run `npm run
+release` again from the same commit.
 
 `release:appcheck` keeps the web app's App Check token lifetime at 24 hours:
 it reads the reCAPTCHA Enterprise configuration and changes only that field,

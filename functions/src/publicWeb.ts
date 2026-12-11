@@ -142,9 +142,12 @@ export interface PublicWebRequest {
 // edge cache keeps one entry per path per release. The renderer echoes the
 // key it was asked for in this header, which the edge caches with the
 // body. `npm run release:verify` requires the edge's copy to carry HEAD's
-// final key: an edge cache that ignored the query string would serve a
-// response rendered for another key, and the check would fail. X-Release,
-// stamped by the worker after the cache lookup, cannot show that.
+// final key while the staged-key entries `npm run pages:activate` primed
+// are still cached: an edge cache that ignored the query string would then
+// serve one of those, and the check would fail. (On a miss this echoes
+// whatever was asked, so without a primed entry it proves nothing; see
+// release-check.ts.) X-Release, stamped by the worker after the cache
+// lookup, cannot show that.
 export const RELEASE_PARAMETER = "release";
 export const RENDERED_FOR_RELEASE_HEADER = "X-Rendered-For-Release";
 // The worker's keys are a commit hash, optionally "-staged", or the source
