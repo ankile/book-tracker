@@ -32,11 +32,13 @@ const { acceptTimerIntent, acceptAndDeliver, processTimerQueue } =
       uid: string,
       intent: TimerIntent,
       expected: { key: string; version: string } | null,
+      clockOffset: number | null,
     ) => Promise<QueueV2 | null>;
     acceptAndDeliver: (
       uid: string,
       intent: TimerIntent,
       expected: { key: string; version: string } | null,
+      clockOffset: number | null,
     ) => Promise<void>;
     processTimerQueue: (
       uid: string,
@@ -179,8 +181,8 @@ test("online start/stop each has its own retained receipt and releases only the 
     },
   );
   const start = intent();
-  await acceptAndDeliver(uid, start, null);
-  await acceptAndDeliver(uid, start, null);
+  await acceptAndDeliver(uid, start, null, null);
+  await acceptAndDeliver(uid, start, null, null);
   assert.equal(calls, 1);
   assert.equal(
     (await book.get()).get("activeTimer.remote.entryKey"),
@@ -194,7 +196,7 @@ test("online start/stop each has its own retained receipt and releases only the 
     end: new Date().toISOString(),
     remote: { provider: "threeggle", entryKey: remote.key },
   };
-  await acceptAndDeliver(uid, stop, null);
+  await acceptAndDeliver(uid, stop, null, null);
   assert.equal(calls, 2);
   assert.equal((await book.get()).get("activeTimer"), null);
   assert.equal((await claim.get()).get("state"), "idle");
@@ -315,7 +317,7 @@ for (const state of ["running", "completed", "deleted"] as const) {
           : json({ apiVersion: 1, ok: true, result: { entry: current } });
       },
     );
-    await acceptAndDeliver(uid, start, null);
+    await acceptAndDeliver(uid, start, null, null);
     assert.equal(
       (await queue(start.operationId).get()).get("status"),
       "pending",
@@ -376,7 +378,7 @@ for (const state of ["running", "completed", "deleted"] as const) {
       // Re-delivery cannot recreate the old entry or acquire a new timer claim.
       await processTimerQueue(uid, start.operationId);
       assert.deepEqual(actions, ["start", "start", "entry"]);
-      await acceptTimerIntent(uid, intent(), null);
+      await acceptTimerIntent(uid, intent(), null, null);
     }
   });
 }
@@ -438,7 +440,7 @@ for (const failure of ["unauthorized", "unavailable", "wrong_entry"] as const) {
         return json({ apiVersion: 1, ok: true, result: { entry: current } });
       },
     );
-    await acceptAndDeliver(uid, start, null);
+    await acceptAndDeliver(uid, start, null, null);
     assert.equal(lookups, 0);
     assert.equal(
       (await queue(start.operationId).get()).get("status"),
@@ -470,7 +472,7 @@ for (const failure of ["unauthorized", "unavailable", "wrong_entry"] as const) {
 
 test("a lost response replays the identical frozen request without a new timer or interval", async (t) => {
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now()));
+  await queue(original.operationId).set(initialQueue(original, Date.now(), null));
   const sent: string[] = [];
   let first = true;
   t.mock.method(
@@ -517,7 +519,7 @@ test("a lost response replays the identical frozen request without a new timer o
 });
 test("missing credentials pause visibly and cannot redirect saved work to another connection", async () => {
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now()));
+  await queue(original.operationId).set(initialQueue(original, Date.now(), null));
   await secrets.doc(`timeTrackingTokens/${uid}/revisions/revision-a`).delete();
   await processTimerQueue(uid, original.operationId);
   const paused = decodeQueueV2(
@@ -541,7 +543,7 @@ test("missing credentials pause visibly and cannot redirect saved work to anothe
 test("connection changes and simultaneous starts serialize against the same claim", async () => {
   const starts = [intent(), intent()];
   const results = await Promise.allSettled(
-    starts.map((value) => acceptTimerIntent(uid, value, null)),
+    starts.map((value) => acceptTimerIntent(uid, value, null, null)),
   );
   assert.equal(
     results.filter((result) => result.status === "fulfilled").length,
@@ -559,7 +561,7 @@ test("connection changes and simultaneous starts serialize against the same clai
 test("a rejected export gets exactly one reviewed successor while preserving its connection", async (t) => {
   const original = intent("stop"),
     row = {
-      ...initialQueue(original, Date.now()),
+      ...initialQueue(original, Date.now(), null),
       status: "terminal",
       errorCode: "project_unavailable",
     };
@@ -630,15 +632,15 @@ test("a rejected export gets exactly one reviewed successor while preserving its
 });
 test("disable controls preserve stops and replay while blocking new Threeggle starts", async () => {
   const start = intent();
-  await acceptTimerIntent(uid, start, null);
+  await acceptTimerIntent(uid, start, null, null);
   await db
     .doc("configuration/timeTracking")
     .update({ threeggleEnabled: false });
   await assert.rejects(
-    acceptTimerIntent(uid, intent(), null),
+    acceptTimerIntent(uid, intent(), null, null),
     /temporarily unavailable/,
   );
-  await acceptTimerIntent(uid, start, null);
+  await acceptTimerIntent(uid, start, null, null);
   await db.doc("configuration/timeTracking").update({ threeggleEnabled: true });
 });
 test("legacy acknowledgements are terminal, immutable and reject retryable creates", async () => {
@@ -693,7 +695,7 @@ test("an in-flight uncertain create cannot be acknowledged, but a settled one ca
   ) as { acknowledgeTimerFailure: (uid: string, id: string) => Promise<void> };
   const original = intent("stop");
   await queue(original.operationId).set({
-    ...initialQueue(original, Date.now()),
+    ...initialQueue(original, Date.now(), null),
     status: "outcome-unknown",
     attempts: 1,
     claimedAt: Date.now(),
@@ -718,7 +720,7 @@ test("fast device intervals retain duration, and invalid ordering is never silen
       start: new Date(now + 60000).toISOString(),
       end: new Date(now + 120000).toISOString(),
     };
-  await queue(original.operationId).set(initialQueue(original, now));
+  await queue(original.operationId).set(initialQueue(original, now, null));
   t.mock.method(
     globalThis,
     "fetch",
@@ -754,7 +756,7 @@ test("fast device intervals retain duration, and invalid ordering is never silen
     operationId: randomUUID(),
     end: original.start,
   };
-  await queue(invalid.operationId).set(initialQueue(invalid, now));
+  await queue(invalid.operationId).set(initialQueue(invalid, now, null));
   await processTimerQueue(uid, invalid.operationId);
   assert.equal(
     (await queue(invalid.operationId).get()).get("errorCode"),
@@ -768,20 +770,20 @@ test("a retained acceptance remains replayable after an intentional connection r
     connection: { provider: "none", revision: "none-a" },
   };
   await user.update({ timeTracking: local.connection });
-  await acceptTimerIntent(uid, local, null);
+  await acceptTimerIntent(uid, local, null, null);
   const stop: TimerIntent = {
     ...local,
     action: "stop",
     operationId: randomUUID(),
     end: new Date().toISOString(),
   };
-  await acceptTimerIntent(uid, stop, null);
+  await acceptTimerIntent(uid, stop, null, null);
   await activateConnection(uid, {
     provider: "none",
     expectedRevision: "none-a",
   });
-  await acceptTimerIntent(uid, local, null);
-  await acceptTimerIntent(uid, stop, null);
+  await acceptTimerIntent(uid, local, null, null);
+  await acceptTimerIntent(uid, stop, null, null);
   assert.equal((await book.get()).get("activeTimer"), null);
   assert.equal((await user.collection("timerOperations").get()).size, 2);
 });
@@ -791,7 +793,7 @@ test("a full legacy queue counter no longer defers work: the hourly quota layers
     "firebase-admin/firestore",
   ) as typeof import("firebase-admin/firestore");
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now()));
+  await queue(original.operationId).set(initialQueue(original, Date.now(), null));
   for (const name of ["timeTrackingQueueRows", "timeTrackingQueue"])
     await user
       .collection("functionQuotas")
@@ -815,7 +817,7 @@ test("background delivery remains retryable after a deferred operation, even wit
   const original = intent("stop"),
     ref = queue(original.operationId);
   await ref.set({
-    ...initialQueue(original, Date.now()),
+    ...initialQueue(original, Date.now(), null),
     retryAt: Date.now() + 60000,
   });
   const event = {
@@ -873,7 +875,7 @@ test("an accepted operation is claimed when created, so the queue trigger never 
   };
   const actions = onlineThreeggle(t, entry());
   const start = intent();
-  const claimed = await acceptTimerIntent(uid, start, null);
+  const claimed = await acceptTimerIntent(uid, start, null, null);
   const ref = queue(start.operationId),
     created = await ref.get();
   assert.ok(claimed);
@@ -911,7 +913,7 @@ test("an online start or stop commits two transactions around one Threeggle requ
   const actions = onlineThreeggle(t, remote);
   const transactions = t.mock.method(db, "runTransaction");
   const start = intent();
-  await acceptAndDeliver(uid, start, null);
+  await acceptAndDeliver(uid, start, null, null);
   assert.equal(transactions.mock.callCount(), 2);
   assert.deepEqual(actions, ["start"]);
   assert.equal((await book.get()).get("activeTimer.state"), "remote");
@@ -925,6 +927,7 @@ test("an online start or stop commits two transactions around one Threeggle requ
       end: new Date().toISOString(),
       remote: { provider: "threeggle", entryKey: remote.key },
     },
+    null,
     null,
   );
   assert.equal(transactions.mock.callCount(), 4);
@@ -990,7 +993,7 @@ async function seedRemoteStop(provider: "toggl" | "threeggle", online = true) {
   await book.update({ activeTimer: timer });
   await claim.set(claimV2("book", timer));
   let claimed: QueueV2 | null = null;
-  if (online) claimed = await acceptTimerIntent(uid, original, null);
+  if (online) claimed = await acceptTimerIntent(uid, original, null, null);
   else {
     const stopping: TimerV2 = {
       ...timer,
@@ -1000,7 +1003,7 @@ async function seedRemoteStop(provider: "toggl" | "threeggle", online = true) {
     };
     await book.update({ activeTimer: stopping });
     await claim.set(claimV2("book", stopping));
-    await queue(original.operationId).set(initialQueue(original, Date.now()));
+    await queue(original.operationId).set(initialQueue(original, Date.now(), null));
   }
   return { original, claimed };
 }

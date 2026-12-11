@@ -86,6 +86,12 @@ export type QueueV2 = {
   successorId: string | null;
   resolution: "remote_outcome_checked" | null;
   rowCounted: boolean;
+  // Server clock minus the sending device's clock, in ms, measured when the
+  // row was accepted. The intent keeps the device's own times as acceptance
+  // evidence; every device time sent to a provider is corrected by this
+  // (correctedStop). Rows written before it existed have no such key and
+  // decode as null, as does a row from a device the server never measured.
+  clockOffset: number | null;
 };
 export type OperationAck = {
   version: 2;
@@ -101,6 +107,35 @@ export type TimerControls = {
 };
 
 export type TimerInterval = { start: string; end: string };
+
+// A device clock this close to the server's is taken as it is: an offset
+// measured on a call also holds the call's transit and a cold boot.
+export const CLOCK_TOLERANCE_MS = 15_000;
+// What to add to a device-stamped time to put it on the server's clock.
+export function clockCorrection(offset: number | null): number {
+  return offset !== null && Math.abs(offset) > CLOCK_TOLERANCE_MS ? offset : 0;
+}
+export function decodeClockOffset(value: unknown): number | null {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value))
+    fail("clock offset");
+  return value;
+}
+// A stop's device-stamped times on the server's clock, in ms. Its end is
+// always the device's tap. Its start is the device's too only for a timer
+// that never reached the provider (remote null); a remote timer's start is
+// the provider's own and is never shifted.
+export function correctedStop(
+  intent: TimerIntent,
+  offset: number | null,
+): { start: number; end: number } {
+  if (intent.end === null) throw new Error("A stop requires an end.");
+  const shift = clockCorrection(offset);
+  return {
+    start: Date.parse(intent.start) + (intent.remote === null ? shift : 0),
+    end: Date.parse(intent.end) + shift,
+  };
+}
 export function decodeTimerInterval(value: unknown): TimerInterval {
   const interval = record(value, ["start", "end"], "confirmed timer interval");
   const start = iso(interval.start),
@@ -394,24 +429,24 @@ export function decodePrepared(value: unknown): PreparedRequest | null {
   };
 }
 export function decodeQueueV2(value: unknown): QueueV2 {
-  const d = record(
-    value,
-    [
-      "version",
-      "intent",
-      "status",
-      "createdAt",
-      "attempts",
-      "claimedAt",
-      "retryAt",
-      "prepared",
-      "errorCode",
-      "successorId",
-      "resolution",
-      "rowCounted",
-    ],
-    "v2 queue",
-  );
+  const keys = [
+    "version",
+    "intent",
+    "status",
+    "createdAt",
+    "attempts",
+    "claimedAt",
+    "retryAt",
+    "prepared",
+    "errorCode",
+    "successorId",
+    "resolution",
+    "rowCounted",
+  ];
+  // Rows written before clockOffset existed lack the key.
+  if (wireRecord(value) && Object.hasOwn(value, "clockOffset"))
+    keys.push("clockOffset");
+  const d = record(value, keys, "v2 queue");
   if (
     d.version !== 2 ||
     (d.status !== "pending" &&
@@ -445,9 +480,16 @@ export function decodeQueueV2(value: unknown): QueueV2 {
     successorId: d.successorId === null ? null : id(d.successorId),
     resolution: d.resolution,
     rowCounted: d.rowCounted,
+    clockOffset: Object.hasOwn(d, "clockOffset")
+      ? decodeClockOffset(d.clockOffset)
+      : null,
   };
 }
-export function initialQueue(intent: TimerIntent, now: number): QueueV2 {
+export function initialQueue(
+  intent: TimerIntent,
+  now: number,
+  clockOffset: number | null,
+): QueueV2 {
   return {
     version: 2,
     intent,
@@ -461,6 +503,7 @@ export function initialQueue(intent: TimerIntent, now: number): QueueV2 {
     successorId: null,
     resolution: null,
     rowCounted: false,
+    clockOffset,
   };
 }
 export function operationAck(intent: TimerIntent, now: number): OperationAck {

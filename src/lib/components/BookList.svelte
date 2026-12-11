@@ -1,9 +1,10 @@
 <script lang="ts">
-  import {effectiveConnection} from "../../../shared/timeTracking.ts";
+  import {correctedStop, effectiveConnection} from "../../../shared/timeTracking.ts";
   import type {TimerControls, TimerInterval} from "../../../shared/timeTracking.ts";
   import {isTimerV2, stopTimerIntent, pendingOperation, submitTimerOperation, watchTimerControls, waitForTimerStop} from "../firebase/timeTracking.ts";
   import {startTimerV2} from "../firebase/timerStart.ts";
   import {forgetTimerContext, warmTimerCallables} from "../firebase/timerWarmup.ts";
+  import {knownClockOffset} from "../firebase/timerClock.ts";
   import type { Snippet } from 'svelte';
   import { onDestroy } from 'svelte';
   import ReadingSummary from './ReadingSummary.svelte';
@@ -225,7 +226,11 @@
         const minutes = (interval: TimerInterval) => Math.max(1,Math.round((Date.parse(interval.end)-Date.parse(interval.start))/60000));
         const showing = () => modal === "addReading" && currentBook?.id === book.id;
         estimatedTime = timer.connection.provider !== "none";
-        prefillMinutes = minutes({start: intent.start, end: intent.end ?? intent.start});
+        // A remote timer started at the provider's clock and stops at this
+        // device's, so the device's measured offset (timerClock.ts) evens out
+        // a clock running behind or ahead.
+        const stopped = correctedStop(intent, knownClockOffset());
+        prefillMinutes = minutes({start: new Date(stopped.start).toISOString(), end: new Date(stopped.end).toISOString()});
         setModalBook(book,"addReading");
         if (!onlineStop || timer.connection.provider === "none") return;
         try {

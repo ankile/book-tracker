@@ -35,7 +35,9 @@
     removeOutbox,
   } from "../firebase/timerOutbox.ts";
   import type { OutboxRecord } from "../firebase/timerOutbox.ts";
+  import { knownClockOffset } from "../firebase/timerClock.ts";
   import {
+    correctedStop,
     decodeQueueV2,
     decodeTimerInterval,
     effectiveConnection,
@@ -268,8 +270,12 @@
   async function reviewOperation(row: QueueV2) {
     await run(async () => {
       review = row;
-      reviewStart = row.intent.start;
-      reviewEnd = row.intent.end ?? "";
+      // The review starts from the tap on the server's clock: the device
+      // that sent it may have run behind or ahead (row.clockOffset). What
+      // the reader confirms is then taken as it stands.
+      const stopped = correctedStop(row.intent, row.clockOffset);
+      reviewStart = new Date(stopped.start).toISOString();
+      reviewEnd = new Date(stopped.end).toISOString();
       reviewProject =
         row.intent.connection.provider === "threeggle"
           ? row.intent.connection.projectId
@@ -375,9 +381,12 @@
       await timerAcknowledgeLegacy({ queueId: id, remoteChecked: true });
     });
   }
+  // clockOffset corrects a saved operation's device times; a confirmed
+  // interval is the provider's and passes null.
   async function recoverReading(
     row: Pick<OutboxRecord, "intent">,
-    operationId: string | null = null,
+    operationId: string | null,
+    clockOffset: number | null,
   ) {
     if (!row.intent.end) return;
     if (
@@ -396,13 +405,10 @@
         );
       recoveredBook = decodeBook(snap.id, snap.data(), snap.ref.path);
       recoveredOperationId = operationId;
+      const stopped = correctedStop(row.intent, clockOffset);
       recoveredMinutes = Math.max(
         1,
-        Math.round(
-          (Date.parse(row.intent.end ?? row.intent.start) -
-            Date.parse(row.intent.start)) /
-            60000,
-        ),
+        Math.round((stopped.end - stopped.start) / 60000),
       );
     });
   }
@@ -418,6 +424,7 @@
       await recoverReading(
         { intent: { ...queued.intent, ...row.interval } },
         row.id,
+        null,
       );
     });
   }
@@ -696,7 +703,7 @@
                 type="button"
                 class="secondary-button"
                 disabled={busy}
-                onclick={() => recoverReading(row)}>Open reading form</button
+                onclick={() => recoverReading(row, null, knownClockOffset())}>Open reading form</button
               >{/if}{#if row.errorCode !== "stale_start"}<button
               type="button"
               class="secondary-button"

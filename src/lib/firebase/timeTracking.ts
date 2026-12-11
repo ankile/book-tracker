@@ -21,6 +21,7 @@ import {
   timerReplace,
 } from "./functions.ts";
 import { acceptWarmupSettled } from "./timerWarmup.ts";
+import { knownClockOffset, rememberClockOffset } from "./timerClock.ts";
 import {
   listOutbox,
   putOutbox,
@@ -182,10 +183,17 @@ function commitLocal(row: OutboxRecord): Promise<void> {
         idleV2(intent.bookId, { ...timer, operationId: intent.operationId }),
       );
     }
+    // The batch may reach the server long after this commit, so the
+    // server cannot measure this device's clock from it; it carries the
+    // offset the server measured last (timerClock.ts), or none.
     if (intent.action === "stop" && intent.connection.provider !== "none")
       batch.set(
         doc(db, "users", row.uid, "timeTrackingQueue", intent.operationId),
-        initialQueue(intent, Date.parse(intent.end ?? intent.start)),
+        initialQueue(
+          intent,
+          Date.parse(intent.end ?? intent.start),
+          knownClockOffset(),
+        ),
       );
   }
   // Store the full canonical intent: an acknowledgement cannot authorize a
@@ -203,10 +211,14 @@ async function sendRow(row: OutboxRecord): Promise<void> {
     // A call sent while the warm-up is in flight would boot a second
     // instance; the warm one answers sooner.
     await acceptWarmupSettled();
-    await timerAccept({
+    // sentAt lets the server correct this device's times by its clock
+    // offset, measured now, even on a replay hours after the tap.
+    const reply = await timerAccept({
       intent: row.intent,
       expectedRunning: row.expectedRunning,
+      sentAt: Date.now(),
     });
+    rememberClockOffset(reply.data);
     return;
   }
   if (row.method === "clear") {
@@ -518,13 +530,26 @@ export const startsInFlight = new Set<string>();
 // stale snapshot). So the reader learns what Threeggle was tracking here,
 // and the row is settled as the tap would have. It is not started again: a
 // background pass long after the tap must not start or switch a timer.
-export async function surfaceRefusedStarts(uid: string): Promise<void> {
+//
+// Only a refusal of a tap from the last day is still news. Older ones (the
+// first pass after this shipped would otherwise find every historical one)
+// stay unacknowledged in the Settings recovery list, and cannot crowd a new
+// one out of the limit. A start row is only ever created by the accept
+// callable, so its createdAt is the server's clock at acceptance; the cutoff
+// is this device's clock, which a day's margin absorbs.
+export const REFUSAL_RECENT_MS = 24 * 60 * 60 * 1000;
+export async function surfaceRefusedStarts(
+  uid: string,
+  now = Date.now(),
+): Promise<void> {
   belongs(uid);
+  const since = now - REFUSAL_RECENT_MS;
   const rows = await getDocsFromServer(
     query(
       collection(db, "users", uid, "timeTrackingQueue"),
       where("errorCode", "==", "running_changed"),
       where("resolution", "==", null),
+      where("createdAt", ">=", since),
       limit(20),
     ),
   );

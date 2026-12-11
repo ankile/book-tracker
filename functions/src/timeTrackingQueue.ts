@@ -25,6 +25,7 @@ import {
   sameConnection,
   effectiveConnection,
   claimV2,
+  correctedStop,
   decodeTimerIntent,
   decodeClaimV2,
   decodeQueueV2,
@@ -150,10 +151,16 @@ export function leaseReleased(
 // Accepting a remote operation also claims its first delivery in the same
 // transaction. The callable then delivers it inline, and the queue trigger
 // sees a leased row instead of racing the callable for a pending one.
+// `clockOffset` is this delivery's server clock minus the device clock it
+// was sent at (null from a client that does not send it). The row keeps the
+// offset of the delivery that created it: a replay of an accepted operation
+// changes nothing, and every later delivery of the row (retry, sweep, lease
+// takeover) corrects the device's times by the stored offset.
 export async function acceptTimerIntent(
   uid: string,
   submitted: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
+  clockOffset: number | null,
 ): Promise<QueueV2 | null> {
   const intent = decodeTimerIntent(submitted);
   const p = paths(uid),
@@ -223,7 +230,8 @@ export async function acceptTimerIntent(
         errorCode: null,
       };
       if (!local) {
-        queue = initialQueue(intent, now);
+        // A remote start begins at the server's clock, never the device's.
+        queue = initialQueue(intent, now, clockOffset);
         const start = new Date(now).toISOString();
         if (intent.connection.provider === "threeggle")
           queue.prepared = {
@@ -276,8 +284,10 @@ export async function acceptTimerIntent(
           "Resolve this timer before stopping it.",
         );
       if (intent.connection.provider !== "none")
-        queue = initialQueue(intent, now);
-      // Callable stops happen online. Offline batches retain their recorded end.
+        queue = initialQueue(intent, now, clockOffset);
+      // The tap on the server's clock. Callable stops happen online. Offline
+      // batches retain their recorded end, corrected the same way in prepare.
+      const stopped = correctedStop(intent, clockOffset);
       if (
         queue &&
         intent.connection.provider === "toggl" &&
@@ -287,7 +297,7 @@ export async function acceptTimerIntent(
           provider: "toggl",
           action: "stop_now",
           start: intent.start,
-          end: intent.end,
+          end: new Date(stopped.end).toISOString(),
           description: intent.description,
           entryId: intent.remote.entryId,
         };
@@ -307,7 +317,7 @@ export async function acceptTimerIntent(
             action: "stop",
             requestId: intent.operationId,
             entryKey: intent.remote.entryKey,
-            endTime: Math.min(Date.parse(intent.end), now),
+            endTime: Math.min(stopped.end, now),
           },
         };
       if (current.remote !== null) {
@@ -352,12 +362,13 @@ export async function acceptAndDeliver(
   uid: string,
   intent: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
+  clockOffset: number | null,
 ): Promise<void> {
   const timing = phaseTimer("timetracking.accept_timing");
   const [claimed, token] = await Promise.all([
     timing.span(
       "transaction",
-      acceptTimerIntent(uid, intent, expectedRunning),
+      acceptTimerIntent(uid, intent, expectedRunning, clockOffset),
     ),
     timing.span("credential", timerCredential(uid, intent.connection)),
   ]);
@@ -419,14 +430,17 @@ function writeOutcome(result: TimeTrackingHttpResult): Outcome {
         }),
   };
 }
+// A local timer's interval on the server's clock, then moved back whole if
+// it still ends in the future, so its duration is kept.
 function normalizedInterval(
   intent: TimerIntent,
+  clockOffset: number | null,
   now: number,
 ): { start: string; end: string } {
-  if (intent.end === null)
-    throw new Error("Completed interval requires an end.");
-  const originalStart = Date.parse(intent.start),
-    originalEnd = Date.parse(intent.end);
+  const { start: originalStart, end: originalEnd } = correctedStop(
+    intent,
+    clockOffset,
+  );
   const shift = Math.max(0, originalEnd - now);
   return {
     start: new Date(originalStart - shift).toISOString(),
@@ -449,7 +463,7 @@ async function prepare(
   if (intent.remote === null) {
     if (Date.parse(intent.end) <= Date.parse(intent.start))
       return { status: "terminal", code: "invalid_time" };
-    const interval = normalizedInterval(intent, Date.now());
+    const interval = normalizedInterval(intent, item.clockOffset, Date.now());
     if (connection.provider === "threeggle")
       return {
         provider: "threeggle",
@@ -486,7 +500,10 @@ async function prepare(
     const entry = lookup.response.result.entry;
     // A completed target is sent to stop as well: its immutable receipt then
     // records already_stopped without changing the user's remote edits.
-    const cappedEnd = Math.min(Date.parse(intent.end), Date.now());
+    const cappedEnd = Math.min(
+      correctedStop(intent, item.clockOffset).end,
+      Date.now(),
+    );
     if (entry.endTime === null && cappedEnd <= entry.startTime)
       return { status: "paused", code: "end_before_start" };
     return {
@@ -502,7 +519,10 @@ async function prepare(
   }
   if (connection.provider !== "toggl" || intent.remote.provider !== "toggl")
     throw new Error("Timer provider mismatch.");
-  const end = Math.min(Date.parse(intent.end), Date.now());
+  const end = Math.min(
+    correctedStop(intent, item.clockOffset).end,
+    Date.now(),
+  );
   if (end <= Date.parse(intent.start))
     return { status: "paused", code: "end_before_start" };
   return {
@@ -567,7 +587,8 @@ async function stopToggl(
   // Only the accept callable's own delivery stops at Toggl's clock: it runs
   // within a second of the tap. A redelivered stop_now (after a 429, a 5xx
   // or a lost lease) would land a minute or more late, so it takes the
-  // recorded-end path below and stops at the tap time instead.
+  // recorded-end path below and stops at the tap time instead. That end
+  // was put on the server's clock when the request was prepared.
   if (prepared.action === "stop_now" && inline) {
     let onlineReply = await togglFetch(
       token,

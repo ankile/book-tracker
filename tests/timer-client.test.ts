@@ -43,7 +43,8 @@ const mocks = await import(fixture);
 const { state, reset, userStore, booksStore } = mocks;
 const { startTimerV2 } = await import('../src/lib/firebase/timerStart.ts');
 const { warmTimerCallables, forgetTimerContext, CONTEXT_FRESH_MS, WARMUP_WAIT_MS } = await import('../src/lib/firebase/timerWarmup.ts');
-const { reconcileTimerOutbox, pendingOperation, RECEIPT_TIMEOUT_MS, START_REPLAY_MS } = await import('../src/lib/firebase/timeTracking.ts');
+const { reconcileTimerOutbox, pendingOperation, RECEIPT_TIMEOUT_MS, START_REPLAY_MS, REFUSAL_RECENT_MS } = await import('../src/lib/firebase/timeTracking.ts');
+const { rememberClockOffset, knownClockOffset, forgetClockOffset, CLOCK_JUMP_MS } = await import('../src/lib/firebase/timerClock.ts');
 const { startTimerRecovery, recoveryNeeded } = await import('../src/lib/timer-recovery.ts');
 const { errors, clearErrors } = await import('../src/lib/stores/errors.ts');
 
@@ -119,6 +120,7 @@ function start(connection: Connection, answers: boolean[] = []) {
 test.beforeEach(() => {
   reset();
   forgetTimerContext();
+  forgetClockOffset();
   clearErrors();
 });
 
@@ -475,7 +477,7 @@ test('a stale local start still replays: it starts nothing remotely', async () =
 
 function refusedRow(intent: TimerIntent, current: Entry | null, resolution: string | null = null) {
   state.docs.set(`users/reader/timeTrackingQueue/${intent.operationId}`, {
-    ...initialQueue(intent, Date.now()), status: 'terminal', errorCode: 'running_changed', resolution,
+    ...initialQueue(intent, Date.now(), null), status: 'terminal', errorCode: 'running_changed', resolution,
   });
   state.docs.set(`users/reader/timeTrackingResults/${intent.operationId}`, { response: runningChanged(current)(intent.operationId) });
 }
@@ -519,14 +521,14 @@ test('recovery leaves alone rows that are not a terminal start refused as runnin
   const otherCode = savedIntent('start', Date.now());
   refusedRow(otherCode, entry('work', 'Deep work'));
   state.docs.set(`users/reader/timeTrackingQueue/${otherCode.operationId}`, {
-    ...initialQueue(otherCode, Date.now()), status: 'terminal', errorCode: 'rate_limited', resolution: null,
+    ...initialQueue(otherCode, Date.now(), null), status: 'terminal', errorCode: 'rate_limited', resolution: null,
   });
   const stop = savedIntent('stop', Date.now() - 60_000);
   refusedRow(stop, entry('work', 'Deep work'));
   const pending = savedIntent('start', Date.now());
   refusedRow(pending, entry('work', 'Deep work'));
   state.docs.set(`users/reader/timeTrackingQueue/${pending.operationId}`, {
-    ...initialQueue(pending, Date.now()), status: 'pending', errorCode: 'running_changed', resolution: null,
+    ...initialQueue(pending, Date.now(), null), status: 'pending', errorCode: 'running_changed', resolution: null,
   });
   await recovering(settle);
   assert.equal(callsNamed('acknowledge').length, 0);
@@ -752,4 +754,105 @@ test('the finished list opens no timer-controls listener and renders in pages', 
   assert.match(source, /if \(finished\) return; \/\/ timer UI never renders on the finished list\n\s*return watchTimerControls\(/);
   assert.match(source, /\{#each shownBooks as book \(book\.id\)\}/);
   assert.match(source, /let shownBooks = \$derived\(finished \? books\.slice\(0, finishedShown\) : books\);/);
+});
+
+// --- Refusals worth a banner are recent ------------------------------------
+
+test('recovery leaves a refusal older than a day in the recovery list without a banner', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  // A day, written out: the bound itself is under test.
+  assert.equal(REFUSAL_RECENT_MS, 86_400_000);
+  const old = savedIntent('start', Date.now() - 86_400_000 - 60_000);
+  const recent = savedIntent('start', Date.now() - 86_400_000 + 60_000);
+  refusedRow(old, entry('work', 'Deep work'));
+  refusedRow(recent, entry('work', 'Deep work'));
+  // createdAt is the server's clock at acceptance.
+  for (const intent of [old, recent]) {
+    const path = `users/reader/timeTrackingQueue/${intent.operationId}`;
+    state.docs.set(path, { ...state.docs.get(path), createdAt: Date.parse(intent.start) });
+  }
+  await recovering(settle);
+  assert.deepEqual(callsNamed('acknowledge').map((call: { data: unknown }) => call.data),
+    [{ operationId: recent.operationId, remoteChecked: true }], 'the old refusal is not acknowledged');
+  assert.equal(get(errors).length, 1);
+  assert.equal(state.reads.includes(`users/reader/timeTrackingResults/${old.operationId}`), false);
+  assert.equal(state.docs.get(`users/reader/timeTrackingQueue/${old.operationId}`)?.resolution, null);
+});
+
+test('the recent-refusal query has its composite index', () => {
+  const parsed = JSON.parse(readFileSync(new URL('../firestore.indexes.json', import.meta.url), 'utf8')) as {
+    indexes: { collectionGroup: string; queryScope: string; fields: { fieldPath: string; order: string }[] }[];
+  };
+  assert.ok(parsed.indexes.some((index) =>
+    index.collectionGroup === 'timeTrackingQueue' && index.queryScope === 'COLLECTION' &&
+    JSON.stringify(index.fields.map((field) => field.fieldPath)) === JSON.stringify(['errorCode', 'resolution', 'createdAt']) &&
+    index.fields[2].order === 'ASCENDING'));
+});
+
+// --- This device's clock ------------------------------------------------------
+
+test('accepts and warm-ups send the device time, and an offline stop batch carries the measured offset', async () => {
+  state.handlers.set('accept', (data: unknown) =>
+    (data as { warmup?: true }).warmup ? { warm: true, clockOffset: 7_200_000 } : { accepted: true, clockOffset: 3_600_000 });
+  const before = Date.now();
+  warmTimerCallables(false, Date.now() + 365 * 86_400_000);
+  await settle();
+  const warmup = callsNamed('accept')[0].data as { warmup: true; sentAt: number };
+  assert.ok(warmup.sentAt >= before && warmup.sentAt <= Date.now());
+  assert.equal(knownClockOffset(), 7_200_000);
+  const intent = savedIntent('stop', Date.now() - 600_000);
+  const timer = {
+    version: 2, timerId: intent.timerId, operationId: crypto.randomUUID(), connection: threeggle, state: 'remote',
+    start: intent.start, claimedAt: Date.parse(intent.start), remote: intent.remote, queueId: null, errorCode: null,
+  } as const;
+  state.outbox.set(intent.operationId, pendingOperation('reader', intent, 'batch', timer));
+  await reconcileTimerOutbox('reader');
+  const queued = state.batches[0].find((op: unknown) => (op as string[])[1] === `users/reader/timeTrackingQueue/${intent.operationId}`) as [string, string, { clockOffset: number; intent: TimerIntent }];
+  assert.equal(queued[2].clockOffset, 7_200_000);
+  assert.deepEqual(queued[2].intent, intent, 'the intent keeps the device time');
+  const stop = savedIntent('stop', Date.now() - 600_000);
+  state.outbox.set(stop.operationId, pendingOperation('reader', stop, 'accept'));
+  await reconcileTimerOutbox('reader');
+  const sent = accepts().at(-1)?.data as AcceptData & { sentAt: number };
+  assert.equal(sent.intent.operationId, stop.operationId);
+  assert.ok(sent.sentAt >= before && sent.sentAt <= Date.now());
+  assert.equal(knownClockOffset(), 3_600_000, 'the accept answer replaces the warm-up measurement');
+});
+
+test('an offline stop batch from a device never measured carries no offset', async () => {
+  const intent = savedIntent('stop', Date.now() - 600_000);
+  const timer = {
+    version: 2, timerId: intent.timerId, operationId: crypto.randomUUID(), connection: threeggle, state: 'remote',
+    start: intent.start, claimedAt: Date.parse(intent.start), remote: intent.remote, queueId: null, errorCode: null,
+  } as const;
+  state.outbox.set(intent.operationId, pendingOperation('reader', intent, 'batch', timer));
+  await reconcileTimerOutbox('reader');
+  const queued = state.batches[0].find((op: unknown) => (op as string[])[1] === `users/reader/timeTrackingQueue/${intent.operationId}`) as [string, string, { clockOffset: unknown }];
+  assert.equal(queued[2].clockOffset, null);
+});
+
+test('a measured offset is dropped once the wall clock jumps against the monotonic clock', () => {
+  rememberClockOffset({ warm: true, clockOffset: 7_200_000 }, 1_000_000, 500);
+  assert.equal(knownClockOffset(1_060_000, 60_500), 7_200_000, 'both clocks moved a minute');
+  assert.equal(knownClockOffset(1_060_000 + CLOCK_JUMP_MS + 1, 60_500), null, 'the wall clock was set forward');
+  assert.equal(knownClockOffset(1_060_000, 60_500), null, 'and stays forgotten');
+  rememberClockOffset({ warm: true, clockOffset: -30_000 }, 1_000_000, 500);
+  assert.equal(knownClockOffset(1_000_000 - CLOCK_JUMP_MS - 1, 500), null, 'the wall clock was set back');
+  rememberClockOffset({ warm: true, clockOffset: 5 }, 0, 0);
+  rememberClockOffset({ warm: true }, 0, 0);
+  assert.equal(knownClockOffset(0, 0), 5, 'an answer from an older server keeps the last measurement');
+  assert.throws(() => rememberClockOffset({ clockOffset: '5' }));
+});
+
+test('the stop form, the review and the recovered reading use the corrected stop times', () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const list = read('../src/lib/components/BookList.svelte');
+  assert.match(list, /correctedStop\(intent, knownClockOffset\(\)\)/);
+  const settings = read('../src/lib/components/TimeTrackingSettings.svelte');
+  assert.match(settings, /correctedStop\(row\.intent, row\.clockOffset\)/);
+  assert.match(settings, /correctedStop\(row\.intent, clockOffset\)/);
+  assert.match(settings, /recoverReading\(row, null, knownClockOffset\(\)\)/);
 });

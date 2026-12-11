@@ -261,7 +261,9 @@ export async function retryAsNewExport(
         "invalid-argument",
         "Repair a stopped entry's project in the remote app.",
       );
-    const successor: QueueV2 = initialQueue(intent, Date.now());
+    // A reviewed interval is the reader's statement of when they read, not
+    // a device stamp, so no clock offset applies to it.
+    const successor: QueueV2 = initialQueue(intent, Date.now(), null);
     if (correctedProjectId !== undefined) {
       if (intent.connection.provider !== "threeggle" || intent.end === null)
         throw new HttpsError(

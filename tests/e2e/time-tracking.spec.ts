@@ -9,6 +9,18 @@ import {
   operationAck,
 } from "../../shared/timeTracking.ts";
 
+// The accept warm-up's body: it also sends the device time, so the server
+// can measure this device's clock (timerClock.ts).
+function acceptWarmup(body: string | null): boolean {
+  const data = (JSON.parse(body ?? "null") as { data?: Record<string, unknown> } | null)?.data;
+  return (
+    data !== undefined &&
+    Object.keys(data).sort().join() === "sentAt,warmup" &&
+    data.warmup === true &&
+    Number.isSafeInteger(data.sentAt)
+  );
+}
+
 async function deviceRows(page: Page): Promise<unknown[]> {
   return page.evaluate(
     () =>
@@ -323,7 +335,7 @@ for (const scenario of [
     let operationId: string | null = null;
     await page.route("**/timetracking-accept", async (route) => {
       const payload: unknown = route.request().postDataJSON();
-      if (JSON.stringify(payload) === JSON.stringify({ data: { warmup: true } }))
+      if (acceptWarmup(route.request().postData()))
         return route.fulfill({ json: { result: { warm: true } } });
       if (
         typeof payload !== "object" ||
@@ -345,7 +357,7 @@ for (const scenario of [
       batch.set(
         f.user.collection("timeTrackingQueue").doc(intent.operationId),
         {
-          ...initialQueue(intent, Date.now()),
+          ...initialQueue(intent, Date.now(), null),
           status: "processing",
           attempts: 1,
           claimedAt: Date.now(),
@@ -516,8 +528,7 @@ test("a permanently refused online stop closes its estimated reading form", asyn
     await dialog.dismiss();
   });
   await page.route("**/timetracking-accept", (route) =>
-    JSON.stringify(route.request().postDataJSON()) ===
-    JSON.stringify({ data: { warmup: true } })
+    acceptWarmup(route.request().postData())
       ? route.fulfill({ json: { result: { warm: true } } })
       : route.fulfill({
       status: 400,
@@ -595,7 +606,7 @@ test("completed recovered starts offer confirmed reading time and retain their r
   await f.user
     .collection("timeTrackingQueue")
     .doc(operationId)
-    .set({ ...initialQueue(intent, Date.now()), status: "synced" });
+    .set({ ...initialQueue(intent, Date.now(), null), status: "synced" });
   const result = f.user.collection("timeTrackingResults").doc(operationId);
   await result.set({
     readingPending: true,
@@ -728,8 +739,7 @@ test("an idle visible reading list warms accept and prefetches context once per 
     if (!name || request.method() !== "POST") return;
     const body = request.postData();
     if (
-      (name === "timetracking-accept" &&
-        body === JSON.stringify({ data: { warmup: true } })) ||
+      (name === "timetracking-accept" && acceptWarmup(body)) ||
       (name === "timetracking-context" &&
         body === JSON.stringify({ data: { includeProjects: false } }))
     )
@@ -739,8 +749,7 @@ test("an idle visible reading list warms accept and prefetches context once per 
   page.on("response", async (response) => {
     if (
       /\/timetracking-accept$/.test(response.url()) &&
-      response.request().postData() ===
-        JSON.stringify({ data: { warmup: true } })
+      acceptWarmup(response.request().postData())
     )
       responses.push(await response.json());
   });
@@ -752,7 +761,9 @@ test("an idle visible reading list warms accept and prefetches context once per 
     await expect
       .poll(() => [...warmups].sort())
       .toEqual(["timetracking-accept", "timetracking-context"]);
-    await expect.poll(() => responses).toEqual([{ result: { warm: true } }]);
+    await expect
+      .poll(() => responses)
+      .toEqual([{ result: { warm: true, clockOffset: expect.any(Number) } }]);
     // Returning to the page within the throttle window sends nothing new.
     await page.evaluate(() =>
       document.dispatchEvent(new Event("visibilitychange")),
@@ -787,11 +798,7 @@ test("a running timer warms only the stop callable", async ({ page }) => {
   const warmups: string[] = [];
   page.on("request", (request) => {
     const name = /\/(timetracking-(?:accept|context))$/.exec(request.url())?.[1];
-    if (
-      name &&
-      request.postData() === JSON.stringify({ data: { warmup: true } })
-    )
-      warmups.push(name);
+    if (name && acceptWarmup(request.postData())) warmups.push(name);
   });
   try {
     await page.goto("/");

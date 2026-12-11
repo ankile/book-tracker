@@ -112,6 +112,8 @@ function stopBatch(
     omitAck?: boolean;
     forgeIntent?: boolean;
     clear?: boolean;
+    // undefined: an older client's row, without the key.
+    clockOffset?: unknown;
   } = {},
 ) {
   const intent: TimerIntent = {
@@ -159,15 +161,21 @@ function stopBatch(
     timer.connection.provider !== "none" &&
     !options.clear
   )
+  {
+    const row: Record<string, unknown> = initialQueue(
+      options.forgeIntent
+        ? { ...intent, description: "forged activity" }
+        : intent,
+      Date.now(),
+      null,
+    );
+    if ("clockOffset" in options) row.clockOffset = options.clockOffset;
+    else delete row.clockOffset;
     batch.set(
       doc(db, "users", uid, "timeTrackingQueue", intent.operationId),
-      initialQueue(
-        options.forgeIntent
-          ? { ...intent, description: "forged activity" }
-          : intent,
-        Date.now(),
-      ),
+      row,
     );
+  }
   return { intent, commit: () => batch.commit() };
 }
 before(async () => {
@@ -234,6 +242,21 @@ test("each None start, stop and explicit clear has an immutable acknowledgement"
   const next = makeIntent(config);
   await assertSucceeds(startBatch(next));
   await assertSucceeds(stopBatch(localTimer(next), { clear: true }).commit());
+});
+test("an offline stop may carry the device's measured clock offset, as an integer or null", async () => {
+  for (const clockOffset of [7_200_000, -30_000, null, undefined]) {
+    await seed();
+    const intent = makeIntent();
+    await assertSucceeds(startBatch(intent));
+    const options = clockOffset === undefined ? {} : { clockOffset };
+    await assertSucceeds(stopBatch(localTimer(intent), options).commit());
+  }
+  for (const clockOffset of ["7200000", 1.5, { offset: 1 }]) {
+    await seed();
+    const intent = makeIntent();
+    await assertSucceeds(startBatch(intent));
+    await assertFails(stopBatch(localTimer(intent), { clockOffset }).commit());
+  }
 });
 test("Rules reject missing acknowledgements, missing queue, and a fabricated export body", async () => {
   await seed();

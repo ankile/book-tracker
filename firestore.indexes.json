@@ -59,6 +59,15 @@
           "order": "ASCENDING"
         }
       ]
+    },
+    {
+      "collectionGroup": "timeTrackingQueue",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "errorCode", "order": "ASCENDING" },
+        { "fieldPath": "resolution", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "ASCENDING" }
+      ]
     }
   ],
   "fieldOverrides": [

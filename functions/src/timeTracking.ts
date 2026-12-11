@@ -64,6 +64,24 @@ function text(value: unknown, max = 500): string {
     );
   return value;
 }
+// Server clock minus the device clock a call was sent at (its `sentAt`, ms
+// since the epoch), so a device running behind or ahead cannot move the
+// times the server sends to a provider. Clients from before sentAt send
+// none and are taken at their word, as before.
+function clockOffset(data: unknown, receivedAt: number): number | null {
+  if (!wireRecord(data) || data.sentAt === undefined) return null;
+  const sentAt = data.sentAt;
+  if (
+    typeof sentAt !== "number" ||
+    !Number.isSafeInteger(sentAt) ||
+    sentAt <= 0
+  )
+    throw new functions.https.HttpsError(
+      "invalid-argument",
+      "Invalid send time.",
+    );
+  return receivedAt - sentAt;
+}
 function operation(value: unknown): string {
   if (!isOperationId(value))
     throw new functions.https.HttpsError(
@@ -161,9 +179,14 @@ exports.context = callable.https.onCall(async (data: unknown, context) => {
   timing.log({});
   return inspected;
 });
+// Both answers carry the measured clock offset when the call sent its
+// device time: the client keeps it for timer stops it can only write as an
+// offline batch, which the server cannot time itself.
 exports.accept = callable.https.onCall(async (data: unknown, context) => {
+  const offset = clockOffset(data, Date.now());
+  const measured = offset === null ? {} : { clockOffset: offset };
   const warm = await warmUp(data, context);
-  if (warm) return warm;
+  if (warm) return { ...warm, ...measured };
   const uid = requireVerifiedUid(context),
     d = input(data),
     intent = decodeTimerIntent(d.intent);
@@ -175,8 +198,8 @@ exports.accept = callable.https.onCall(async (data: unknown, context) => {
       version: text(running.version, 256),
     };
   }
-  await acceptAndDeliver(uid, intent, expectedRunning);
-  return { accepted: true, operationId: intent.operationId };
+  await acceptAndDeliver(uid, intent, expectedRunning, offset);
+  return { accepted: true, operationId: intent.operationId, ...measured };
 });
 exports.retry = callable.https.onCall(async (data: unknown, context) => {
   const uid = requireVerifiedUid(context),

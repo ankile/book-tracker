@@ -33,6 +33,7 @@ const { acceptAndDeliver, processTimerQueue } = requireFunctions(
     uid: string,
     intent: TimerIntent,
     expected: null,
+    clockOffset: number | null,
   ) => Promise<void>;
   processTimerQueue: (uid: string, id: string) => Promise<void>;
 };
@@ -110,7 +111,7 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
       description: "Isolated two-backend reading",
       remote: null,
     };
-    await acceptAndDeliver(uid, start, null);
+    await acceptAndDeliver(uid, start, null, null);
     const active = (await book.get()).get("activeTimer");
     assert.equal(active.state, "remote");
     const stop: TimerIntent = {
@@ -121,7 +122,7 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
       end: new Date().toISOString(),
       remote: active.remote,
     };
-    await acceptAndDeliver(uid, stop, null);
+    await acceptAndDeliver(uid, stop, null, null);
     assert.equal((await book.get()).get("activeTimer"), null);
     for (const id of [start.operationId, stop.operationId]) {
       const receipt = await request({
@@ -141,7 +142,7 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
       end: new Date(Date.now() - 30000).toISOString(),
     };
     const row = user.collection("timeTrackingQueue").doc(interval.operationId);
-    await row.set(initialQueue(interval, Date.now()));
+    await row.set(initialQueue(interval, Date.now(), null));
     await processTimerQueue(uid, interval.operationId);
     const done = decodeQueueV2((await row.get()).data());
     assert.equal(done.status, "synced");
