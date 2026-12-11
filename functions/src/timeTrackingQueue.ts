@@ -96,30 +96,54 @@ function claimRow(row: QueueV2): { next: QueueV2; claimed: boolean } {
 // Resolves with the row once no live worker holds it: it is no longer
 // processing, or its lease has run out (then a claim transaction may take
 // it over). A snapshot listener, not polling, so the usual one-second wait
-// for an inline callable costs one read.
+// for an inline callable costs one read. The expiry is armed from the
+// caller's claimedAt before subscribing, so a listen stream that never
+// delivers still releases the wait when the lease ends; that release then
+// reads the row once instead.
 export function leaseReleased(
   ref: DocumentReference,
+  claimedAt: number,
 ): Promise<DocumentSnapshot> {
   return new Promise((resolve, reject) => {
     let expiry: ReturnType<typeof setTimeout> | undefined;
+    let latest: DocumentSnapshot | undefined;
+    let unsubscribe: (() => void) | undefined;
     const release = (snap: DocumentSnapshot) => {
       clearTimeout(expiry);
-      unsubscribe();
+      unsubscribe?.();
       resolve(snap);
     };
-    const unsubscribe = ref.onSnapshot((snap) => {
+    // One second past the lease, so the claim's strict expiry test passes.
+    const arm = (claimed: number) => {
       clearTimeout(expiry);
-      const claimedAt: unknown = snap.get("claimedAt");
-      const remaining =
-        snap.exists &&
-        snap.get("status") === "processing" &&
-        typeof claimedAt === "number"
-          ? claimedAt + LEASE_MS - Date.now()
-          : 0;
-      if (remaining <= 0) release(snap);
-      // One second past the lease, so the claim's strict expiry test passes.
-      else expiry = setTimeout(() => release(snap), remaining + 1000);
-    }, reject);
+      expiry = setTimeout(
+        () => {
+          if (latest) return release(latest);
+          unsubscribe?.();
+          ref.get().then(resolve, reject);
+        },
+        claimed + LEASE_MS - Date.now() + 1000,
+      );
+    };
+    arm(claimedAt);
+    unsubscribe = ref.onSnapshot(
+      (snap) => {
+        latest = snap;
+        const current: unknown = snap.get("claimedAt");
+        if (
+          snap.exists &&
+          snap.get("status") === "processing" &&
+          typeof current === "number" &&
+          current + LEASE_MS > Date.now()
+        )
+          arm(current);
+        else release(snap);
+      },
+      (error) => {
+        clearTimeout(expiry);
+        reject(error);
+      },
+    );
   });
 }
 
@@ -505,8 +529,9 @@ async function stopToggl(
   token: string,
   item: QueueV2,
   prepared: Extract<PreparedRequest, { provider: "toggl" }>,
-  waitOnRateLimit: boolean,
+  inline: boolean,
 ): Promise<Outcome> {
+  const waitOnRateLimit = !inline;
   const connection = item.intent.connection;
   if (
     connection.provider !== "toggl" ||
@@ -539,7 +564,11 @@ async function stopToggl(
       },
     };
   };
-  if (prepared.action === "stop_now") {
+  // Only the accept callable's own delivery stops at Toggl's clock: it runs
+  // within a second of the tap. A redelivered stop_now (after a 429, a 5xx
+  // or a lost lease) would land a minute or more late, so it takes the
+  // recorded-end path below and stops at the tap time instead.
+  if (prepared.action === "stop_now" && inline) {
     let onlineReply = await togglFetch(
       token,
       "PATCH",
@@ -559,7 +588,11 @@ async function stopToggl(
   if (entry.id !== prepared.entryId)
     throw new Error("Toggl returned a different target.");
   if (entry.duration >= 0) return completed(entry);
-  if (Date.parse(prepared.end) <= Date.parse(entry.start))
+  // A client clock ahead of the server must not stop the entry in the future.
+  const end = new Date(
+    Math.min(Date.parse(prepared.end), Date.now()),
+  ).toISOString();
+  if (Date.parse(end) <= Date.parse(entry.start))
     return { status: "paused", code: "end_before_start" };
   // A delayed offline stop keeps its recorded end, but never sends stale
   // description/project/start/duration fields. Toggl derives duration from
@@ -569,7 +602,7 @@ async function stopToggl(
     token,
     "PUT",
     target,
-    { stop: prepared.end },
+    { stop: end },
     { waitOnRateLimit },
   );
   if (!reply.ok) return togglStopFailure(reply.status);
@@ -662,7 +695,7 @@ async function send(
   if (connection.provider !== "toggl")
     throw new Error("Invalid Toggl connection.");
   if (prepared.action === "stop" || prepared.action === "stop_now")
-    return stopToggl(token, item, prepared, !inline);
+    return stopToggl(token, item, prepared, inline);
   const start = Math.floor(Date.parse(prepared.start) / 1000);
   const end =
     prepared.end === null ? null : Math.floor(Date.parse(prepared.end) / 1000);
