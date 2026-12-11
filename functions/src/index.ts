@@ -88,7 +88,7 @@ exports.createUserDocument = functions
 // nothing is removed. The user document and every profile of the uid get
 // a server-pinned `deletedAt`, and everything that acts on the account
 // treats that tombstone as absence — the public renderer and the sitemap
-// (publicWeb.ts), the Toggl callables and queue worker (toggl.ts), the
+// (publicWeb.ts), the time-tracking callables and queue worker, the
 // admin overview, and the rules, which refuse the identity's profile
 // writes for the hour its ID token outlives the account (verifiedAccount).
 // Reading data, authors, queue rows, quotas and the ownership record stay

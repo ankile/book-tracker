@@ -34,7 +34,7 @@ test("callables no longer log an appcheck.monitor line per invocation", async (t
     (error) => hasCode(error, "unauthenticated"),
   );
   await assert.rejects(
-    deployed.toggl.start.run({bookId: "b1"}, {auth: undefined, app}),
+    deployed.toggl.savetoken.run({token: "t"}, {auth: undefined, app}),
     (error) => hasCode(error, "unauthenticated"),
   );
   await assert.rejects(

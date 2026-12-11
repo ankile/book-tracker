@@ -100,18 +100,6 @@ export async function assertCurrentConnection(
 ): Promise<void> {
   assertConnectionSnapshot(await tx.get(db.doc(`users/${uid}`)), expected);
 }
-export async function assertLegacyDestination(
-  tx: Transaction,
-  uid: string,
-): Promise<void> {
-  const user = await tx.get(db.doc(`users/${uid}`));
-  assertLiveAccount(user.exists, user.get("deletedAt"));
-  if (effectiveConnection(user.data()).provider !== "toggl")
-    throw new HttpsError(
-      "failed-precondition",
-      "Toggl is not the selected time tracking app.",
-    );
-}
 export async function connectionQuota(uid: string): Promise<void> {
   const user = await db.doc(`users/${uid}`).get();
   assertLiveAccount(user.exists, user.get("deletedAt"));

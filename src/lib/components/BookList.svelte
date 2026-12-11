@@ -14,7 +14,6 @@
   import NewBookModal from "$lib/components/NewBookModal.svelte";
   import ReadingSessionsModal from "$lib/components/ReadingSessionsModal.svelte";
   import { Database } from "../firebase/db.ts";
-  import { togglClearStopping, togglStart, togglStop } from "../firebase/functions.ts";
   import { formatTime } from "../utils/format.ts";
   import { finishedDateOf } from "../utils/finished.ts";
   import { indexedPace, minutesLeft, paceEditionIds, paceIndex, paceNote } from "../utils/paceEstimate.ts";
@@ -22,11 +21,9 @@
   import { DUSTY_SHELF_DAYS, dustyDividerId } from "../utils/sessions.ts";
   import { repairableBookAuthors, formatAuthors, joinAuthors } from "../utils/authors.ts";
   import { catalogWorkHref } from "../utils/catalogClient.ts";
-  import { FirebaseError } from "firebase/app";
   import type { Author } from "../interfaces/author.ts";
   import type { Book } from "../interfaces/book.ts";
   import type { UserDocument } from "../firebase/decoders.ts";
-  import type { NewQueueOperation } from "../firebase/decoders.ts";
 
   let {
     finished, userId, books: booksProp = null, header,
@@ -120,18 +117,6 @@
   onDestroy(() => stopWait.abort());
   let busy = $state(false);
   let now = $state(Date.now());
-  let online = $state(true);
-
-  $effect(() => {
-    const updateOnline = () => (online = navigator.onLine);
-    updateOnline();
-    window.addEventListener('online', updateOnline);
-    window.addEventListener('offline', updateOnline);
-    return () => {
-      window.removeEventListener('online', updateOnline);
-      window.removeEventListener('offline', updateOnline);
-    };
-  });
 
   let userDoc = $state<UserDocument | null | undefined>(undefined);
   $effect(() => {
@@ -142,18 +127,11 @@
   });
   let userLoaded = $derived(userDoc !== undefined && userDoc !== null);
   let connection = $derived(userDoc ? effectiveConnection(userDoc) : {provider: "none" as const, revision: "legacy"});
-  let hasToggl = $derived(connection.provider === "toggl");
   let timerControls = $state<TimerControls>({threeggleEnabled:false,timerWriteVersion:1});
   let controlsLoaded=$state(false);
   $effect(() => {
     if (finished) return; // timer UI never renders on the finished list
     return watchTimerControls(value => {timerControls=value;controlsLoaded=true;},error => alert(error.message));
-  });
-
-  $effect(() => {
-    // Database reports the failure before rethrowing; observe it here so the
-    // fire-and-forget recovery sweep never creates an unhandled rejection.
-    if (hasToggl) void Database.retryStalledTogglSync(userId).catch(() => {});
   });
 
   let anyTimerRunning = $derived(books.some((b) => b.activeTimer));
@@ -210,14 +188,6 @@
     return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, '0')}`;
   }
 
-  function startClaimIsStale(book: Book): boolean {
-    const timer = book.activeTimer;
-    return timer !== null && !isTimerV2(timer) &&
-      'state' in timer &&
-      timer.state === 'starting' &&
-      timer.claimedAt.toMillis() < now - 5 * 60 * 1000;
-  }
-
   async function startTimer(book: Book): Promise<void> {
     if (timerPending || !controlsLoaded) return;
     if (timerControls.timerWriteVersion === 2) {
@@ -232,80 +202,9 @@
       } catch (error) { alert(errorMessage(error)); } finally { busy=false; }
       return;
     }
-    // Offline with Toggl connected: run a local timer; the stop path
-    // enqueues the finished interval for server-side Toggl sync.
-    if (!hasToggl || !navigator.onLine) {
-      // Not awaited: offline, the promise only resolves after reconnect, but
-      // the local cache applies the write instantly via the books snapshot.
-      // A flush-time rejection surfaces via the global error banner.
-      markTimerPending();
-      Database.startLocalTimer(userId, book.id, book.title);
-      return;
-    }
-    busy = true;
-    try {
-      await togglStart({ bookId: book.id });
-    } catch (error) {
-      alert(errorMessage(error));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function resolveStalledStart(book: Book): Promise<void> {
-    if (!startClaimIsStale(book)) return;
-    if (!hasToggl || !online) {
-      alert('Reconnect to the configured Toggl account before resolving this start.');
-      return;
-    }
-    busy = true;
-    try {
-      await togglStart({ bookId: book.id });
-    } catch (error) {
-      alert(errorMessage(error));
-    } finally {
-      busy = false;
-    }
-  }
-
-  // Stop without the network. A fully local timer can clear immediately;
-  // a remote Toggl timer enters an immutable stopping state until the queue
-  // worker confirms its PUT, so another timer cannot start meanwhile.
-  // 'stop' items patch an entry started online in Toggl with the recorded
-  // stop time (instead of stopping it at reconnect time with an inflated
-  // duration); 'create' items cover timers that ran entirely locally.
-  function stopTimerViaQueue(book: Book): void {
-    const timer = book.activeTimer;
-    if (timer === null) throw new Error('Cannot stop a timer that is not running.');
-    if ('state' in timer) throw new Error('Cannot stop a Toggl timer before its start outcome is resolved.');
-    const stop = new Date().toISOString();
-    const seconds = (Date.parse(stop) - Date.parse(timer.start)) / 1000;
-    prefillMinutes = Math.max(1, Math.round(seconds / 60));
-    markTimerPending();
-    let entry: NewQueueOperation | null = null;
-    if (timer.entryId !== undefined) {
-      // start and bookTitle ride along so the sync function can build the
-      // full PUT body without a Toggl read (the GET /me endpoints have a
-      // strict 30/hour quota that a reconnect burst would blow through).
-      entry = {
-        type: 'stop',
-        entryId: timer.entryId,
-        bookTitle: book.title,
-        start: timer.start,
-        stop,
-      };
-    } else if (hasToggl && seconds >= 1) {
-      entry = {
-        type: 'create',
-        bookTitle: book.title,
-        start: timer.start,
-        stop,
-      };
-    }
-    // Not awaited: offline, the local cache applies the correlated writes
-    // together and the promise resolves when the batch reaches the server.
-    Database.stopTimerAndEnqueue(userId, book.id, book.title, entry, timer);
-    setModalBook(book, 'addReading');
+    // The v1 Toggl writer is retired; the release runbook keeps
+    // configuration/timeTracking at timerWriteVersion 2.
+    throw new Error('Timers need timerWriteVersion 2: the v1 Toggl writer is retired.');
   }
 
   async function stopTimer(book: Book): Promise<void> {
@@ -336,33 +235,9 @@
       } catch (error) { alert(errorMessage(error)); } finally { busy = false; }
       return;
     }
-    if ('state' in timer) throw new Error('Cannot stop a Toggl timer before its lifecycle transition is resolved.');
-    if (timerPending) return;
-    // No entryId means the timer is local, even if Toggl was connected later
-    if (timer.entryId === undefined || !navigator.onLine) {
-      stopTimerViaQueue(book);
-      return;
-    }
-    busy = true;
-    try {
-      const { data } = await togglStop({ bookId: book.id });
-      prefillMinutes = data.minutes;
-      setModalBook(book, 'addReading');
-    } catch (error) {
-      if (['functions/unavailable', 'functions/internal', 'functions/deadline-exceeded'].includes(errorCode(error))) {
-        // These codes mean the outcome is unknown (no route to the server,
-        // a server-side throw, or the client-side deadline with the server
-        // possibly still running). Falling back to the queue keeps the
-        // timer from getting stuck and is replay-safe here ONLY because a
-        // 'stop' item PUTs the same entryId — do not extend this list on
-        // the 'create' path, where a replay would duplicate the entry.
-        stopTimerViaQueue(book);
-      } else {
-        alert(errorMessage(error));
-      }
-    } finally {
-      busy = false;
-    }
+    // No v1 timer state remained when the v1 Toggl functions were retired
+    // (toggl-v1-audit.ts), so one appearing here is a bug to surface.
+    throw new Error('A legacy v1 Toggl timer cannot be stopped: the v1 timer functions are retired.');
   }
 
   function updateCurrentPage(detail: { id: string; currentPage: number; previousPage: number }) {
@@ -370,46 +245,8 @@
     Database.addPageUpdate({ userId, title: currentBook.title, pageCount: currentBook.pageCount, ...detail });
   }
 
-  function errorCode(error: unknown): string {
-    return error instanceof FirebaseError ? error.code : '';
-  }
-
   function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
-  }
-
-  function clearUnknownTimer(book: Book): void {
-    const timer = book.activeTimer;
-    if (timer === null || isTimerV2(timer) || !('state' in timer) || timer.state !== 'outcome-unknown') {
-      throw new Error('Only an unknown Toggl timer outcome can be cleared here.');
-    }
-    const confirmed = confirm(
-      'Toggl may have created this timer. Check Toggl first and stop or delete it there if needed. Clear the local timer state now?',
-    );
-    if (confirmed) Database.stopLocalTimer(userId, book.id, book.title, timer);
-  }
-
-  async function clearStoppingTimer(book: Book): Promise<void> {
-    const timer = book.activeTimer;
-    if (timer === null || !('state' in timer) || timer.state !== 'stopping') {
-      throw new Error('Only a queued Toggl stop can be cleared here.');
-    }
-    if (!navigator.onLine) {
-      alert('Reconnect so the queued Toggl stop can finish.');
-      return;
-    }
-    const confirmed = confirm(
-      'Only clear this after checking Toggl and stopping or deleting the remote timer there. Clear the failed local stop and queue now?',
-    );
-    if (!confirmed) return;
-    busy = true;
-    try {
-      await togglClearStopping({ bookId: book.id });
-    } catch (error) {
-      alert(errorMessage(error));
-    } finally {
-      busy = false;
-    }
   }
 
 </script>
@@ -776,35 +613,6 @@
       <Icon data={stop} {scale} style={book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? 'color: #dc3545;' : 'color: #666;'} />
       <span class="elapsed">{book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? formatElapsed(book.activeTimer.start) : book.activeTimer.state === 'starting' ? 'Starting…' : book.activeTimer.state === 'stopping' ? 'Stop queued · Review' : 'Review timer'}</span>
     </button>
-  {:else if book.activeTimer && 'state' in book.activeTimer && book.activeTimer.state === 'starting'}
-    <button
-      type="button"
-      class="action-button timer-button"
-      disabled={!startClaimIsStale(book) || busy || timerPending || !userLoaded || !hasToggl || !online}
-      aria-label={startClaimIsStale(book) ? `Resolve the stalled Toggl start for ${book.title}` : `Starting the Toggl timer for ${book.title}`}
-      onclick={() => resolveStalledStart(book)}>
-      <Icon data={play} {scale} style="color: #666;" />
-      <span class="elapsed">{startClaimIsStale(book) ? 'Resolve start' : 'Starting…'}</span>
-    </button>
-  {:else if book.activeTimer && 'state' in book.activeTimer && book.activeTimer.state === 'outcome-unknown'}
-    <button
-      type="button"
-      class="action-button timer-button"
-      aria-label={`Check Toggl, then clear the unresolved timer for ${book.title}`}
-      onclick={() => clearUnknownTimer(book)}>
-      <Icon data={stop} {scale} style="color: #dc3545;" />
-      <span class="elapsed">Check Toggl</span>
-    </button>
-  {:else if book.activeTimer && 'state' in book.activeTimer && book.activeTimer.state === 'stopping'}
-    <button
-      type="button"
-      class="action-button timer-button"
-      disabled={busy || !online}
-      aria-label={online ? `The Toggl stop for ${book.title} is syncing` : `The Toggl stop for ${book.title} is queued until reconnect`}
-      onclick={() => clearStoppingTimer(book)}>
-      <Icon data={stop} {scale} style="color: #666;" />
-      <span class="elapsed">{online ? 'Stop queued — syncing' : 'Stop queued — reconnect'}</span>
-    </button>
   {:else if book.activeTimer}
     <button
       type="button"
@@ -1020,33 +828,6 @@
                 <span>{book.activeTimer.state === 'starting' ? 'Starting…' : book.activeTimer.state === 'stopping' ? 'Stop queued · Review' : 'Review timer'}</span>
               </button>
             {/if}
-          {:else if book.activeTimer && 'state' in book.activeTimer && book.activeTimer.state === 'starting'}
-            <button
-              type="button"
-              class="mobile-action-button start-button"
-              disabled={!startClaimIsStale(book) || busy || timerPending || !userLoaded || !hasToggl || !online}
-              onclick={() => resolveStalledStart(book)}>
-              <Icon data={play} scale={0.9} />
-              <span>{startClaimIsStale(book) ? 'Resolve Toggl start' : 'Starting Toggl…'}</span>
-            </button>
-          {:else if book.activeTimer && 'state' in book.activeTimer && book.activeTimer.state === 'outcome-unknown'}
-            <button
-              type="button"
-              class="mobile-action-button stop-button"
-              onclick={() => clearUnknownTimer(book)}>
-              <Icon data={stop} scale={0.9} />
-              <span>Check Toggl, then clear</span>
-            </button>
-          {:else if book.activeTimer && 'state' in book.activeTimer && book.activeTimer.state === 'stopping'}
-            <button
-              type="button"
-              class="mobile-action-button stop-button"
-              disabled={busy || !online}
-              aria-label={online ? `The Toggl stop for ${book.title} is syncing` : `The Toggl stop for ${book.title} is queued until reconnect`}
-              onclick={() => clearStoppingTimer(book)}>
-              <Icon data={stop} scale={0.9} />
-              <span>{online ? 'Stop queued — syncing' : 'Stop queued — reconnect'}</span>
-            </button>
           {:else if book.activeTimer}
             <button
               type="button"

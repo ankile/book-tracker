@@ -2,8 +2,7 @@ require("./setup.cts");
 
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const test: typeof import("node:test").test = require("node:test");
-const {FieldValue, getFirestore, Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
-const {logger}: typeof import("firebase-functions") = require("firebase-functions");
+const {Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
 
 interface Runnable {
   run(data: unknown, context?: unknown): Promise<unknown>;
@@ -12,20 +11,11 @@ interface Deployed {
   booksapi: {lookupisbn: Runnable};
   toggl: {
     savetoken: Runnable;
-    start: Runnable;
-    stop: Runnable;
-    syncqueue: Runnable;
   };
-}
-interface TransactionStub {
-  get(target: object): Promise<{exists: boolean; data(): unknown}>;
-  update(target: object, value: Record<string, unknown>): void;
-  set(target: object, value: Record<string, unknown>): void;
 }
 
 const decoders: typeof import("../src/decoders") = require("../lib/decoders");
 const deployed: Deployed = require("../lib");
-const db = getFirestore();
 
 const authContext = {auth: {uid: "owner", token: {email_verified: true}}};
 
@@ -753,110 +743,10 @@ test("malformed callable data is rejected before external requests", async (t) =
     (error) => hasCode(error, "invalid-argument"),
   );
   await assert.rejects(
-    deployed.toggl.start.run({bookId: "book/updates/x"}, authContext),
-    (error) => hasCode(error, "invalid-argument"),
-  );
-  await assert.rejects(
-    deployed.toggl.stop.run({bookId: 7}, authContext),
-    (error) => hasCode(error, "invalid-argument"),
-  );
-  await assert.rejects(
     deployed.booksapi.lookupisbn.run({isbn: "bad"}, authContext),
     (error) => hasCode(error, "invalid-argument"),
   );
   assert.equal(fetchCalls, 0);
-});
-
-test("a malformed pending queue item is terminal before fetch", async (t) => {
-  let fetchCalls = 0;
-  t.mock.method(global, "fetch", async () => {
-    fetchCalls += 1;
-    throw new Error("fetch must not run");
-  });
-  const updates: Record<string, unknown>[] = [];
-  const quotaRef = {};
-  let quota: Record<string, unknown> = {windowStartedAt: Timestamp.now(), count: 9};
-  const item = {
-    type: "create",
-    bookTitle: "Malformed Clock",
-    start: "2026-99-99T99:99:99Z",
-    stop: "2026-08-24T12:20:00Z",
-    status: "pending",
-    createdAt: Timestamp.now(),
-  };
-  const userRef = {};
-  const ref = {};
-  const rowsRef = {};
-  let rows: Record<string, unknown> | undefined;
-  t.mock.method(db, "doc", (path: string) => {
-    if (path === "users/owner") return userRef;
-    if (path === "users/owner/functionQuotas/togglQueueRows") return rowsRef;
-    assert.equal(path, "users/owner/functionQuotas/togglQueue");
-    return quotaRef;
-  });
-  t.mock.method(db, "runTransaction", async (handler: (transaction: TransactionStub) => Promise<unknown>) => handler({
-    get: async (target: object) => {
-      if (target === userRef) return {exists:true,data:()=>({uid:"owner",toggl:{workspaceId:3,projectId:4}}),get:()=>undefined};
-      if (target === ref) return {exists: true, data: () => item};
-      if (target === rowsRef) return {exists: rows !== undefined, data: () => rows};
-      return {exists: true, data: () => quota};
-    },
-    update: (target: object, value: Record<string, unknown>) => {
-      if (target === ref) updates.push(value);
-      else if (target === rowsRef) rows = {...rows, ...value};
-      else quota = {...quota, ...value};
-    },
-    set: (target: object, value: Record<string, unknown>) => {
-      if (target === rowsRef) {
-        rows = value;
-        return;
-      }
-      assert.equal(target, quotaRef);
-      quota = value;
-    },
-  }));
-  const event = {
-    data: {
-      after: {
-        exists: true,
-        data: () => item,
-        ref,
-      },
-    },
-    params: {uid: "owner", queueId: "bad"},
-  };
-
-  const errors: unknown[][] = [];
-  t.mock.method(logger, "error", (...args: unknown[]) => errors.push(args));
-  // Terminal and logged, not thrown: a throw is an Eventarc redelivery.
-  await deployed.toggl.syncqueue.run(event);
-  assert.deepEqual(errors, [["toggl.queue_malformed", {
-    uid: "owner",
-    queueId: "bad",
-    message: "queue start must be an ISO-8601 timestamp.",
-  }]]);
-  assert.equal(fetchCalls, 0);
-  assert.equal(quota.count, 10);
-  assert.deepEqual(updates, [{
-    status: "error",
-    attempts: 5,
-    claimedAt: updates[0].claimedAt,
-    expiresAt: updates[0].expiresAt,
-    error: "Malformed queue item: queue start must be an ISO-8601 timestamp.",
-    retryRequestedAt: updates[0].retryRequestedAt,
-    deferredUntil: updates[0].deferredUntil,
-  }]);
-  assert.deepEqual(updates[0].deferredUntil, FieldValue.delete());
-  // Malformed rows are rows: counted against the per-user row bound.
-  assert.ok(rows);
-  assert.equal(rows.count, 1);
-  assert.ok(updates[0].claimedAt instanceof Timestamp);
-  assert.ok(updates[0].expiresAt instanceof Timestamp);
-  assert.equal(
-    updates[0].expiresAt.toMillis() - updates[0].claimedAt.toMillis(),
-    90 * 24 * 60 * 60 * 1000,
-  );
-  assert.ok(updates[0].retryRequestedAt);
 });
 
 function hasCode(error: unknown, code: string): boolean {
