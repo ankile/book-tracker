@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { lookupIsbnSources, primaryLookup } from '../src/lib/utils/isbnLookup.ts';
+import { fetchNasjonalbiblioteket, lookupIsbnSources, primaryLookup } from '../src/lib/utils/isbnLookup.ts';
 import { selectLookupMetadata } from '../src/lib/utils/bookMetadata.ts';
 
 const ISBN = '9788205394810';
@@ -149,4 +149,25 @@ test('a hanging source is cut off at its deadline and the others still answer', 
   assert.equal(sources.google, null);
   assert.equal(sources.nb?.publisher, 'Gyldendal Norsk Forlag');
   assert.equal(primaryLookup(sources)?.title, 'Sult');
+});
+
+// The national library answers in two requests, a search then the item's
+// MODS record; a deadline that aborted only the first would leave a hung
+// MODS request holding the source past its cut-off.
+test('both national library requests carry the lookup signal', async () => {
+  const controller = new AbortController();
+  const signals: Record<string, AbortSignal | null | undefined> = {};
+  const routes = fakeFetch({
+    'https://api.nb.no/catalog/v1/items': () => jsonResponse({
+      _embedded: {items: [{id: 'nb-1', metadata: {title: 'Sult', creators: ['Hamsun, Knut']}}]},
+    }),
+    'https://api.nb.no/catalog/v1/metadata/nb-1/mods': () => new Response('<mods:mods/>', {status: 200}),
+  });
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    signals[new URL(String(input)).pathname] = init?.signal;
+    return routes(input, init);
+  }) as typeof fetch;
+  assert.equal((await fetchNasjonalbiblioteket(ISBN, fetchImpl, controller.signal))?.title, 'Sult');
+  assert.deepEqual(Object.keys(signals).sort(), ['/catalog/v1/items', '/catalog/v1/metadata/nb-1/mods']);
+  for (const [path, signal] of Object.entries(signals)) assert.equal(signal, controller.signal, path);
 });

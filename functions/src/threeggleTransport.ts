@@ -10,17 +10,28 @@ import type {
   TimeTrackingRequest,
 } from "./shared/time-tracking-api";
 
+// Threeggle's production timer API. A public URL (Threeggle's
+// docs/integrations.md), not a secret, so it is code rather than a dotenv
+// file: the Functions emulator loads functions/.env.<project> too, and a
+// production URL there would turn every emulator call into the
+// isolated-mode refusal below. THREEGGLE_API_URL still overrides it.
+export const THREEGGLE_PRODUCTION_URL =
+  "https://flexible-lapwing-141.convex.site/api/time-tracking/v1";
+
 export function threeggleEndpoint(): URL | null {
+  const emulator = env.FUNCTIONS_EMULATOR === "true";
   const configured = env.THREEGGLE_API_URL;
   const localMode = env.THREEGGLE_LOCAL_MODE;
-  if (env.FUNCTIONS_EMULATOR === "true" && localMode !== "isolated") {
+  if (emulator && localMode !== "isolated") {
     if (configured || localMode)
       throw new Error("Emulator Threeggle requires explicit isolated mode.");
     return null;
   }
-  if (!configured)
-    throw new Error("Threeggle endpoint has not been configured.");
-  const url = new URL(configured);
+  // The production default never applies in the emulator: isolated mode
+  // names its loopback backend explicitly.
+  const target = configured ?? (emulator ? "" : THREEGGLE_PRODUCTION_URL);
+  if (!target) throw new Error("Threeggle endpoint has not been configured.");
+  const url = new URL(target);
   if (
     url.username ||
     url.password ||
@@ -31,7 +42,7 @@ export function threeggleEndpoint(): URL | null {
     throw new Error("Invalid Threeggle endpoint.");
   }
   const loopback = url.hostname === "127.0.0.1" || url.hostname === "[::1]";
-  if (env.FUNCTIONS_EMULATOR === "true") {
+  if (emulator) {
     if (!loopback || url.protocol !== "http:" || !url.port)
       throw new Error("Isolated emulator must use a loopback backend.");
   } else if (

@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {pathToFileURL} from 'node:url';
 
-import {crawlLiveRelease, mergeCarriedFiles, referencedImmutablePaths} from '../cloudflare/carry-over.ts';
+import {crawlLiveRelease, mergeCarriedFiles, referencedImmutablePaths, rendererProfileUrl} from '../cloudflare/carry-over.ts';
 
 const SITE = 'https://site.test';
 
@@ -47,6 +47,42 @@ test('reference extraction reads HTML documents and the service worker precache 
     '/_app/immutable/entry/app.E1.js',
     '/_app/immutable/nodes/7.N7.js',
   ]);
+});
+
+// A rendered profile carries reader data: book titles in the snapshot
+// text, the profile-bootstrap JSON and the ld+json block. Text is escaped
+// for HTML (quotes become entities) but backticks are not, and inside JSON
+// a title is a quoted string, so each of these looks like a quoted path.
+const HOSTILE_TITLE = '/_app/immutable/x.js';
+const RENDERED_PROFILE = [
+  '<link href="/_app/immutable/entry/app.B.js" rel="modulepreload"><link href="/_app/immutable/assets/0.B.css" rel="stylesheet">',
+  '<script data-server-profile-meta type="application/ld+json">{"name":"/_app/immutable/ld.js"}</script>',
+  '<div id="profile-snapshot-slot"><main><h2>`/_app/immutable/tick.js`</h2><p>&#39;/_app/immutable/q.js&#39;</p></main>',
+  `<script id="profile-bootstrap" type="application/json">{"books":[{"title":"${HOSTILE_TITLE}"},{"title":"say \\"/_app/immutable/esc.js\\""},{"title":"'/_app/immutable/single.js'"}]}</script></div>`,
+  '<div id="app-shell"><script>Promise.all([import("/_app/immutable/entry/start.B.js")])</script>',
+  '<script type="module">import("/_app/immutable/entry/mod.B.js")</script></div>',
+].join('\n');
+
+test('reference extraction reads only what a document loads, never reader data in a rendered profile', () => {
+  assert.deepEqual(referencedImmutablePaths(RENDERED_PROFILE, '/profiles/lars'), [
+    '/_app/immutable/assets/0.B.css',
+    '/_app/immutable/entry/app.B.js',
+    '/_app/immutable/entry/mod.B.js',
+    '/_app/immutable/entry/start.B.js',
+  ]);
+});
+
+test('a book titled like a bundle file neither is fetched nor stops the release', async () => {
+  const files = {
+    ...releaseB(),
+    '/profiles/lars': RENDERED_PROFILE,
+    '/_app/immutable/entry/start.B.js': 'export const start=1;',
+    '/_app/immutable/entry/mod.B.js': 'export const mod=1;',
+  };
+  const site = liveSite(files);
+  const carried = await crawlLiveRelease({fetchImpl: site, site: SITE, roots: ROOTS, hasLocally: () => false});
+  assert.ok(!site.requests.includes(HOSTILE_TITLE), site.requests.join());
+  assert.ok(carried.some((file) => file.path === '/_app/immutable/entry/start.B.js'));
 });
 
 test('url() counts in stylesheets only, and never for other hosts or data URIs', () => {
@@ -208,4 +244,12 @@ test('the merge writes carried files beside the new build and never overwrites o
   } finally {
     await rm(root, {recursive: true, force: true});
   }
+});
+
+test('the renderer root is its first sitemap profile; a sitemap failure names the escape hatch', async () => {
+  const answer = (status: number, body: string) => (async () => new Response(body, {status})) as typeof fetch;
+  const xml = '<urlset><url><loc>https://r.test/</loc></url><url><loc>https://r.test/profiles/lars</loc></url></urlset>';
+  assert.equal(await rendererProfileUrl(answer(200, xml), 'https://r.test'), 'https://r.test/profiles/lars');
+  await assert.rejects(rendererProfileUrl(answer(503, ''), 'https://r.test'), /answered 503; CARRY_OVER_SKIP_RENDERER=1 npm run release/);
+  await assert.rejects(rendererProfileUrl(answer(200, '<urlset></urlset>'), 'https://r.test'), /no public profile[\s\S]*CARRY_OVER_SKIP_RENDERER=1 npm run release/);
 });

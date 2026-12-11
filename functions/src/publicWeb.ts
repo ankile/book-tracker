@@ -304,8 +304,12 @@ interface CacheEntry<T> {
 // and the least recently used key of the same pool is evicted past that
 // pool's cap. Concurrent callers for one key share the in-flight promise,
 // and a load only enters a response pool once it resolves. Failed loads
-// have a separate bounded cooldown pool; unfinished work retains its
-// in-flight slot even after the response deadline. Loads are metered: once
+// have a separate bounded cooldown pool; a load retains its in-flight slot
+// until it settles, even after the response deadline. Work a load leaves
+// behind when it settles is not counted: on a profile 404 the discovery
+// read that profileResponse started alongside the profile read can outlive
+// the slot by up to its own RPC deadline (PROFILE_RPC_DEADLINE_MS, 3 s),
+// one Firestore read already inside the miss budget. Loads are metered: once
 // maxMissesPerWindow uncached loads have started in the current window the
 // cache stops loading and reports MISS_BUDGET_EXHAUSTED, which is the
 // ceiling on what a flood of distinct keys can cost this instance — unless

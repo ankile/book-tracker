@@ -13,9 +13,10 @@
 // minutes, so after a release it must have been purged (purgeEdgeCache) for
 // that read to match.
 //
-// releaseTreeProblems() and threeggleEnvProblems() run before anything is
-// deployed (release-guard.ts): a release ships the committed tree only, and
-// the Functions environment it ships must name the Threeggle endpoint.
+// releaseTreeProblems(), threeggleEnvProblems() and edgePurgeTokenProblems()
+// run before anything is deployed (release-guard.ts): a release ships the
+// committed tree only, any Functions dotenv file it ships must not misdirect
+// Threeggle, and the purge after the deploys must be able to run.
 import {ORIGIN} from './cloudflare/worker.ts';
 
 export const SITE = 'https://book.ankile.com';
@@ -148,12 +149,17 @@ export function releaseTreeProblems(porcelain: string): string[] {
     : [`the working tree has uncommitted changes; commit or remove them before releasing:\n  ${lines.join('\n  ')}`];
 }
 
-// The Functions environment the backend deploy ships (functions/.env.<project>,
-// committed) must name the Threeggle endpoint: without it every timer call
-// fails at runtime while every check here passes. Mirrors the production
-// branch of threeggleEndpoint() in functions/src/threeggleTransport.ts.
+// A Functions dotenv file the backend deploy ships (functions/.env,
+// functions/.env.<project or alias>; gitignored, so release-guard.ts reads
+// them from the checkout: `firebase deploy` uploads them whether or not git
+// knows them). None is needed: threeggleEndpoint() in
+// functions/src/threeggleTransport.ts defaults to Threeggle's production
+// endpoint. One that sets THREEGGLE_LOCAL_MODE, or a THREEGGLE_API_URL that
+// production would refuse, breaks every timer call at runtime while every
+// other check passes, so it refuses the release. Mirrors the production
+// branch of threeggleEndpoint(). A missing file (null) is fine.
 export function threeggleEnvProblems(envSource: string | null, name: string): string[] {
-  if (envSource === null) return [`${name} is missing; the backend deploy needs THREEGGLE_API_URL from it`];
+  if (envSource === null) return [];
   const values = new Map<string, string>();
   for (const line of envSource.split('\n')) {
     const trimmed = line.trim();
@@ -162,9 +168,10 @@ export function threeggleEnvProblems(envSource: string | null, name: string): st
     if (separator === -1) return [`${name} has a line that is not KEY=VALUE: ${trimmed}`];
     values.set(trimmed.slice(0, separator).trim(), trimmed.slice(separator + 1).trim().replace(/^(["'])(.*)\1$/, '$2'));
   }
+  if (values.has('THREEGGLE_LOCAL_MODE')) return [`${name} sets THREEGGLE_LOCAL_MODE, which production refuses`];
   const configured = values.get('THREEGGLE_API_URL');
-  if (configured === undefined || configured === '') return [`${name} does not set THREEGGLE_API_URL`];
-  if (!URL.canParse(configured)) return [`${name} sets THREEGGLE_API_URL to a value that is not a URL`];
+  if (configured === undefined) return [];
+  if (!URL.canParse(configured)) return [`${name} sets THREEGGLE_API_URL to a value that is not a URL: ${configured}`];
   const url = new URL(configured);
   if (
     url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
@@ -173,6 +180,14 @@ export function threeggleEnvProblems(envSource: string | null, name: string): st
   ) {
     return [`${name} sets THREEGGLE_API_URL to ${configured}; production needs a public https endpoint ending in /api/time-tracking/v1`];
   }
-  if (values.has('THREEGGLE_LOCAL_MODE')) return [`${name} sets THREEGGLE_LOCAL_MODE, which production refuses`];
   return [];
+}
+
+// `npm run release` purges the edge (purge-edge.ts) only after both
+// deploys; a missing token found there leaves both sides live and the edge
+// serving the previous release's profiles. release-guard.ts checks it first.
+export function edgePurgeTokenProblems(token: string | undefined): string[] {
+  return token === undefined || token === ''
+    ? ['CLOUDFLARE_API_TOKEN is not set; the release cannot purge the edge cache after deploying']
+    : [];
 }
