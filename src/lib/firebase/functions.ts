@@ -124,6 +124,7 @@ export const togglClearStopping = httpsCallable<{ bookId: string }, { cleared: t
 export const togglClearToken = httpsCallable<Record<string, never>, { cleared: true }>(fns, 'toggl-cleartoken');
 export const adminOverview = httpsCallable<Record<string, never>, AdminOverview>(fns, 'admin-overview');
 export const lookupIsbn = httpsCallable<{ isbn: string }, { volume: GoogleVolumeInfo | null }>(fns, 'booksapi-lookupisbn');
+export const registerLiveActivityDevice = httpsCallable<{ deviceId: string }, { secret: string }>(fns, 'liveactivity-registerdevice');
 export const reportIssue = httpsCallable<IssueReport, { recorded: true }>(fns, 'telemetry-reportissue');
 
 const catalogSearchCallable = httpsCallable<CatalogSearchRequest, unknown>(fns, 'catalog-search');

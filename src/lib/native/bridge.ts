@@ -1,0 +1,91 @@
+// Mirrors the signed-in account's timer to the iPhone shell, which shows it
+// as a Live Activity (docs/ios-live-activity.md). Loaded only inside the shell.
+import { doc, onSnapshot } from 'firebase/firestore';
+import type { Unsubscribe } from 'firebase/firestore';
+import { db } from '../firebase/db.ts';
+import { decodeBook } from '../firebase/decoders.ts';
+import { registerLiveActivityDevice } from '../firebase/functions.ts';
+import { addError } from '../stores/errors.ts';
+import type { Book } from '../interfaces/book.ts';
+import { decodeHelloReply, decodeShellEvent, shownTimer, timerPayload } from './protocol.ts';
+import type { HelloReply, ShellMessage, ShownTimer } from './protocol.ts';
+import { post } from './shell.ts';
+import type { ShellHandler } from './shell.ts';
+import { requestStop } from './stopRequests.ts';
+
+function failed(error: unknown): void {
+  addError(`The iPhone app bridge failed: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+function send(shell: ShellHandler, message: ShellMessage): void {
+  void post(shell, message).catch(failed);
+}
+
+// Once per page load. Its pending stop is filed once, whoever signs in.
+let hello: Promise<HelloReply> | undefined;
+function helloOnce(shell: ShellHandler): Promise<HelloReply> {
+  hello ??= post(shell, { type: 'hello' }).then((reply) => {
+    const decoded = decodeHelloReply(reply);
+    if (decoded.pendingStop !== null) requestStop(decoded.pendingStop);
+    return decoded;
+  });
+  return hello;
+}
+
+export function signedOut(shell: ShellHandler): void {
+  send(shell, { type: 'signedOut' });
+}
+
+export function startBridge(shell: ShellHandler, uid: string): () => void {
+  let stopped = false;
+
+  void helloOnce(shell).then(async ({ deviceId, registeredUid }) => {
+    if (stopped || registeredUid === uid) return;
+    const { secret } = (await registerLiveActivityDevice({ deviceId })).data;
+    if (!stopped) await post(shell, { type: 'register', uid, secret });
+  }).catch(failed);
+
+  const onEvent = (event: Event) => {
+    if (!(event instanceof CustomEvent)) throw new TypeError('booktracker-native must be a CustomEvent.');
+    requestStop(decodeShellEvent(event.detail));
+  };
+  window.addEventListener('booktracker-native', onEvent);
+
+  // undefined until each snapshot arrives; book is null when it is missing.
+  let shown: ShownTimer | null | undefined;
+  let book: Book | null | undefined;
+  let watchedBookId: string | null = null;
+  let stopBook: Unsubscribe | undefined;
+  const publish = () => {
+    if (shown === undefined || (shown !== null && book === undefined)) return;
+    send(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null) });
+  };
+  const stopClaim = onSnapshot(doc(db, 'users', uid, 'timerLifecycle', 'current'), (snap) => {
+    shown = shownTimer(snap.exists() ? snap.data() : undefined);
+    const bookId = shown?.bookId ?? null;
+    if (bookId !== watchedBookId) {
+      stopBook?.();
+      stopBook = undefined;
+      book = undefined;
+      watchedBookId = bookId;
+      if (bookId !== null) {
+        stopBook = onSnapshot(doc(db, 'users', uid, 'books', bookId), (bookSnap) => {
+          book = bookSnap.exists() ? decodeBook(bookSnap.id, bookSnap.data(), bookSnap.ref.path) : null;
+          publish();
+        }, failed);
+      }
+    }
+    publish();
+  }, failed);
+
+  const onVisible = () => { if (document.visibilityState === 'visible') publish(); };
+  document.addEventListener('visibilitychange', onVisible);
+
+  return () => {
+    stopped = true;
+    window.removeEventListener('booktracker-native', onEvent);
+    document.removeEventListener('visibilitychange', onVisible);
+    stopClaim();
+    stopBook?.();
+  };
+}
