@@ -1,6 +1,6 @@
 <script lang="ts">
-  import {correctedStop, effectiveConnection} from "../../../shared/timeTracking.ts";
-  import type {TimerControls, TimerInterval} from "../../../shared/timeTracking.ts";
+  import {correctedStop, effectiveConnection, runningElapsed} from "../../../shared/timeTracking.ts";
+  import type {TimerControls, TimerInterval, TimerV2} from "../../../shared/timeTracking.ts";
   import {isTimerV2, stopTimerIntent, pendingOperation, submitTimerOperation, watchTimerControls, waitForTimerStop} from "../firebase/timeTracking.ts";
   import {startTimerV2} from "../firebase/timerStart.ts";
   import {forgetTimerContext, warmTimerCallables} from "../firebase/timerWarmup.ts";
@@ -184,8 +184,13 @@
     return () => clearInterval(interval);
   });
 
-  function formatElapsed(startIso: string): string {
-    const totalSeconds = Math.max(0, Math.floor((now - Date.parse(startIso)) / 1000));
+  // A v2 timer's start may be the provider's (server) clock or another
+  // device's, so its elapsed time is read on the server's clock.
+  function timerElapsed(timer: TimerV2): string {
+    return formatElapsed(runningElapsed(timer, now, knownClockOffset()));
+  }
+  function formatElapsed(elapsedMs: number): string {
+    const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
     return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, '0')}`;
   }
 
@@ -226,10 +231,10 @@
         const minutes = (interval: TimerInterval) => Math.max(1,Math.round((Date.parse(interval.end)-Date.parse(interval.start))/60000));
         const showing = () => modal === "addReading" && currentBook?.id === book.id;
         estimatedTime = timer.connection.provider !== "none";
-        // A remote timer started at the provider's clock and stops at this
-        // device's, so the device's measured offset (timerClock.ts) evens out
-        // a clock running behind or ahead.
-        const stopped = correctedStop(intent, knownClockOffset());
+        // A remote timer started at the provider's clock and a local one at
+        // the starting device's (startClockOffset), and it stops at this
+        // device's: each end is corrected by its own clock's offset.
+        const stopped = correctedStop(intent, knownClockOffset(), timer.startClockOffset ?? null);
         prefillMinutes = minutes({start: new Date(stopped.start).toISOString(), end: new Date(stopped.end).toISOString()});
         setModalBook(book,"addReading");
         if (!onlineStop || timer.connection.provider === "none") return;
@@ -616,7 +621,7 @@
       aria-label={book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? `Stop the reading timer for ${book.title}` : `Review time tracking for ${book.title}`}
       onclick={() => stopTimer(book)}>
       <Icon data={stop} {scale} style={book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? 'color: #dc3545;' : 'color: #666;'} />
-      <span class="elapsed">{book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? formatElapsed(book.activeTimer.start) : book.activeTimer.state === 'starting' ? 'Starting…' : book.activeTimer.state === 'stopping' ? 'Stop queued · Review' : 'Review timer'}</span>
+      <span class="elapsed">{book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? timerElapsed(book.activeTimer) : book.activeTimer.state === 'starting' ? 'Starting…' : book.activeTimer.state === 'stopping' ? 'Stop queued · Review' : 'Review timer'}</span>
     </button>
   {:else if book.activeTimer}
     <button
@@ -626,7 +631,7 @@
       aria-label={`Stop the reading timer for ${book.title}`}
       onclick={() => stopTimer(book)}>
       <Icon data={stop} {scale} style="color: #dc3545;" />
-      <span class="elapsed">{formatElapsed(book.activeTimer.start)}</span>
+      <span class="elapsed">{formatElapsed(now - Date.parse(book.activeTimer.start))}</span>
     </button>
   {:else}
     <button
@@ -820,7 +825,7 @@
                 onclick={() => stopTimer(book)}>
                 <Icon data={stop} scale={0.9} />
                 <span>Stop</span>
-                <span class="mobile-elapsed">{formatElapsed(book.activeTimer.start)}</span>
+                <span class="mobile-elapsed">{timerElapsed(book.activeTimer)}</span>
               </button>
             {:else}
               <button
@@ -842,7 +847,7 @@
               onclick={() => stopTimer(book)}>
               <Icon data={stop} scale={0.9} />
               <span>Stop</span>
-              <span class="mobile-elapsed">{formatElapsed(book.activeTimer.start)}</span>
+              <span class="mobile-elapsed">{formatElapsed(now - Date.parse(book.activeTimer.start))}</span>
             </button>
           {:else}
             <button

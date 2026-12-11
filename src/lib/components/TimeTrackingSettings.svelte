@@ -28,6 +28,7 @@
     reconcileTimerOutbox,
     submitTimerOperation,
     watchTimerControls,
+    legacyAcknowledgeable,
   } from "../firebase/timeTracking.ts";
   import {
     listOutbox,
@@ -35,7 +36,7 @@
     removeOutbox,
   } from "../firebase/timerOutbox.ts";
   import type { OutboxRecord } from "../firebase/timerOutbox.ts";
-  import { knownClockOffset } from "../firebase/timerClock.ts";
+  import { knownClockOffset, serverNow } from "../firebase/timerClock.ts";
   import {
     correctedStop,
     decodeQueueV2,
@@ -154,25 +155,15 @@
           .filter((row) => row.get("legacyResolution") === undefined)
           .map((row) => {
             const state: unknown = row.get("status"),
-              title: unknown = row.get("bookTitle"),
-              attempts: unknown = row.get("attempts");
-            const capped = typeof attempts === "number" && attempts >= 5;
-            const claimed: unknown = row.get("claimedAt");
-            const stale =
-              typeof claimed === "object" &&
-              claimed !== null &&
-              "toMillis" in claimed &&
-              typeof claimed.toMillis === "function" &&
-              claimed.toMillis() < Date.now() - 21600000;
+              title: unknown = row.get("bookTitle");
             return {
               id: row.id,
               title: typeof title === "string" ? title : "Reading activity",
               status: typeof state === "string" ? state : "invalid",
-              eligible:
-                row.get("type") === "create" &&
-                (state === "outcome-unknown" ||
-                  (state === "error" && capped) ||
-                  (state === "processing" && capped && stale)),
+              eligible: legacyAcknowledgeable(
+                (field) => row.get(field),
+                serverNow(),
+              ),
             };
           });
       },
@@ -271,9 +262,14 @@
     await run(async () => {
       review = row;
       // The review starts from the tap on the server's clock: the device
-      // that sent it may have run behind or ahead (row.clockOffset). What
-      // the reader confirms is then taken as it stands.
-      const stopped = correctedStop(row.intent, row.clockOffset);
+      // that sent it may have run behind or ahead (row.clockOffset), and a
+      // local timer's start is the starting device's (row.startClockOffset).
+      // What the reader confirms is then taken as it stands.
+      const stopped = correctedStop(
+        row.intent,
+        row.clockOffset,
+        row.startClockOffset,
+      );
       reviewStart = new Date(stopped.start).toISOString();
       reviewEnd = new Date(stopped.end).toISOString();
       reviewProject =
@@ -381,12 +377,14 @@
       await timerAcknowledgeLegacy({ queueId: id, remoteChecked: true });
     });
   }
-  // clockOffset corrects a saved operation's device times; a confirmed
-  // interval is the provider's and passes null.
+  // clockOffset corrects a saved operation's device times, and
+  // startClockOffset a local timer's start stamped by the device that
+  // started it; a confirmed interval is the provider's and passes null.
   async function recoverReading(
     row: Pick<OutboxRecord, "intent">,
     operationId: string | null,
     clockOffset: number | null,
+    startClockOffset: number | null,
   ) {
     if (!row.intent.end) return;
     if (
@@ -405,7 +403,7 @@
         );
       recoveredBook = decodeBook(snap.id, snap.data(), snap.ref.path);
       recoveredOperationId = operationId;
-      const stopped = correctedStop(row.intent, clockOffset);
+      const stopped = correctedStop(row.intent, clockOffset, startClockOffset);
       recoveredMinutes = Math.max(
         1,
         Math.round((stopped.end - stopped.start) / 60000),
@@ -424,6 +422,7 @@
       await recoverReading(
         { intent: { ...queued.intent, ...row.interval } },
         row.id,
+        null,
         null,
       );
     });
@@ -703,7 +702,13 @@
                 type="button"
                 class="secondary-button"
                 disabled={busy}
-                onclick={() => recoverReading(row, null, knownClockOffset())}>Open reading form</button
+                onclick={() =>
+                  recoverReading(
+                    row,
+                    null,
+                    knownClockOffset(),
+                    row.timer?.startClockOffset ?? null,
+                  )}>Open reading form</button
               >{/if}{#if row.errorCode !== "stale_start"}<button
               type="button"
               class="secondary-button"

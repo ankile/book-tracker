@@ -357,7 +357,7 @@ for (const scenario of [
       batch.set(
         f.user.collection("timeTrackingQueue").doc(intent.operationId),
         {
-          ...initialQueue(intent, Date.now(), null),
+          ...initialQueue(intent, Date.now(), null, null),
           status: "processing",
           attempts: 1,
           claimedAt: Date.now(),
@@ -606,7 +606,7 @@ test("completed recovered starts offer confirmed reading time and retain their r
   await f.user
     .collection("timeTrackingQueue")
     .doc(operationId)
-    .set({ ...initialQueue(intent, Date.now(), null), status: "synced" });
+    .set({ ...initialQueue(intent, Date.now(), null, null), status: "synced" });
   const result = f.user.collection("timeTrackingResults").doc(operationId);
   await result.set({
     readingPending: true,

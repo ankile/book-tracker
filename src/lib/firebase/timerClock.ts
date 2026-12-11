@@ -43,3 +43,13 @@ export function knownClockOffset(
 export function forgetClockOffset(): void {
   measured = null;
 }
+
+// This device's clock moved onto the server's by the last measurement, for
+// comparing with a time the server stamped. Without a measurement it is the
+// device's clock as it is.
+export function serverNow(
+  now = Date.now(),
+  monotonic = performance.now(),
+): number {
+  return now + (knownClockOffset(now, monotonic) ?? 0);
+}

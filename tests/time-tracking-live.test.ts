@@ -142,7 +142,7 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
       end: new Date(Date.now() - 30000).toISOString(),
     };
     const row = user.collection("timeTrackingQueue").doc(interval.operationId);
-    await row.set(initialQueue(interval, Date.now(), null));
+    await row.set(initialQueue(interval, Date.now(), null, null));
     await processTimerQueue(uid, interval.operationId);
     const done = decodeQueueV2((await row.get()).data());
     assert.equal(done.status, "synced");

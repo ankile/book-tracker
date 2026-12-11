@@ -89,14 +89,17 @@ async function seed(
     });
   });
 }
-function startBatch(intent: TimerIntent, omitAck = false) {
+function startBatch(
+  intent: TimerIntent,
+  omitAck = false,
+  timer: Record<string, unknown> = localTimer(intent),
+) {
   const db = client(),
-    batch = writeBatch(db),
-    timer = localTimer(intent);
+    batch = writeBatch(db);
   batch.update(doc(db, "users", uid, "books", "book"), { activeTimer: timer });
   batch.set(
     doc(db, "users", uid, "timerLifecycle", "current"),
-    claimV2("book", timer),
+    claimV2("book", timer as TimerV2),
   );
   if (!omitAck)
     batch.set(doc(db, "users", uid, "timerOperations", intent.operationId), {
@@ -114,6 +117,7 @@ function stopBatch(
     clear?: boolean;
     // undefined: an older client's row, without the key.
     clockOffset?: unknown;
+    startClockOffset?: unknown;
   } = {},
 ) {
   const intent: TimerIntent = {
@@ -168,9 +172,13 @@ function stopBatch(
         : intent,
       Date.now(),
       null,
+      null,
     );
     if ("clockOffset" in options) row.clockOffset = options.clockOffset;
     else delete row.clockOffset;
+    if ("startClockOffset" in options)
+      row.startClockOffset = options.startClockOffset;
+    else delete row.startClockOffset;
     batch.set(
       doc(db, "users", uid, "timeTrackingQueue", intent.operationId),
       row,
@@ -256,6 +264,47 @@ test("an offline stop may carry the device's measured clock offset, as an intege
     const intent = makeIntent();
     await assertSucceeds(startBatch(intent));
     await assertFails(stopBatch(localTimer(intent), { clockOffset }).commit());
+  }
+});
+test("a local start may carry its device's measured clock offset as an integer, and its stop row that offset", async () => {
+  for (const startClockOffset of [7_200_000, -30_000]) {
+    await seed();
+    const intent = makeIntent();
+    const timer: TimerV2 = { ...localTimer(intent), startClockOffset };
+    await assertSucceeds(startBatch(intent, false, timer));
+    await assertSucceeds(
+      stopBatch(timer, { clockOffset: 60_000, startClockOffset }).commit(),
+    );
+  }
+  for (const startClockOffset of [null, "7200000", 1.5, { offset: 1 }]) {
+    await seed();
+    const intent = makeIntent();
+    await assertFails(
+      startBatch(intent, false, { ...localTimer(intent), startClockOffset }),
+    );
+  }
+  await seed();
+  const intent = makeIntent();
+  await assertFails(
+    startBatch(intent, false, { ...localTimer(intent), clockOffset: 1 }),
+  );
+  await assertFails(
+    startBatch(intent, false, { ...localTimer(intent), state: "remote" }),
+  );
+  for (const startClockOffset of [null, undefined]) {
+    await seed();
+    const next = makeIntent();
+    await assertSucceeds(startBatch(next));
+    const options = startClockOffset === undefined ? {} : { startClockOffset };
+    await assertSucceeds(stopBatch(localTimer(next), options).commit());
+  }
+  for (const startClockOffset of ["7200000", 1.5]) {
+    await seed();
+    const next = makeIntent();
+    await assertSucceeds(startBatch(next));
+    await assertFails(
+      stopBatch(localTimer(next), { startClockOffset }).commit(),
+    );
   }
 });
 test("Rules reject missing acknowledgements, missing queue, and a fabricated export body", async () => {

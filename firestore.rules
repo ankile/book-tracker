@@ -56,10 +56,13 @@ service cloud.firestore {
     }
     // clockOffset: the server's last measured offset from this device's
     // clock (absent from older clients); the worker corrects stop times by it.
+    // startClockOffset: the stopped timer's, for the start another device
+    // may have stamped (absent from older clients).
     function v2InitialQueue(row, operationId) {
       return row.keys().hasAll(['version','intent','status','createdAt','attempts','claimedAt','retryAt','prepared','errorCode','successorId','resolution','rowCounted'])
-             && row.keys().hasOnly(['version','intent','status','createdAt','attempts','claimedAt','retryAt','prepared','errorCode','successorId','resolution','rowCounted','clockOffset'])
+             && row.keys().hasOnly(['version','intent','status','createdAt','attempts','claimedAt','retryAt','prepared','errorCode','successorId','resolution','rowCounted','clockOffset','startClockOffset'])
              && (row.get('clockOffset', null) == null || row.clockOffset is int)
+             && (row.get('startClockOffset', null) == null || row.startClockOffset is int)
              && row.version == 2 && row.status == 'pending' && row.attempts == 0
              && row.createdAt is int && row.claimedAt == null && row.retryAt == null
              && row.rowCounted == false && row.prepared == null && row.errorCode == null && row.successorId == null && row.resolution == null
@@ -79,10 +82,15 @@ service cloud.firestore {
       return controls.timerWriteVersion == 2
              && (connection.provider != 'threeggle' || controls.threeggleEnabled == true);
     }
+    // startClockOffset: the starting device's measured clock offset, which
+    // corrects this start wherever the timer is stopped; absent when the
+    // device had none, and from older clients.
     function v2LocalTimer(timer, intent) {
-      return timer == {'version':2,'timerId':intent.timerId,'operationId':intent.operationId,
+      return timer.diff({'version':2,'timerId':intent.timerId,'operationId':intent.operationId,
                       'connection':intent.connection,'state':'local','start':intent.start,
-                      'claimedAt':timer.claimedAt,'remote':null,'queueId':null,'errorCode':null}
+                      'claimedAt':timer.claimedAt,'remote':null,'queueId':null,'errorCode':null})
+                  .affectedKeys().hasOnly(['startClockOffset'])
+             && timer.get('startClockOffset', 0) is int
              && timer.claimedAt is int;
     }
     function v2ActiveClaim(claim, bookId, timer) {
