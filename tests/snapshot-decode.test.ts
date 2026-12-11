@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decodeThenRecord, snapshotDecoder } from '../src/lib/firebase/snapshotDecode.ts';
+import { decodeThenRecord, snapshotDecoder, wholeSnapshotDecoder } from '../src/lib/firebase/snapshotDecode.ts';
 
 // A QuerySnapshot stand-in: docs in query order plus the changes since the
 // previous snapshot of the same listener.
@@ -113,4 +113,37 @@ test('decodeThenRecord records success after the decode and a withdrawal when it
   assert.deepEqual(recorded, [true]);
   assert.throws(() => decodeThenRecord(() => { throw new Error('bad doc'); }, (succeeded) => recorded.push(succeeded)), /bad doc/);
   assert.deepEqual(recorded, [true, false]);
+});
+
+// The own-profile listener decodes its query snapshot as one value.
+test('wholeSnapshotDecoder decodes a changed snapshot and reports an unchanged one as null', () => {
+  const decoded: string[] = [];
+  const decode = wholeSnapshotDecoder((s: { label: string; docChanges(): readonly unknown[] }) => {
+    decoded.push(s.label);
+    return s.label === 'empty' ? null : { name: s.label };
+  });
+  const changed = (label: string) => ({ label, docChanges: () => [{}] });
+  const unchanged = (label: string) => ({ label, docChanges: () => [] });
+  // The first snapshot decodes even when it changes nothing (no profile).
+  assert.deepEqual(decode(unchanged('empty')), { value: null });
+  // A metadata-only snapshot (the cache→server confirmation) keeps it.
+  assert.equal(decode(unchanged('empty')), null);
+  assert.deepEqual(decode(changed('ada')), { value: { name: 'ada' } });
+  assert.equal(decode(unchanged('ada')), null);
+  assert.deepEqual(decoded, ['empty', 'ada']);
+});
+
+test('wholeSnapshotDecoder decodes again after a failed decode, even when nothing changed', () => {
+  const decode = wholeSnapshotDecoder((s: { label: string; docChanges(): readonly unknown[] }) => {
+    if (s.label === 'corrupt') throw new Error('corrupt profile');
+    return s.label;
+  });
+  assert.deepEqual(decode({ label: 'ada', docChanges: () => [{}] }), { value: 'ada' });
+  assert.throws(() => decode({ label: 'corrupt', docChanges: () => [{}] }), /corrupt profile/);
+  // The corrupt document's server confirmation changes no document. Treating
+  // it as unchanged would record a confirmed state over the old profile.
+  assert.throws(() => decode({ label: 'corrupt', docChanges: () => [] }), /corrupt profile/);
+  // Once fixed it decodes, and only then does "unchanged" stand again.
+  assert.deepEqual(decode({ label: 'fixed', docChanges: () => [{}] }), { value: 'fixed' });
+  assert.equal(decode({ label: 'fixed', docChanges: () => [] }), null);
 });

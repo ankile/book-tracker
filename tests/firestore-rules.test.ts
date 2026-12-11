@@ -22,6 +22,7 @@ import {
   serverTimestamp,
   setDoc,
   Timestamp,
+  runTransaction,
   updateDoc,
   where,
   writeBatch,
@@ -554,6 +555,68 @@ test('profile links support targeted, deduplicated arrayUnion writes up to the c
     links: arrayUnion({ type: 'other', value: 'example.com/overflow' }),
     updatedAt: serverTimestamp(),
   }));
+});
+
+// /me's explicit edits from inputs the server has not confirmed write no
+// stats (db.ts updateProfile/renameProfile): a field-level update that
+// keeps the server's stats, and a rename transaction that copies them from
+// the server's copy of the old doc. Another device's newer stats survive.
+test('an unconfirmed profile edit keeps the stats another device published', async () => {
+  const uid = 'two-device-owner';
+  await seedAccount(uid);
+  const db = verified(uid);
+  await assertSucceeds(createProfileBatch(db, uid, 'two-device'));
+  // Another device publishes newer stats.
+  const newer = { ...profile(uid).stats, totalBooks: 40, finishedBooks: 38 };
+  await assertSucceeds(updateDoc(doc(db, 'profiles', 'two-device'), { stats: newer, updatedAt: serverTimestamp() }));
+
+  // Visibility off, from this device: the profile's own fields only, with
+  // the ownership record and the marker removal of the same batch.
+  const edit = writeBatch(db);
+  edit.update(doc(db, 'profiles', 'two-device'), {
+    uid,
+    public: false,
+    givenName: 'Ada',
+    familyName: 'Byron',
+    links: [],
+    updatedAt: serverTimestamp(),
+  });
+  edit.set(doc(db, 'profileOwners', uid), { username: 'two-device' });
+  edit.delete(doc(db, 'profileDiscovery', 'two-device'));
+  await assertSucceeds(edit.commit());
+  const edited = (await getDoc(doc(db, 'profiles', 'two-device'))).data();
+  assert.deepEqual(edited?.stats, newer);
+  assert.equal(edited?.public, false);
+  assert.equal(edited?.familyName, 'Byron');
+  assert.deepEqual(edited?.links, []);
+
+  // A rename copies the stats from the server's copy of the old doc.
+  await assertSucceeds(runTransaction(db, async (tx) => {
+    const published = await tx.get(doc(db, 'profiles', 'two-device'));
+    const data = published.data();
+    assert.ok(data);
+    tx.set(doc(db, 'profiles', 'two-device-renamed'), {
+      uid,
+      public: false,
+      givenName: 'Ada',
+      familyName: 'Byron',
+      links: [],
+      stats: data.stats,
+      records: data.records,
+      years: data.years,
+      days: data.days,
+      updatedAt: serverTimestamp(),
+    });
+    tx.delete(doc(db, 'profiles', 'two-device'));
+    tx.set(doc(db, 'profileOwners', uid), { username: 'two-device-renamed' });
+    tx.delete(doc(db, 'profileDiscovery', 'two-device'));
+  }));
+  assert.deepEqual((await getDoc(doc(db, 'profiles', 'two-device-renamed'))).data()?.stats, newer);
+
+  // The field-level update still cannot smuggle in a field or break the
+  // shape the rules validate on the merged document.
+  await assertFails(updateDoc(doc(db, 'profiles', 'two-device-renamed'), { note: 'x', updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(doc(db, 'profiles', 'two-device-renamed'), { public: false }));
 });
 
 test('profile documents are readable only by their owner, public or not', async () => {

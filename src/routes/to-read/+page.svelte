@@ -5,7 +5,7 @@
   // cumulative schedule for the order on screen, which is all a drag
   // recomputes. This route owns the recent-reading and plan listeners.
   import { user } from '$lib/firebase/auth.ts';
-  import { Database, type PlanEntryWrite, type SnapshotState } from '$lib/firebase/db.ts';
+  import { Database, type PlanEntryWrite, type ListenerState } from '$lib/firebase/db.ts';
   import type { Author } from '$lib/interfaces/author.ts';
   import type { Book } from '$lib/interfaces/book.ts';
   import type { BookUpdate } from '$lib/interfaces/reading.ts';
@@ -21,7 +21,7 @@
     type QueueRow,
     type RankWrite,
   } from '$lib/utils/readingPlan.ts';
-  import { buildPlanRows, planEditionIds, updateEffortMap, type EffortCacheEntry, type PlanRowView } from '$lib/utils/planView.ts';
+  import { buildPlanRows, planEditionIds, planPageLoading, updateEffortMap, type EffortCacheEntry, type PlanRowView } from '$lib/utils/planView.ts';
   import { wordEstimatesFor } from '$lib/firebase/wordEstimates.svelte.ts';
   import PlanSummary from '$lib/components/plan/PlanSummary.svelte';
   import PlanQueue from '$lib/components/plan/PlanQueue.svelte';
@@ -89,7 +89,7 @@
       if (sessions !== undefined) heldSessions = { userId: owner, sessions };
     });
   });
-  let historyState = $state<SnapshotState | undefined>(undefined);
+  let historyState = $state<ListenerState>(undefined);
   $effect(() => {
     if (!userId) return;
     const since = new Date(windowStart);
@@ -230,7 +230,12 @@
     void Database.setReadingPlanScenario({ userId, dailyMinutesOverride: value });
   }
 
-  const loading = $derived(allBooks === undefined || plan === undefined || recentSessions === undefined);
+  const loading = $derived(planPageLoading({
+    booksLoaded: allBooks !== undefined,
+    planLoaded: plan !== undefined,
+    sessionsLoaded: recentSessions !== undefined,
+    historyState,
+  }));
 </script>
 
 <style>

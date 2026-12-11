@@ -173,7 +173,7 @@ Subtract today's recorded reading across the whole library. Its effect on curren
 - Sparse recent activity: still divide by 14, and expose the reading-day and session counts. Mention that the estimate is based on limited recent activity.
 - Missing pages or pace: keep the book in its chosen position, show the missing input, and leave its effort unknown. Earlier dates remain valid; this entry and all later entries have no complete finish forecast. Show known hours as a subtotal, never as the whole queue.
 - Zero remaining pages: consumes no time. Completion state remains controlled by existing book logic.
-- Initial loading or incomplete offline history: distinguish this from an empty history. Cached results must identify that they may be incomplete; do not turn an incomplete cache into a confident no-reading average.
+- Initial loading or incomplete offline history: distinguish this from an empty history. Cached results must identify that they may be incomplete; do not turn an incomplete cache into a confident no-reading average. A history listener that failed (a session that does not decode, or a listener error) is neither loading nor empty: the page renders and says the history could not be loaded, instead of showing "Loading" for good.
 - A running timer: indicate that its unsaved progress is not included.
 
 The first version reports a central estimate and its assumptions. Statistical confidence bands would imply precision the current data does not establish. A manual daily-budget scenario is a more useful first addition.

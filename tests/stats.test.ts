@@ -11,6 +11,7 @@ import {
   profileEditPayload,
   profileInputsConfirmed,
   profilePayloadEqual,
+  publishedPayload,
   USERNAME_PATTERN,
 } from "../src/lib/utils/stats.ts";
 
@@ -252,33 +253,34 @@ test("the profile sync waits until every input is server-confirmed", () => {
   assert.equal(profileInputsConfirmed([server, server, undefined, server]), false);
 });
 
-test("an explicit profile edit carries the published stats until the inputs are confirmed", () => {
-  const published = {
-    ...buildProfilePayload(books.slice(0, 2), [{ day: "2025-06-01", pagesRead: 40, timeRead: 30, sessions: 1 }]),
-    // Profile fields the payload must not drag along.
-    username: "reader",
-    public: true,
-    links: [],
-  };
+test("an explicit profile edit writes no stats until the inputs are confirmed", () => {
   const fresh = buildProfilePayload(books);
   let built = 0;
   const build = () => {
     built += 1;
     return fresh;
   };
-  // From a cache that may be behind: the published copy, field for field,
-  // and the possibly stale inputs are never even summarised.
-  const carried = profileEditPayload(false, published, build);
-  assert.deepEqual(carried, {
-    stats: published.stats,
-    records: published.records,
-    years: published.years,
-    days: published.days,
-  });
+  // From a cache that may be behind: no stats at all, so the edit leaves
+  // the server's alone, and the possibly stale inputs are never summarised.
+  assert.equal(profileEditPayload(false, build), null);
   assert.equal(built, 0);
-  assert.equal(profilePayloadEqual(published, carried), true);
-  assert.equal(profilePayloadEqual(published, fresh), false, "the fixture must tell the two apart");
   // From server-confirmed inputs: the fresh stats.
-  assert.equal(profileEditPayload(true, published, build), fresh);
+  assert.equal(profileEditPayload(true, build), fresh);
   assert.equal(built, 1);
+});
+
+test("publishedPayload keeps a profile's stats and nothing else", () => {
+  const published = {
+    ...buildProfilePayload(books.slice(0, 2), [{ day: "2025-06-01", pagesRead: 40, timeRead: 30, sessions: 1 }]),
+    username: "reader",
+    public: true,
+    links: [],
+  };
+  const payload = publishedPayload(published);
+  assert.deepEqual(Object.keys(payload).sort(), ["days", "records", "stats", "years"]);
+  assert.equal(payload.stats, published.stats);
+  assert.equal(payload.records, published.records);
+  assert.equal(payload.years, published.years);
+  assert.equal(payload.days, published.days);
+  assert.equal(profilePayloadEqual(published, payload), true);
 });
