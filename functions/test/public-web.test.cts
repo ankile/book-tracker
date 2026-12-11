@@ -24,6 +24,7 @@ const {
   acceptsGzip,
   cachedPublicWebResponse,
   createTtlCache,
+  logCacheEvent,
   resolvePublicWebRequest,
 }: typeof import("../src/publicWeb") = require("../lib/publicWeb");
 
@@ -281,36 +282,46 @@ test("profile JSON projection answers missing, private, and invalid names identi
   assert.equal(method.status, 405);
 });
 
-test("an unknown or private profile costs one read, a public one two", async () => {
-  const calls = {profile: 0, discovery: 0};
-  const counting = (profiles: Record<string, unknown>): PublicWebRepository => ({
-    getProfile: async (username: string) => {
-      calls.profile += 1;
-      return profiles[username] ?? null;
-    },
-    getDiscovery: async () => {
-      calls.discovery += 1;
-      return marker;
-    },
-    listDiscoveries: async () => [],
-  });
-  await resolvePublicWebRequest(
-    {method: "GET", path: "/profiles/nobody-here"},
-    counting({}),
-    shell,
-  );
-  await resolvePublicWebRequest(
-    {method: "GET", path: "/profiles/ada-lovelace"},
-    counting({"ada-lovelace": storedProfile({public: false})}),
-    shell,
-  );
-  assert.deepEqual(calls, {profile: 2, discovery: 0});
-  await resolvePublicWebRequest(
-    {method: "GET", path: "/profiles/ada-lovelace"},
-    counting({"ada-lovelace": storedProfile()}),
-    shell,
-  );
-  assert.deepEqual(calls, {profile: 3, discovery: 1});
+test("the page issues the profile and marker reads together, not one after the other", async () => {
+  let releaseProfile!: (value: unknown) => void;
+  const order: string[] = [];
+  const repo = repository({discoveries: {"ada-lovelace": marker}});
+  repo.getProfile = () => {
+    order.push("profile");
+    return new Promise((resolve) => {releaseProfile = resolve;});
+  };
+  const discovery = repo.getDiscovery;
+  repo.getDiscovery = (username, signal) => {
+    order.push("discovery");
+    return discovery(username, signal);
+  };
+  const pending = resolvePublicWebRequest({method: "GET", path: "/profiles/ada-lovelace"}, repo, shell);
+  await new Promise(setImmediate);
+  // Both reads are out before the profile has answered.
+  assert.deepEqual(order.sort(), ["discovery", "profile"]);
+  releaseProfile(storedProfile());
+  const response = await pending;
+  assert.equal(response.status, 200);
+  assert.match(response.body, /name="robots" content="index,follow/);
+});
+
+test("a missing or private profile is the same 404 whatever the marker read does", async () => {
+  const outcomes: Record<string, () => Promise<unknown>> = {
+    "marker present": async () => marker,
+    "marker missing": async () => null,
+    "marker read failed": async () => {throw Object.assign(new Error("unavailable"), {code: 14});},
+  };
+  const bodies = new Set<string>();
+  for (const [label, getDiscovery] of Object.entries(outcomes)) {
+    for (const profiles of [{}, {"ada-lovelace": storedProfile({public: false})}]) {
+      const repo = repository({profiles});
+      repo.getDiscovery = getDiscovery;
+      const response = await resolvePublicWebRequest({method: "GET", path: "/profiles/ada-lovelace"}, repo, shell);
+      assert.equal(response.status, 404, label);
+      bodies.add(JSON.stringify(response));
+    }
+  }
+  assert.equal(bodies.size, 1);
 });
 
 test("ttl cache shares in-flight loads, expires, evicts LRU, drops failures, and meters misses", async () => {
@@ -1129,13 +1140,16 @@ test("diagnostic observer failures cannot strand cache loads, deadlines or capac
   assert.equal(await cache.get("recovery", async () => 4), 4);
 });
 
-test("expired profile lookup cannot start discovery when initialization returns late", async (t) => {
+test("an expired profile lookup issues no read after the deadline and aborts the ones it started", async (t) => {
   t.mock.timers.enable({apis: ["setTimeout"]});
   let release!: (value: unknown) => void;
-  let discoveries = 0;
+  const signals: (AbortSignal | undefined)[] = [];
   const repo = repository();
-  repo.getProfile = () => new Promise((resolve) => {release = resolve;});
-  repo.getDiscovery = async () => {discoveries++; return marker;};
+  repo.getProfile = (_username, signal) => {
+    signals.push(signal);
+    return new Promise((resolve) => {release = resolve;});
+  };
+  repo.getDiscovery = async (_username, signal) => {signals.push(signal); return marker;};
   const cache = createTtlCache<PublicWebResponse>({...RESPONSE_CACHE_OPTIONS, observe: undefined, loadTimeoutMs: () => 20});
   const pending = cachedPublicWebResponse({method: "GET", path: "/profiles/ada"}, repo, shell, cache);
   await new Promise(setImmediate);
@@ -1143,7 +1157,8 @@ test("expired profile lookup cannot start discovery when initialization returns 
   assert.equal((await pending).status, 503);
   release(storedProfile());
   await new Promise(setImmediate);
-  assert.equal(discoveries, 0);
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every((signal) => signal?.aborted === true));
 });
 
 test("failure cooldown records are bounded and do not swallow programming errors", async () => {
@@ -1164,4 +1179,26 @@ test("capacity rejection sends an empty uncached HEAD response", async () => {
   assert.equal(response.status, 503);
   assert.equal(response.body, "");
   assert.equal(response.headers["Cache-Control"], "no-store");
+});
+
+test("cache hits are not logged; misses, refusals and failures still are", async (t) => {
+  const lines: unknown[][] = [];
+  t.mock.method(logger, "info", (...args: unknown[]) => lines.push(args));
+  assert.equal(RESPONSE_CACHE_OPTIONS.observe, logCacheEvent);
+  let clock = 0;
+  const cache = createTtlCache<string>({
+    ttlMs: 100, staleTtlMs: 1000, maxEntries: 4, maxTransientEntries: 4, maxMissesPerWindow: 2, windowMs: 10_000,
+    now: () => clock, failureCooldownMs: 50, observe: logCacheEvent,
+  });
+  assert.equal(await cache.get("a", async () => "A"), "A");
+  for (let hit = 0; hit < 5; hit += 1) assert.equal(await cache.get("a", async () => "unused"), "A");
+  await assert.rejects(Promise.resolve(cache.get("b", async () => {throw Object.assign(new Error("down"), {code: 14});})));
+  await assert.rejects(Promise.resolve(cache.get("b", async () => "unused")));
+  assert.equal(cache.get("c", async () => "C"), MISS_BUDGET_EXHAUSTED);
+  assert.deepEqual(lines.map(([event, fields]) => [event, (fields as {outcome: string}).outcome]), [
+    ["publicweb.cache", "loaded"],
+    ["publicweb.cache", "unavailable"],
+    ["publicweb.cache", "cooldown"],
+    ["publicweb.cache", "miss-budget"],
+  ]);
 });
