@@ -929,12 +929,15 @@ test('warm-ups and accepts send their clock, and the answers measure it', async 
   near(knownClockOffset(), 7_200_000, 'the warm-up measured the clock');
   const stop = savedIntent('stop', Date.now() - 600_000);
   state.outbox.set(stop.operationId, pendingOperation('reader', stop, 'accept'));
+  // The stop's own reply may keep a lower-delay sample, so the estimate is
+  // read before the call, not after it.
+  const estimate = knownClockOffset();
   await reconcileTimerOutbox('reader');
   const sent = accepts().at(-1)?.data as AcceptData & { sentAt: number; installId: string; clockOffset: number };
   assert.equal(sent.intent.operationId, stop.operationId);
   assert.ok(sent.sentAt >= before && sent.sentAt <= Date.now());
   assert.equal(sent.installId, installId());
-  assert.equal(sent.clockOffset, knownClockOffset(), 'the estimate goes with the call');
+  assert.equal(sent.clockOffset, estimate, 'the estimate goes with the call');
   assert.equal(installId(), suiteInstall, 'one id per install, for the whole suite');
 });
 
