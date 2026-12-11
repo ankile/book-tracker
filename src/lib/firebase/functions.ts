@@ -114,7 +114,8 @@ if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
 // the UI awaits on a tap, whose repeat is safe, get a bounded deadline: a
 // warm call answers in about a second and a cold one in about three, so ten
 // seconds only cuts off requests that were not coming back. accept is safe to
-// time out because the saved outbox row replays the same operation ID.
+// time out because the saved outbox row replays the same operation ID, and
+// acknowledge because acknowledging a resolved row again changes nothing.
 // Writes whose repeat is not idempotent (catalog creates, connection and
 // recovery actions in settings) keep the SDK default: a client-side deadline
 // would report a failure for a write that may still land.
@@ -175,5 +176,5 @@ export const timerReplace = httpsCallable<unknown, unknown>(fns, 'timetracking-r
 export const timerClear = httpsCallable<unknown, unknown>(fns, 'timetracking-clear');
 export const timerAcknowledgeLegacy = httpsCallable<{queueId: string; remoteChecked: true}, unknown>(fns, 'timetracking-acknowledgelegacy');
 
-export const timerAcknowledge = httpsCallable<{operationId: string} & ({remoteChecked: true} | {readingChecked: true}), unknown>(fns, 'timetracking-acknowledge');
+export const timerAcknowledge = httpsCallable<{operationId: string} & ({remoteChecked: true} | {readingChecked: true}), unknown>(fns, 'timetracking-acknowledge', interactive);
 export const timerSweep = httpsCallable<Record<string, never>, {processed:number}>(fns, 'timetracking-sweep', { timeout: SWEEP_TIMEOUT_MS });

@@ -6,7 +6,8 @@ import test from 'node:test';
 import { FirebaseError } from 'firebase/app';
 import { get } from 'svelte/store';
 import { TIME_TRACKING_ACTIONS } from '../shared/time-tracking-api.ts';
-import type { Connection } from '../shared/timeTracking.ts';
+import { initialQueue } from '../shared/timeTracking.ts';
+import type { Connection, TimerIntent } from '../shared/timeTracking.ts';
 
 // The real client timer modules (timerStart, timerWarmup, timeTracking,
 // timer-recovery) run against the fixture's callables and server documents.
@@ -41,7 +42,8 @@ Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurabl
 const mocks = await import(fixture);
 const { state, reset, userStore, booksStore } = mocks;
 const { startTimerV2 } = await import('../src/lib/firebase/timerStart.ts');
-const { warmTimerCallables, forgetTimerContext, CONTEXT_FRESH_MS } = await import('../src/lib/firebase/timerWarmup.ts');
+const { warmTimerCallables, forgetTimerContext, CONTEXT_FRESH_MS, WARMUP_WAIT_MS } = await import('../src/lib/firebase/timerWarmup.ts');
+const { reconcileTimerOutbox, pendingOperation, RECEIPT_TIMEOUT_MS, START_REPLAY_MS } = await import('../src/lib/firebase/timeTracking.ts');
 const { startTimerRecovery, recoveryNeeded } = await import('../src/lib/timer-recovery.ts');
 const { errors, clearErrors } = await import('../src/lib/stores/errors.ts');
 
@@ -50,8 +52,12 @@ const settle = async () => {
 };
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => (resolve = done));
-  return { promise, resolve };
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 
 const threeggle: Connection = {
@@ -203,7 +209,7 @@ test('a snapshot showing an activity that has since stopped starts without askin
   assert.deepEqual(accepts().map((call) => call.data.expectedRunning), [{ key: 'work', version: 'work-v1' }, null]);
 });
 
-for (const code of ['functions/unavailable', 'functions/deadline-exceeded', 'functions/internal']) {
+for (const code of ['functions/unavailable', 'functions/deadline-exceeded', 'functions/internal', 'functions/resource-exhausted']) {
   test(`an unreachable Threeggle context (${code}) starts a local timer like an offline tap`, async () => {
     state.handlers.set('context', () => { throw new FirebaseError(code, 'Threeggle is down.'); });
     await start(threeggle).done;
@@ -297,6 +303,252 @@ for (const last of ['profile', 'books'] as const) {
   });
 }
 
+// --- Prefetched context ---------------------------------------------------
+
+test('a prefetch that fails in flight is asked once more on the tap, which still prompts', async () => {
+  const prefetch = deferred<unknown>();
+  let contexts = 0;
+  state.handlers.set('context', () => (contexts++ === 0 ? prefetch.promise : contextAnswer(entry('work', 'Deep work'))));
+  serverAccepts(started);
+  warmTimerCallables(true);
+  const { done, prompts } = start(threeggle, [true]);
+  await settle();
+  // iOS dropped the socket the visibilitychange prefetch went out on.
+  prefetch.reject(new FirebaseError('functions/internal', 'internal'));
+  await done;
+  assert.equal(callsNamed('context').length, 2, 'one fresh context call on the tap');
+  assert.deepEqual(prompts, ['Deep work'], 'the reader is asked before switching');
+  assert.deepEqual(accepts().map((call) => call.data.expectedRunning), [{ key: 'work', version: 'work-v1' }]);
+  assert.equal(state.batches.length, 0, 'no local timer');
+});
+
+test('a prefetch that already failed is fetched again on the next warm', async () => {
+  state.handlers.set('context', () => { throw new FirebaseError('functions/internal', 'internal'); });
+  warmTimerCallables(true);
+  await settle();
+  warmTimerCallables(true);
+  assert.equal(callsNamed('context').length, 2);
+});
+
+test('one prefetched snapshot answers one start only', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  serverAccepts(started);
+  warmTimerCallables(true);
+  await start(threeggle).done;
+  await start(threeggle).done;
+  assert.equal(callsNamed('context').length, 2, 'the second tap asks Threeggle again');
+});
+
+test('an offline Threeggle tap starts a local timer without asking the server', async () => {
+  Object.defineProperty(globalThis.navigator, 'onLine', { value: false, configurable: true });
+  try {
+    await start(threeggle).done;
+  } finally {
+    Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurable: true });
+  }
+  assert.equal(state.calls.length, 0);
+  assert.equal(state.batches.length, 1);
+});
+
+// --- Refusals and receipts ------------------------------------------------
+
+test('a refusal of an idle start that expected nothing running fails instead of looping', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  let refusals = 1;
+  serverAccepts((id) => (refusals-- > 0 ? runningChanged(null)(id) : started(id)));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  await assert.rejects(start(threeggle).done, /refused a start that matched its idle state/);
+  assert.equal(accepts().length, 1);
+});
+
+test('a refusal for another reason is not taken for a switch', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  serverAccepts((requestId) => ({
+    apiVersion: 1, ok: false, requestId,
+    error: { code: 'project_not_found', message: 'The project is gone.' },
+  }));
+  const { done, prompts } = start(threeggle);
+  await done;
+  assert.deepEqual(prompts, []);
+  assert.equal(callsNamed('acknowledge').length, 0, 'the row stays for recovery');
+  assert.equal(accepts().length, 1);
+});
+
+test('a start whose delivery is pending reads no receipt', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  state.handlers.set('accept', () => { throw new FirebaseError('functions/deadline-exceeded', 'deadline'); });
+  await start(threeggle).done;
+  assert.equal(state.reads.filter((path: string) => path.includes('timeTrackingResults')).length, 0);
+  assert.equal(state.outbox.size, 1, 'the start stays saved for replay');
+});
+
+test('a receipt that cannot be read leaves a started timer without an error', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  serverAccepts(started);
+  const serve = state.handlers.get('accept')!;
+  state.handlers.set('accept', (data: unknown) => {
+    state.readOverrides.set(`users/reader/timeTrackingResults/${(data as AcceptData).intent.operationId}`,
+      () => Promise.reject(new FirebaseError('unavailable', 'offline')));
+    return serve(data);
+  });
+  await start(threeggle).done;
+  assert.ok(state.reads.some((path: string) => path.includes('timeTrackingResults')), 'the receipt was read');
+  assert.deepEqual(get(errors), []);
+});
+
+test('a receipt read that hangs is given up after its deadline', async (t) => {
+  state.handlers.set('context', () => contextAnswer(null));
+  serverAccepts(started);
+  const serve = state.handlers.get('accept')!;
+  state.handlers.set('accept', (data: unknown) => {
+    state.readOverrides.set(`users/reader/timeTrackingResults/${(data as AcceptData).intent.operationId}`,
+      () => new Promise<never>(() => {}));
+    return serve(data);
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // The accept warm-up cap is a timer too; nothing is warming, so it races a
+  // settled promise and is cleared.
+  let finished = false;
+  const { done } = start(threeggle);
+  void done.then(() => (finished = true));
+  await settle();
+  assert.equal(finished, false, 'the receipt read is in flight');
+  t.mock.timers.tick(RECEIPT_TIMEOUT_MS);
+  await settle();
+  assert.equal(finished, true);
+  assert.deepEqual(get(errors), []);
+});
+
+// --- Warm-up wait ---------------------------------------------------------
+
+test('a hung accept warm-up holds a real accept for a bounded wait only', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const warm = deferred<unknown>();
+  // Settled at the end, so later tests do not wait on this warm-up.
+  t.after(() => warm.resolve({ warm: true }));
+  state.handlers.set('accept', (data: unknown) =>
+    (data as { warmup?: true }).warmup ? warm.promise : { accepted: true });
+  warmTimerCallables(false, Date.now() + 7_200_000);
+  const { done } = start(toggl);
+  await settle();
+  assert.equal(accepts().length, 0, 'the accept waits for the warm-up');
+  t.mock.timers.tick(WARMUP_WAIT_MS);
+  await done;
+  await settle();
+  assert.equal(accepts().length, 1, 'and is sent once the wait runs out');
+});
+
+// --- Replay ---------------------------------------------------------------
+
+function savedIntent(action: 'start' | 'stop', startedAt: number): TimerIntent {
+  return {
+    version: 2, action, operationId: crypto.randomUUID(), timerId: crypto.randomUUID(), bookId: 'book-1',
+    connection: threeggle, start: new Date(startedAt).toISOString(),
+    end: action === 'stop' ? new Date(startedAt + 60_000).toISOString() : null,
+    description: 'Dune', remote: action === 'stop' ? { provider: 'threeggle', entryKey: 'reading' } : null,
+  };
+}
+
+test('replay sends a fresh start and every stop, and moves a stale start to recovery', async () => {
+  serverAccepts(() => undefined);
+  const old = Date.now() - START_REPLAY_MS - 1_000;
+  const stale = savedIntent('start', old);
+  const fresh = savedIntent('start', Date.now() - 30_000);
+  const stop = savedIntent('stop', old - 6 * 3_600_000);
+  for (const intent of [stale, fresh, stop]) state.outbox.set(intent.operationId, pendingOperation('reader', intent, 'accept'));
+  await reconcileTimerOutbox('reader');
+  assert.deepEqual(accepts().map((call) => call.data.intent.operationId).sort(), [fresh.operationId, stop.operationId].sort());
+  assert.deepEqual([...state.outbox.keys()], [stale.operationId], 'the sent rows were accepted');
+  const row = state.outbox.get(stale.operationId) as { state: string; errorCode: string };
+  assert.deepEqual([row.state, row.errorCode], ['recovery', 'stale_start']);
+  assert.match(get(errors)[0].message, /“Dune” was not started/);
+});
+
+test('a stale local start still replays: it starts nothing remotely', async () => {
+  const intent = { ...savedIntent('start', Date.now() - 6 * 3_600_000), connection: { provider: 'none', revision: 'legacy' } } as TimerIntent;
+  state.outbox.set(intent.operationId, pendingOperation('reader', intent, 'batch'));
+  await reconcileTimerOutbox('reader');
+  assert.equal(state.batches.length, 1);
+});
+
+// --- Refusals found by recovery -------------------------------------------
+
+function refusedRow(intent: TimerIntent, current: Entry | null, resolution: string | null = null) {
+  state.docs.set(`users/reader/timeTrackingQueue/${intent.operationId}`, {
+    ...initialQueue(intent, Date.now()), status: 'terminal', errorCode: 'running_changed', resolution,
+  });
+  state.docs.set(`users/reader/timeTrackingResults/${intent.operationId}`, { response: runningChanged(current)(intent.operationId) });
+}
+
+test('recovery reports a refused start the tap never saw, and settles it', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  const missed = savedIntent('start', Date.now());
+  const settled = savedIntent('start', Date.now());
+  refusedRow(missed, entry('work', 'Deep work'));
+  refusedRow(settled, entry('work', 'Deep work'), 'remote_outcome_checked');
+  await recovering(settle);
+  assert.deepEqual(callsNamed('acknowledge').map((call: { data: unknown }) => call.data),
+    [{ operationId: missed.operationId, remoteChecked: true }]);
+  assert.deepEqual(get(errors).map((error: { message: string }) => error.message),
+    ['Threeggle was tracking “Deep work”, so reading “Dune” did not start. Start it again to switch.']);
+  assert.equal(accepts().length, 0, 'nothing is started from the background');
+});
+
+test('recovery leaves a refused start whose receipt cannot be read for the next pass', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  const missed = savedIntent('start', Date.now());
+  refusedRow(missed, entry('work', 'Deep work'));
+  state.readOverrides.set(`users/reader/timeTrackingResults/${missed.operationId}`,
+    () => Promise.reject(new FirebaseError('unavailable', 'offline')));
+  await recovering(settle);
+  assert.equal(callsNamed('acknowledge').length, 0);
+  assert.deepEqual(get(errors), []);
+});
+
+// --- Recovery pass --------------------------------------------------------
+
+test('saved operations replay before the profile and books arrive', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  serverAccepts(() => undefined);
+  userStore.set(undefined);
+  booksStore.set(undefined);
+  const intent = savedIntent('stop', Date.now() - 60_000);
+  state.outbox.set(intent.operationId, pendingOperation('reader', intent, 'accept'));
+  await recovering(settle);
+  assert.equal(accepts().length, 1);
+  assert.equal(state.outbox.size, 0);
+  assert.equal(callsNamed('sweep').length, 1);
+});
+
+test('with nothing saved, recovery waits for the books before deciding', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  userStore.set(null);
+  booksStore.set(undefined);
+  await recovering(settle);
+  assert.equal(callsNamed('sweep').length, 0);
+  assert.deepEqual(get(errors), []);
+});
+
+test('a sweep that outlives its client deadline is not reported as a failure', async () => {
+  state.handlers.set('sweep', () => { throw new FirebaseError('functions/deadline-exceeded', 'deadline'); });
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  await recovering(settle);
+  assert.equal(callsNamed('sweep').length, 1);
+  assert.deepEqual(get(errors), []);
+
+  reset();
+  state.handlers.set('sweep', () => { throw new FirebaseError('functions/internal', 'internal'); });
+  await recovering(settle);
+  assert.match(get(errors)[0].message, /Timer recovery could not finish/);
+});
+
 // Source checks: functions.ts reads import.meta.env at load, and BookList is
 // a component, so neither runs in node.
 const functionsSource = readFileSync('src/lib/firebase/functions.ts', 'utf8');
@@ -305,7 +557,7 @@ test('callables the UI awaits on a tap carry the ten-second deadline', () => {
   assert.match(functionsSource, /export const INTERACTIVE_TIMEOUT_MS = 10_000;/);
   for (const name of [
     'timetracking-context', 'timetracking-accept', 'timetracking-inspect',
-    'catalog-workreaders', 'catalog-search', 'booksapi-lookupisbn',
+    'catalog-workreaders', 'catalog-search', 'booksapi-lookupisbn', 'timetracking-acknowledge',
   ]) {
     assert.match(functionsSource, new RegExp(`\\(fns, '${name}', interactive\\)`), name);
   }

@@ -1,15 +1,25 @@
 import {
+  collection,
   doc,
   getDocFromServer,
+  getDocsFromServer,
+  limit,
   onSnapshot,
+  query,
   waitForPendingWrites,
+  where,
   writeBatch,
 } from "firebase/firestore";
 import type { Unsubscribe } from "firebase/firestore";
 import { FirebaseError } from "firebase/app";
 import { db } from "./db.ts";
 import { auth } from "./auth.ts";
-import { timerAccept, timerClear, timerReplace } from "./functions.ts";
+import {
+  timerAccept,
+  timerAcknowledge,
+  timerClear,
+  timerReplace,
+} from "./functions.ts";
 import { acceptWarmupSettled } from "./timerWarmup.ts";
 import {
   listOutbox,
@@ -394,6 +404,18 @@ async function deliverSavedOperation(
       }
     });
 }
+// The server starts an accepted start at its own clock, not at the tap. A
+// start still unsent minutes after the tap is not what the reader asked for,
+// so it goes to recovery instead of starting a timer hours late. A stop
+// carries its own end and replays at any age.
+export const START_REPLAY_MS = 2 * 60 * 1000;
+function staleStart(row: OutboxRecord, now: number): boolean {
+  return (
+    row.method === "accept" &&
+    row.intent.action === "start" &&
+    now - Date.parse(row.intent.start) > START_REPLAY_MS
+  );
+}
 export async function reconcileTimerOutbox(uid: string): Promise<void> {
   if (!navigator.onLine) return;
   await withTimerLock(uid, async () => {
@@ -414,6 +436,13 @@ export async function reconcileTimerOutbox(uid: string): Promise<void> {
         continue;
       }
       if (row.state === "recovery") continue;
+      if (staleStart(row, Date.now())) {
+        await putOutbox({ ...row, state: "recovery", errorCode: "stale_start" });
+        addError(
+          `Reading “${row.intent.description}” was not started: the start could not be sent within two minutes. Start it again if you are still reading.`,
+        );
+        continue;
+      }
       try {
         await sendRow(row);
       } catch (error) {
@@ -439,15 +468,32 @@ export async function reconcileTimerOutbox(uid: string): Promise<void> {
 // running activity, atomically and with that activity in the receipt. The
 // accept callable records the receipt before it returns, so a start it
 // accepted reads it here: the running activity when the start was refused
-// as running_changed, otherwise null.
+// as running_changed, otherwise null. The tap holds its button while it
+// reads, so the read is bounded, and a read that fails or times out is
+// "unknown": the start may well be running, and the recovery pass surfaces
+// a real refusal (surfaceRefusedStarts).
+export const RECEIPT_TIMEOUT_MS = 5_000;
 export async function refusedStart(
   uid: string,
   operationId: string,
-): Promise<{ current: TimeTrackingEntry | null } | null> {
+): Promise<{ current: TimeTrackingEntry | null } | null | "unknown"> {
   belongs(uid);
-  const result = await getDocFromServer(
-    doc(db, "users", uid, "timeTrackingResults", operationId),
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("The receipt read timed out.")),
+      RECEIPT_TIMEOUT_MS,
+    );
+  });
+  const result = await Promise.race([
+    getDocFromServer(doc(db, "users", uid, "timeTrackingResults", operationId)),
+    deadline,
+  ]).then(
+    (snap) => snap,
+    () => null,
   );
+  clearTimeout(timer);
+  if (result === null) return "unknown";
   if (!result.exists() || result.get("response") === undefined) return null;
   const response = decodeTimeTrackingResponse(result.get("response"));
   if (response.ok || response.error.code !== "running_changed") return null;
@@ -455,6 +501,41 @@ export async function refusedStart(
   if (details === undefined || !("current" in details))
     throw new Error("Threeggle refused the start without its running activity.");
   return { current: details.current };
+}
+// A running_changed refusal the tap that sent the start never saw: its
+// delivery hit the client deadline, a concurrent replay delivered it, or the
+// receipt could not be read. Nothing started remotely and the server cleared
+// the starting timer, but logs no issue for it (an expected answer to a
+// stale snapshot). So the reader learns what Threeggle was tracking here,
+// and the row is settled as the tap would have. It is not started again: a
+// background pass long after the tap must not start or switch a timer.
+export async function surfaceRefusedStarts(uid: string): Promise<void> {
+  belongs(uid);
+  const rows = await getDocsFromServer(
+    query(
+      collection(db, "users", uid, "timeTrackingQueue"),
+      where("errorCode", "==", "running_changed"),
+      where("resolution", "==", null),
+      limit(20),
+    ),
+  );
+  for (const snap of rows.docs) {
+    const row = decodeQueueV2(snap.data());
+    if (row.intent.action !== "start" || row.status !== "terminal") continue;
+    const refused = await refusedStart(uid, row.intent.operationId);
+    if (refused === "unknown") continue; // the next pass reads it again
+    if (refused === null)
+      throw new Error("A refused timer start has no refusal receipt.");
+    await timerAcknowledge({
+      operationId: row.intent.operationId,
+      remoteChecked: true,
+    });
+    addError(
+      refused.current === null
+        ? `Reading “${row.intent.description}” did not start because Threeggle's activity changed. Start it again if you are still reading.`
+        : `Threeggle was tracking “${refused.current.description}”, so reading “${row.intent.description}” did not start. Start it again to switch.`,
+    );
+  }
 }
 export function pendingOperation(
   uid: string,
