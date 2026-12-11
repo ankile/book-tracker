@@ -115,7 +115,8 @@ import { emulatorPorts } from './emulatorPorts.ts';
 // The installed iPhone/iPad app and the iPhone app's shell take single-tab
 // ownership of the cache; browser tabs and Mac web apps keep multi-tab sync
 // (cacheOwnership.ts).
-const singleWindow = typeof navigator !== 'undefined'
+// Node has a navigator of its own (server rendering in dev) but no window.
+const singleWindow = typeof window !== 'undefined'
   && ownsCacheOutright(navigator as Navigator & { standalone?: boolean }, nativeShell() !== null);
 const db = initializeFirestore(app, {
   localCache: persistentLocalCache({

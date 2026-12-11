@@ -51,7 +51,7 @@ test('auth reports the first auth event and the shell reads the persisted sessio
 
 test('the installed iPhone app takes single-tab ownership of the Firestore cache; tabs keep multi-tab', () => {
   const db = readFileSync('src/lib/firebase/db.ts', 'utf8');
-  assert.match(db, /const singleWindow = typeof navigator !== 'undefined'\s*&& ownsCacheOutright\(navigator as Navigator & \{ standalone\?: boolean \}, nativeShell\(\) !== null\);/);
+  assert.match(db, /const singleWindow = typeof window !== 'undefined'\s*&& ownsCacheOutright\(navigator as Navigator & \{ standalone\?: boolean \}, nativeShell\(\) !== null\);/);
   assert.match(db, /tabManager: singleWindow\s*\? persistentSingleTabManager\(\{ forceOwnership: true \}\)\s*: persistentMultipleTabManager\(\),/);
   assert.match(db, /\}\);\nreloadOnFirestoreAssertion\(\);/);
 });
