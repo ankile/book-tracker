@@ -255,9 +255,29 @@ The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
   system.
 - An app the reader force-quit is not woken by a start push, so it reports no
   update token either, with the same result.
+- If a start push launches the app on a restarted phone before its first
+  unlock, the Keychain is still closed: the app crashes reading its device
+  secret and reports nothing, with the same result as a force-quit. This is
+  read from the code and has not been tried on a device.
 - Stop opening the app from the lock screen is verified on iOS 26 only.
 - The trigger does not retry. A start or end push lost to a crash or an APNs
   failure is not sent again; the shell corrects itself when the app is opened.
+
+## Seen in production
+
+One real timer on 2026-12-11, iOS 26, read from the function logs:
+
+- Start: the phone had reported nothing 6 seconds after the timer started,
+  so the trigger sent one start push, 8 seconds after the start. APNs
+  accepted it, and the phone reported the activity within a second and again
+  two seconds later.
+- Stop: the app was launched on the phone and the stop was accepted 6 seconds
+  later. The phone reported the activity ended before the trigger ran, so the
+  trigger had nothing to end and sent no push.
+
+Not yet seen with a real timer: a stop on another device ending the phone's
+activity through the trigger. An end push built by the same code and sent by
+hand removed the activity in about a second.
 
 ## Release
 
