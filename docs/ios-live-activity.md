@@ -131,10 +131,14 @@ no web page loaded.
 | 400 | Malformed body. |
 | 401 | Unknown device or wrong secret. The shell drops its registration; the next `hello` reports `registeredUid: null`. |
 
-When an `activities` entry arrives for a timer that is no longer the shown
-timer for that account, the endpoint sends an end push to that token at once
-and stores nothing for it. This closes the gap where a push-started activity
-reports its token after the timer already stopped.
+When an `activities` entry arrives for a timer the claim says is over, the
+endpoint sends an end push to that token at once and stores nothing for it.
+This closes the gap where a push-started activity reports its token after the
+timer already stopped. A timer is over when the idle claim's `cleared.timerId`
+names it, when another timer is active, or when it is active in a state that
+is not shown. A timer the claim has not seen yet is not over: the phone shows
+a timer it started before that write reaches the server, and its entry is
+stored so the trigger does not push a second start to that phone.
 
 A request the shell could not deliver (offline) is retried when the network
 returns and on the next foreground.

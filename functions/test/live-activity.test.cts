@@ -74,6 +74,32 @@ test("shownTimerId shows only active v2 local, starting and remote timers", () =
   assert.throws(() => protocol.shownTimerId({version: 2, state: "active", bookId: "book", timer: {}}));
 });
 
+test("timerEnded is true only once the claim says that timer is over", () => {
+  const OTHER = "55555555-5555-4555-8555-555555555555";
+  const active = (state: string, timerId = TIMER) =>
+    ({version: 2, state: "active", bookId: "book", timer: {...v2Timer(state), timerId}});
+  const idle = (timerId: string | null) => ({
+    version: 2,
+    state: "idle",
+    cleared: timerId === null ? null : {bookId: "book", timerId, operationId: OPERATION},
+  });
+  // Not seen yet: the phone reports its own start before the write lands.
+  assert.equal(protocol.timerEnded(undefined, TIMER), false, "no claim");
+  assert.equal(protocol.timerEnded(idle(null), TIMER), false, "idle, nothing cleared");
+  assert.equal(protocol.timerEnded(idle(OTHER), TIMER), false, "idle, another timer cleared");
+  assert.equal(protocol.timerEnded({version: 1, state: "idle", cleared: null}, TIMER), false, "v1");
+  for (const state of ["local", "starting", "remote"]) {
+    assert.equal(protocol.timerEnded(active(state), TIMER), false, `shown ${state}`);
+  }
+  // Over: cleared, replaced, or no longer shown.
+  assert.equal(protocol.timerEnded(idle(TIMER), TIMER), true, "cleared");
+  assert.equal(protocol.timerEnded(active("local", OTHER), TIMER), true, "another timer runs");
+  for (const state of ["stopping", "outcome-unknown"]) {
+    assert.equal(protocol.timerEnded(active(state), TIMER), true, `not shown ${state}`);
+  }
+  assert.throws(() => protocol.timerEnded({version: 3}, TIMER));
+});
+
 test("start and end payloads match the contract field for field", () => {
   const nowMs = Date.parse("2026-12-10T09:30:15.999Z");
   const startedAtMs = Date.parse("2026-12-10T09:00:00.500Z");

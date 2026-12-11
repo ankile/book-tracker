@@ -97,6 +97,9 @@ function timer(timerId: string): TimerV2 {
 }
 const idle = { version: 2, state: "idle", cleared: null };
 const active = (timerId: string) => claimV2("book", timer(timerId));
+const cleared = (timerId: string) => ({
+  version: 2, state: "idle", cleared: { bookId: "book", timerId, operationId: randomUUID() },
+});
 
 async function device(
   environment: "development" | "production",
@@ -235,8 +238,33 @@ test("a stop sends an end push to each update token and clears the entry on ever
   assert.deepEqual(waits, [], "an end is not delayed");
 });
 
-test("a token reported for a timer no longer shown gets an immediate end push and is not stored", async () => {
+test("an activity reported before its timer's write reaches the server is stored, not ended", async () => {
+  // The phone shows a timer it started at once, and can report it before
+  // the claim write lands (always, when it started offline).
   const timerId = randomUUID();
+  for (const before of [null, idle, cleared(randomUUID())]) {
+    if (before === null) await claim.delete(); else await claim.set(before);
+    const phone = await device("production", {});
+    assert.equal(await report({
+      deviceId: phone.deviceId,
+      secret: phone.secret,
+      activities: [{ timerId, updateToken: UPDATE_TOKEN }],
+    }), 204);
+    assert.deepEqual(pushes, []);
+    assert.equal((await phone.ref.get()).get("activities")[timerId].updateToken, UPDATE_TOKEN);
+  }
+});
+
+test("a token reported for a timer the claim says is over gets an immediate end push and is not stored", async () => {
+  const timerId = randomUUID();
+  for (const over of [cleared(timerId), active(randomUUID()), claimV2("book", { ...timer(timerId), state: "outcome-unknown", errorCode: "timeout" })]) {
+    pushes = [];
+    await claim.set(over);
+    await endsLateReport(timerId);
+  }
+});
+
+async function endsLateReport(timerId: string) {
   const phone = await device("production", {});
   assert.equal(await report({
     deviceId: phone.deviceId,
@@ -248,7 +276,7 @@ test("a token reported for a timer no longer shown gets an immediate end push an
   assert.equal(pushes[0].token, UPDATE_TOKEN);
   assert.deepEqual((pushes[0].payload.aps["content-state"]), { phase: "stopped", stoppedAtMs: NOW });
   assert.deepEqual((await phone.ref.get()).get("activities"), {});
-});
+}
 
 test("a reported activity for the shown timer is stored, and ended removes it", async () => {
   const timerId = randomUUID();

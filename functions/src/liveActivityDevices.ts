@@ -12,6 +12,7 @@ import {
   newDeviceSecret,
   shownTimerId,
   startPayload,
+  timerEnded,
 } from "./liveActivityProtocol";
 import type {Environment, LiveActivityReport} from "./liveActivityProtocol";
 import {decodeClaimV2} from "./shared/timeTracking";
@@ -45,8 +46,8 @@ function claimRef(uid: string): DocumentReference {
   return db.doc(`users/${uid}/timerLifecycle/current`);
 }
 
-async function currentShownTimer(uid: string): Promise<string | null> {
-  return shownTimerId((await claimRef(uid).get()).data());
+async function currentClaim(uid: string): Promise<unknown> {
+  return (await claimRef(uid).get()).data();
 }
 
 async function send(deps: LiveActivityDeps, push: ApnsPush) {
@@ -107,9 +108,12 @@ export async function applyReport(report: LiveActivityReport, deps: LiveActivity
     return 204;
   }
 
-  const shown = await currentShownTimer(report.uid);
-  const kept = report.activities.filter((activity) => activity.timerId === shown);
-  const late = report.activities.filter((activity) => activity.timerId !== shown);
+  // An activity is kept unless the claim says its timer is over. One the
+  // claim has not seen yet is kept too: the phone shows its own start
+  // before that write lands, and ending it here would kill a running timer.
+  const claim = await currentClaim(report.uid);
+  const late = report.activities.filter((activity) => timerEnded(claim, activity.timerId));
+  const kept = report.activities.filter((activity) => !late.includes(activity));
   const fields: Record<string, unknown> = {
     environment: report.environment,
     updatedAt: FieldValue.serverTimestamp(),
@@ -134,10 +138,13 @@ export async function applyReport(report: LiveActivityReport, deps: LiveActivity
   // in between, the trigger may have listed the devices before the write
   // landed; ending it here as well closes that window (a second end push
   // for one activity is harmless).
-  if (kept.length > 0 && await currentShownTimer(report.uid) !== shown) {
-    await Promise.all(kept.map((activity) =>
+  if (kept.length === 0) return 204;
+  const claimAfter = await currentClaim(report.uid);
+  const endedSince = kept.filter((activity) => timerEnded(claimAfter, activity.timerId));
+  if (endedSince.length > 0) {
+    await Promise.all(endedSince.map((activity) =>
       endActivity(deps, report.environment, activity.updateToken, deps.now())));
-    await ref.update(Object.fromEntries(kept.map((activity) =>
+    await ref.update(Object.fromEntries(endedSince.map((activity) =>
       [activityPath(activity.timerId), FieldValue.delete()])));
   }
   return 204;
