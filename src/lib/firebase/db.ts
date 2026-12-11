@@ -1496,7 +1496,7 @@ class Database {
       const decode = snapshotDecoder((sessionDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
         () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
       ));
-      const stop = diagnosticSnapshot('history', q, (snapshot) => {
+      const stop = diagnosticSnapshot('recent-history', q, (snapshot) => {
         setSnapshotState(recentReadingStateStores, key, snapshot.metadata);
         const sessions = decode(snapshot);
         if (sessions !== null) set(sessions);
