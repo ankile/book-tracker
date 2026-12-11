@@ -33,7 +33,7 @@ test('resend waits out the cooldown after a send', () => {
 
 // The Svelte side cannot run under node:test; pin the wiring instead.
 const authSource = readFileSync('src/lib/firebase/auth.ts', 'utf8');
-const layoutSource = readFileSync('src/routes/+layout.svelte', 'utf8');
+const layoutSource = readFileSync('src/lib/components/AppShell.svelte', 'utf8');
 const bannerSource = readFileSync('src/lib/components/EmailVerificationBanner.svelte', 'utf8');
 const meSource = readFileSync('src/routes/me/+page.svelte', 'utf8');
 

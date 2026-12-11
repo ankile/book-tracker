@@ -61,7 +61,7 @@ test('/me owns one history source and leaving releases it despite global prefetc
 });
 
 test('global prefetch effect tracks scalar uid rather than user object emissions', () => {
-  const source = readFileSync(new URL('../src/routes/+layout.svelte', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../src/lib/components/AppShell.svelte', import.meta.url), 'utf8');
   assert.match(source, /const userId = \$derived\(\$user\?\.uid\)/);
   const effectStart = source.indexOf('$effect(() => {');
   assert.ok(effectStart >= 0);
