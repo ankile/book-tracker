@@ -44,6 +44,13 @@ export function shownTimer(claim: unknown): ShownTimer | null {
   return { timerId: timer.timerId, bookId: decoded.bookId, startedAtMs: Date.parse(timer.start) };
 }
 
+// Whether a snapshot may speak for the account: the server confirmed it, or
+// this device wrote it. One served from the cache alone may be from before
+// a timer started or stopped on another device.
+export function confirmedSnapshot(metadata: { fromCache: boolean; hasPendingWrites: boolean }): boolean {
+  return !metadata.fromCache || metadata.hasPendingWrites;
+}
+
 // book is the claim's book, or null when that document does not exist.
 export function timerPayload(shown: ShownTimer | null, book: Book | null): TimerPayload | null {
   if (shown === null || book === null) return null;

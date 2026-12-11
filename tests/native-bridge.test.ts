@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
+  confirmedSnapshot,
   decodeHelloReply,
   decodeShellEvent,
   decodeTimerReply,
@@ -128,17 +129,55 @@ test("a stop request targets the book whose v2 timer has its id", () => {
     book("idle", null),
     book("target", timer),
   ];
-  const target = stopTarget(books, { timerId: timer.timerId, atMs: startMs - 60_000 }, startMs + 3_600_000);
+  const request = { timerId: timer.timerId, atMs: startMs - 60_000 };
+  const target = stopTarget(books, request, startMs + 3_600_000, { shown: timer.timerId });
   assert.ok(target !== null && target !== "wait");
   assert.equal(target.book.id, "target");
   assert.equal(target.atMs, startMs);
-  assert.equal(stopTarget(books, { timerId: randomUUID(), atMs: startMs }, startMs), null);
   // A timer still starting cannot be stopped yet: the request waits.
   const starting = timerV2("starting");
   assert.equal(
-    stopTarget([book("starting", starting)], { timerId: starting.timerId, atMs: startMs }, startMs),
+    stopTarget(
+      [book("starting", starting)],
+      { timerId: starting.timerId, atMs: startMs },
+      startMs,
+      { shown: starting.timerId },
+    ),
     "wait",
   );
+});
+
+test("a stop request is dropped only when the confirmed claim shows another timer or none", () => {
+  const timer = timerV2("remote");
+  const request = { timerId: timer.timerId, atMs: startMs };
+  const withTimer = [book("target", timer)];
+  // The timer started on another device: the cached books do not have it.
+  const stale = [book("target", null)];
+
+  // The confirmed claim says the timer is over, whatever the books say.
+  assert.equal(stopTarget(withTimer, request, startMs, { shown: null }), null);
+  assert.equal(stopTarget(withTimer, request, startMs, { shown: randomUUID() }), null);
+  assert.equal(stopTarget(stale, request, startMs, { shown: null }), null);
+
+  // No book has the timer, and nothing says it is over: wait for the books.
+  assert.equal(stopTarget(stale, request, startMs, "pending"), "wait");
+  assert.equal(stopTarget(stale, request, startMs, "offline"), "wait");
+  assert.equal(stopTarget(stale, request, startMs, { shown: timer.timerId }), "wait");
+
+  // A book has the timer. Online, the claim is confirmed first, since the
+  // book may be cached from before the timer stopped elsewhere; offline the
+  // book is all there is.
+  assert.equal(stopTarget(withTimer, request, startMs, "pending"), "wait");
+  const offline = stopTarget(withTimer, request, startMs, "offline");
+  assert.ok(offline !== null && offline !== "wait");
+  assert.equal(offline.book.id, "target");
+});
+
+test("a snapshot speaks for the account once the server confirmed it or this device wrote it", () => {
+  assert.equal(confirmedSnapshot({ fromCache: false, hasPendingWrites: false }), true);
+  assert.equal(confirmedSnapshot({ fromCache: true, hasPendingWrites: true }), true);
+  assert.equal(confirmedSnapshot({ fromCache: false, hasPendingWrites: true }), true);
+  assert.equal(confirmedSnapshot({ fromCache: true, hasPendingWrites: false }), false);
 });
 
 test("the timer reply names who the shell is registered to", () => {

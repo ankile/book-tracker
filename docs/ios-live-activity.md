@@ -86,6 +86,14 @@ the desired timer. Until the next `timer` message it only removes duplicates.
 Otherwise an activity started by a push while the app is suspended would be
 ended against a stale "no timer".
 
+For the same reason the page speaks only from a confirmed claim: a snapshot
+the server has confirmed, or one this device wrote. The page keeps an offline
+cache, and when the app opens its first snapshot comes from that cache, which
+may be from before a timer started or stopped on another device. A claim
+served from the cache alone produces no `timer` message. A book missing from
+the cache alone is not treated as missing; a cached book is good enough to
+show.
+
 ### Shell → web
 
 A stop request reaches the page two ways, and the page treats them the same:
@@ -94,13 +102,21 @@ A stop request reaches the page two ways, and the page treats them the same:
 - Page loading: the `hello` reply's `pendingStop`.
 
 `atMs` is when the reader tapped Stop on the lock screen. The page navigates to
-`/` if needed, waits for the book list, and runs the normal stop flow for the
-book whose timer has that `timerId`, using
-`min(Date.now(), max(atMs, timer start))` as the stop time. The Add Reading
-form opens with the minutes prefilled, exactly as an in-app stop does. If no
-book has that timer, the request is dropped. Either way the page then sends
-`stopHandled`. A timer that is still `starting` cannot be stopped yet: the
-request waits until its start resolves.
+`/` if needed and runs the normal stop flow for the book whose timer has that
+`timerId`, using `min(Date.now(), max(atMs, timer start))` as the stop time.
+The Add Reading form opens with the minutes prefilled, exactly as an in-app
+stop does. The page then sends `stopHandled`.
+
+The request waits until it can be decided:
+
+- The confirmed claim shows another timer or none: the timer is over, and the
+  request is dropped and acknowledged with `stopHandled`.
+- The confirmed claim shows the timer: the stop runs as soon as a book has it
+  and it is no longer `starting`.
+- No confirmed claim yet, device online: the request waits for one. The books
+  it has may be cached from before the timer started or stopped elsewhere.
+- No confirmed claim, device offline: the stop runs if a book in the cache
+  has the timer, and otherwise waits.
 
 ## Registration callable
 
@@ -271,8 +287,13 @@ One real timer on 2026-12-11, iOS 26, read from the function logs:
   so the trigger sent one start push, 8 seconds after the start. APNs
   accepted it, and the phone reported the activity within a second and again
   two seconds later.
-- Stop: the app was launched on the phone and the stop was accepted 6 seconds
-  later. The phone reported the activity ended before the trigger ran, so the
+- Stop: the reader tapped Stop on the lock screen and the app opened, but no
+  form did; the stop accepted 6 seconds later was made by hand in the app.
+  The timer had started on another device while the app was closed, so the
+  page's cache still said "no timer". The page passed that on, which ended
+  the activity, and dropped the stop request because no cached book had the
+  timer. The page has waited for a confirmed claim since.
+- The phone reported the activity ended before the trigger ran, so the
   trigger had nothing to end and sent no push.
 
 Not yet seen with a real timer: a stop on another device ending the phone's

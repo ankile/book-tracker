@@ -13,6 +13,7 @@ declare global {
   interface Window {
     shellMessages: Recorded[];
     shellRegisteredUid: string | null;
+    shellPendingStop?: { timerId: string; atMs: number };
   }
 }
 
@@ -321,6 +322,94 @@ test("a Stop pending at page load stops the timer from another page", async ({
       .poll(async () => (await messages(page)).filter((m) => m.type === "stopHandled"))
       .toEqual([{ v: 1, type: "stopHandled", timerId: timer.timerId }]);
     await expect.poll(async () => (await f.book.get()).get("activeTimer")).toBeNull();
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a Stop pending at launch stops a timer that started elsewhere while the app was closed", async ({
+  page,
+}) => {
+  const f = await fixture();
+  page.on("dialog", (dialog) => dialog.dismiss());
+  await page.addInitScript((uid) => {
+    window.shellMessages = [];
+    Object.defineProperty(window, "webkit", {
+      value: {
+        messageHandlers: {
+          bookTracker: {
+            postMessage: (message: unknown) => {
+              window.shellMessages.push(message as Recorded);
+              if ((message as Recorded).type === "timer") return Promise.resolve({ registeredUid: uid });
+              if ((message as Recorded).type !== "hello") return Promise.resolve({});
+              return Promise.resolve({
+                deviceId: "6f1c2a8e-3b7d-4e0a-9c55-1d2e3f4a5b6c",
+                registeredUid: uid,
+                environment: "development",
+                pendingStop: window.shellPendingStop ?? null,
+              });
+            },
+          },
+        },
+      },
+    });
+  }, f.uid);
+  try {
+    // The app runs with no timer, so its cache holds an idle claim and a
+    // book with no timer. Then it is closed.
+    await logIn(page, f);
+    await expect(
+      page.getByRole("button", { name: "Start a reading timer for Shell reading book", exact: true }),
+    ).toBeEnabled();
+    await expect
+      .poll(async () => (await timerMessages(page)).at(-1))
+      .toEqual({ v: 1, type: "timer", uid: f.uid, timer: null });
+    await page.goto("about:blank");
+
+    // A timer starts on another device and has run for an hour.
+    const startedAtMs = Date.now() - 3_600_000;
+    const timer = {
+      version: 2,
+      timerId: randomUUID(),
+      operationId: randomUUID(),
+      connection: (await f.user.get()).get("timeTracking"),
+      state: "local",
+      start: new Date(startedAtMs).toISOString(),
+      claimedAt: startedAtMs,
+      remote: null,
+      queueId: null,
+      errorCode: null,
+    };
+    const batch = f.db.batch();
+    batch.update(f.book, { activeTimer: timer });
+    batch.set(f.user.collection("timerLifecycle").doc("current"), {
+      version: 2, state: "active", bookId: f.book.id, timer,
+    });
+    await batch.commit();
+
+    // Stop is tapped on the lock screen 40 minutes in and the app opens.
+    // The server answers late, so the page first sees only its cache.
+    let serverHeldUntil = 0;
+    await page.route(/Firestore\/Listen\/channel/, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, serverHeldUntil - Date.now())));
+      await route.continue();
+    });
+    await page.addInitScript((pendingStop) => {
+      window.shellPendingStop = pendingStop;
+    }, { timerId: timer.timerId, atMs: startedAtMs + 40 * 60_000 });
+    serverHeldUntil = Date.now() + 2_000;
+    await page.goto("/");
+
+    await expect(
+      page.getByRole("spinbutton", { name: "Minutes read", exact: true }),
+    ).toHaveValue("40");
+    await expect
+      .poll(async () => (await messages(page)).filter((m) => m.type === "stopHandled"))
+      .toEqual([{ v: 1, type: "stopHandled", timerId: timer.timerId }]);
+    await expect.poll(async () => (await f.book.get()).get("activeTimer")).toBeNull();
+    // The cached "no timer" was never passed on: the shell would have ended
+    // the activity of a running timer. The first word is the running timer.
+    expect((await timerMessages(page))[0].timer).toMatchObject({ timerId: timer.timerId, startedAtMs });
   } finally {
     await f.cleanup();
   }

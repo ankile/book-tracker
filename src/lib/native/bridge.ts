@@ -7,11 +7,11 @@ import { decodeBook } from '../firebase/decoders.ts';
 import { registerLiveActivityDevice } from '../firebase/functions.ts';
 import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
-import { decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
+import { confirmedSnapshot, decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
 import type { HelloReply, ShellMessage, ShownTimer } from './protocol.ts';
 import { post } from './shell.ts';
 import type { ShellHandler } from './shell.ts';
-import { requestStop } from './stopRequests.ts';
+import { claimShows, requestStop } from './stopRequests.ts';
 
 function failed(error: unknown): void {
   addError(`The iPhone app bridge failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -62,7 +62,11 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
   };
   window.addEventListener('booktracker-native', onEvent);
 
-  // undefined until each snapshot arrives; book is null when it is missing.
+  // undefined until a confirmed snapshot arrives; book is null when it is
+  // missing. A claim served from the cache alone is not acted on: it may
+  // say "no timer" from before one started on another device, and the shell
+  // would end that timer's activity. Metadata changes are listened to so
+  // the server confirming an unchanged cached document is seen.
   let shown: ShownTimer | null | undefined;
   let book: Book | null | undefined;
   let watchedBookId: string | null = null;
@@ -77,8 +81,10 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
       .then((reply) => ensureRegistered(decodeTimerReply(reply).registeredUid))
       .catch(failed);
   };
-  const stopClaim = onSnapshot(doc(db, 'users', uid, 'timerLifecycle', 'current'), (snap) => {
+  const stopClaim = onSnapshot(doc(db, 'users', uid, 'timerLifecycle', 'current'), { includeMetadataChanges: true }, (snap) => {
+    if (!confirmedSnapshot(snap.metadata)) return;
     shown = shownTimer(snap.exists() ? snap.data() : undefined);
+    claimShows(shown?.timerId ?? null);
     const bookId = shown?.bookId ?? null;
     if (bookId !== watchedBookId) {
       stopBook?.();
@@ -86,8 +92,12 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
       book = undefined;
       watchedBookId = bookId;
       if (bookId !== null) {
-        stopBook = onSnapshot(doc(db, 'users', uid, 'books', bookId), (bookSnap) => {
-          book = bookSnap.exists() ? decodeBook(bookSnap.id, bookSnap.data(), bookSnap.ref.path) : null;
+        stopBook = onSnapshot(doc(db, 'users', uid, 'books', bookId), { includeMetadataChanges: true }, (bookSnap) => {
+          // A cached book is good enough to show; a book missing from the
+          // cache alone is not known to be missing.
+          if (bookSnap.exists()) book = decodeBook(bookSnap.id, bookSnap.data(), bookSnap.ref.path);
+          else if (confirmedSnapshot(bookSnap.metadata)) book = null;
+          else return;
           publish();
         }, failed);
       }
@@ -104,5 +114,6 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
     document.removeEventListener('visibilitychange', onVisible);
     stopClaim();
     stopBook?.();
+    claimShows(undefined);
   };
 }
