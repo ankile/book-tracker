@@ -30,6 +30,8 @@ Toggl provider smoke checks use dedicated disposable entries after release appro
 - Start reading, complete the same entry in Toggl, then stop it from Book Tracker. Confirm the targeted PATCH conflict is reconciled and Add Reading uses Toggl's final duration without extending the entry or stopping a replacement activity.
 - Rename a running entry in Toggl and note its project/start. Stop it in Book Tracker while offline, then reconnect. Confirm the stop-only PUT applies the recorded end and preserves the edited title, project and start. This exercises the PUT branch that the default emulator stub does not execute.
 
+`node scripts/toggl-live-probe.ts <token file> [--wait]` runs both contract checks against one disposable entry and deletes it; it refuses to run (or with `--wait`, waits) while a Toggl timer is running. On 2026-12-10 it passed: a stop-only PUT on a running entry answered 200, stopped at the requested end and kept the start and description; the targeted PATCH stop of the completed entry answered 409 and left its duration unchanged.
+
 Record observed HTTP outcomes and final intervals without tokens or activity descriptions. If the provider differs from the expected PATCH-409/read or partial-PUT contract, stop the rollout and reconcile the dedicated entries before enabling v2 Toggl timers. These live checks remain release gates, not claims of production testing in this PR.
 
 ## Data and recovery
