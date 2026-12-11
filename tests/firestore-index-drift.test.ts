@@ -132,10 +132,11 @@ test('a field override, a TTL policy or a per-field index the file lacks refuses
   );
 });
 
-// The guard as deploy:backend runs it, in a scratch repository holding the
-// committed guard, with a stub `npm` first on PATH standing in for the
-// pinned CLI: it records its arguments and prints FAKE_INDEXES as
-// `firebase firestore:indexes --json` would.
+// The guard as `npm run release`, deploy:firestore and deploy:backend run
+// it, in a scratch repository holding the committed guard, with a stub
+// `npm` first on PATH standing in for the pinned CLI: it records its
+// arguments and prints FAKE_INDEXES as `firebase firestore:indexes --json`
+// would.
 const STUB_NPM = `#!${process.execPath}
 const {readFileSync, writeFileSync} = require('node:fs');
 writeFileSync(process.env.STUB_ARGS, JSON.stringify(process.argv.slice(2)));

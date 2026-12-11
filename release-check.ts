@@ -134,11 +134,28 @@ export async function primeStagedRelease(
         );
         return null;
       }
-      // The entry this read hit (or stored) was cached no earlier than
-      // its Age before the read was sent.
-      const age = Number(response.headers.get('age') ?? '0');
-      if (!Number.isInteger(age) || age < 0) throw new Error(`${path} answered Age ${response.headers.get('age')}`);
-      primedUntil = Math.min(primedUntil, sentAt - age * 1000 + RENDERED_EDGE_TTL_MS);
+      // On this edge a hit carries an Age header (0 right after the store)
+      // and a miss carries none. The first read may miss and store the
+      // entry; the second must hit it, or the edge cached nothing and
+      // there is nothing primed for verification to collide with.
+      const ageHeader = response.headers.get('age');
+      if (ageHeader === null) {
+        if (read === 1) {
+          problems.push(
+            `the edge did not cache ${path}: its second read through ${staged} carried no Age header, so it was ` +
+              'not served from the edge cache and nothing is primed for `npm run release:verify` to prove against',
+          );
+          return null;
+        }
+        // A miss: the renderer's response was stored after the read was sent.
+        primedUntil = Math.min(primedUntil, sentAt + RENDERED_EDGE_TTL_MS);
+      } else {
+        // A hit: the entry was stored no earlier than Age before the read
+        // was sent, plus the second Age truncates.
+        const age = Number(ageHeader);
+        if (ageHeader.trim() === '' || !Number.isInteger(age) || age < 0) throw new Error(`${path} answered Age ${ageHeader}`);
+        primedUntil = Math.min(primedUntil, sentAt - (age + 1) * 1000 + RENDERED_EDGE_TTL_MS);
+      }
       body ??= text;
     }
     return body;
@@ -152,6 +169,56 @@ export async function primeStagedRelease(
   }
   await prime(profilePath);
   return {problems, profilePath, primedUntil};
+}
+
+// How long the primed entries must still last when `pages:activate` hands
+// over: its upload of the activated worker, then `release:verify`'s wait of
+// up to PROPAGATION_TIMEOUT_MS for the edge to serve it, and its reads.
+export const MIN_PRIMED_MS = 3 * 60_000;
+// How many times activation primes before it gives up on fresh entries.
+export const PRIME_ATTEMPTS = 3;
+// How long past an entry's computed expiry activation waits before it
+// primes again: the bound counts from when the read was sent, and the edge
+// stored the entry a little later.
+export const EXPIRY_SLACK_MS = 5_000;
+
+// `pages:activate`'s priming: primeStagedRelease, until the entries it
+// primed last at least MIN_PRIMED_MS. A staged-key entry another reader (a
+// crawler fetching the sitemap, a visitor) stored minutes earlier is what
+// the priming reads hit, and it may expire seconds after activation, before
+// `release:verify` reads the edge. Activation then waits that entry out and
+// primes again, so the next read stores a fresh one; it refuses after
+// PRIME_ATTEMPTS short primings.
+export async function primeForActivation(
+  fetchImpl: typeof fetch,
+  staged: string,
+  site: string = SITE,
+  clock: ReleaseClock = REAL_CLOCK,
+  log: (line: string) => void = console.log,
+): Promise<{problems: string[]; profilePath: string | null; primedUntil: number}> {
+  for (let attempt = 1; ; attempt++) {
+    const primed = await primeStagedRelease(fetchImpl, staged, site, () => clock.now());
+    if (primed.problems.length > 0) return primed;
+    const left = primed.primedUntil - clock.now();
+    if (left >= MIN_PRIMED_MS) return primed;
+    const leftText = `${Math.max(0, Math.floor(left / 1000))} s`;
+    if (attempt === PRIME_ATTEMPTS) {
+      return {
+        ...primed,
+        problems: [
+          `the staged entries primed for /sitemap.xml and ${primed.profilePath} last only ${leftText} more after ` +
+            `${PRIME_ATTEMPTS} attempts, under the ${MIN_PRIMED_MS / 1000} s \`npm run release:verify\` needs; ` +
+            'run `npm run pages:activate && npm run release:verify` again',
+        ],
+      };
+    }
+    const wait = Math.max(0, left) + EXPIRY_SLACK_MS;
+    log(
+      `the staged entries primed earlier by another reader expire in ${leftText}, under the ` +
+        `${MIN_PRIMED_MS / 1000} s verification needs; waiting ${Math.ceil(wait / 1000)} s and priming again`,
+    );
+    await clock.sleep(wait);
+  }
 }
 
 // Returns the problems found; an empty list means the release is consistent.
@@ -317,15 +384,16 @@ export function threeggleEnvProblems(envSource: string | null, name: string): st
   return problems;
 }
 
-// `firebase deploy --force` (deploy:backend) deletes, without asking, every
-// composite index and every field override (its TTL policy and per-field
-// index settings included) that production has and firestore.indexes.json
-// lacks: firebase-tools 15.24.0 sets shouldDeleteIndexes and
+// `firebase deploy --force` (deploy:firestore, deploy:backend) deletes,
+// without asking, every composite index and every field override (its TTL
+// policy and per-field index settings included) that production has and
+// firestore.indexes.json lacks: firebase-tools 15.24.0 sets shouldDeleteIndexes and
 // shouldDeleteFields from --force (lib/firestore/api.js). A field override
 // production keeps is patched to the file's version instead, which drops
 // whatever per-field index or TTL policy the file leaves out. So
-// `release-guard.ts --firestore-indexes`, run by deploy:backend, refuses a
-// release while production holds anything the file does not.
+// `release-guard.ts --firestore-indexes`, the first step of `npm run
+// release` and of both deploys, refuses a release while production holds
+// anything the file does not.
 //
 // Both sides are the JSON `firebase firestore:indexes` prints (the file's
 // shape). Normalised before comparing, as the CLI itself matches them:

@@ -1,9 +1,11 @@
 // `npm run release:indexes`, a step of `npm run release` between
-// `deploy:backend` and `pages:activate`: wait until every composite index
+// `deploy:firestore` and `pages:deploy`: wait until every composite index
 // in firestore.indexes.json is READY in production. `firebase deploy` only
-// starts an index build; a client activated while one still builds fails
-// every query that needs it (surfaceRefusedStarts in
-// src/lib/firebase/timeTracking.ts fails each recovery pass). A declared
+// starts an index build, and the client `pages:deploy` publishes runs on
+// every device that loads the site from then on: while an index it needs
+// still builds, every query that needs it fails (surfaceRefusedStarts in
+// src/lib/firebase/timeTracking.ts fails each recovery pass). So the
+// indexes are deployed first, on their own, and the site waits for them. A declared
 // index that production lacks, or one in any state but CREATING or READY
 // (NEEDS_REPAIR), stops the release at once; CREATING keeps waiting, up to
 // a deadline.

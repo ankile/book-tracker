@@ -1,7 +1,10 @@
-// `npm run release:guard`, the first step of `pages:deploy`,
-// `deploy:backend` and `pages:activate`: refuse to deploy anything but the
-// committed tree, and refuse a Functions dotenv file that would misdirect
-// Threeggle in production. With --firestore-indexes (deploy:backend, whose
+// `npm run release:guard`, the first step of `npm run release`,
+// `deploy:firestore`, `pages:deploy`, `deploy:backend` and
+// `pages:activate`: refuse to deploy anything but the committed tree, and
+// refuse a Functions dotenv file that would misdirect Threeggle in
+// production. With --firestore-indexes (`npm run release`, so a drifted
+// index, a missing CLI login or a network failure stops the release before
+// anything is deployed; deploy:firestore and deploy:backend, whose
 // `firebase deploy --force` deletes what the file lacks) it also reads
 // production's Firestore indexes and field overrides with the pinned CLI
 // and refuses while production holds any that firestore.indexes.json

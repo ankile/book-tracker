@@ -10,14 +10,19 @@
 // the live edge must still serve this release's staged worker: another
 // release shipped since `pages:deploy` would otherwise be replaced by this
 // one's worker. The same reads, two per path, prime staged-key entries in
-// the edge cache (primeStagedRelease in release-check.ts), and the time
-// they last until is written to .release-priming.json for `npm run
-// release:verify`, which proves the edge cache keeps releases apart only
-// while those entries live. The file sits outside .pages-dist/, which the
-// upload publishes.
+// the edge cache (primeForActivation in release-check.ts, which waits out
+// and primes again an entry another reader cached minutes earlier), and
+// the time they last until is written to .release-priming.json for `npm
+// run release:verify`, which proves the edge cache keeps releases apart
+// only while those entries live. The file sits outside .pages-dist/, which
+// the upload publishes.
+//
+// The worker file may already carry HEAD's final key: a previous run
+// switched it and then its upload failed. While the live edge still serves
+// the staged worker, that run is finished the same way.
 import {execFileSync} from 'node:child_process';
 import {readFile, writeFile} from 'node:fs/promises';
-import {PRIMING_FILE, primeStagedRelease, type Priming} from '../release-check.ts';
+import {PRIMING_FILE, primeForActivation, type Priming} from '../release-check.ts';
 import {finalRelease, releaseOf, stagedRelease, withRelease} from './release-key.ts';
 
 const root = new URL('../', import.meta.url);
@@ -26,14 +31,14 @@ const head = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: root, encoding: 'u
 
 const worker = await readFile(workerFile, 'utf8');
 const assembled = releaseOf(worker);
-if (assembled !== stagedRelease(head)) {
+if (assembled !== stagedRelease(head) && assembled !== finalRelease(head)) {
   throw new Error(
-    `.pages-dist/_worker.js carries release ${assembled}, not HEAD's staged ${stagedRelease(head)}; ` +
-      'run `npm run release` from this commit',
+    `.pages-dist/_worker.js carries release ${assembled}, neither HEAD's staged ${stagedRelease(head)} ` +
+      `nor its final ${finalRelease(head)}; run \`npm run release\` from this commit`,
   );
 }
 
-const primed = await primeStagedRelease(fetch, stagedRelease(head));
+const primed = await primeForActivation(fetch, stagedRelease(head));
 if (primed.problems.length > 0 || primed.profilePath === null) {
   throw new Error(`activation refused:\n- ${primed.problems.join('\n- ')}`);
 }

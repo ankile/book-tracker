@@ -234,11 +234,12 @@ Root package commands:
 | `npm run pages:deploy` | Check the tree, then assemble and deploy the site to Cloudflare Pages with the pinned wrangler; the worker carries `HEAD`'s staged release key |
 | `npm run pages:upload` | Upload `.pages-dist/` as it stands with the pinned wrangler (a step of `pages:deploy` and `pages:activate`) |
 | `npm run pages:activate` | Require the live edge to still serve `HEAD`'s staged worker, prime staged-key edge cache entries for a profile and the sitemap, then switch the assembled worker to `HEAD`'s final release key and upload it again; run after the backend deploy |
-| `npm run deploy:backend` | Check the tree and refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks, then deploy the backend (functions, rules, indexes) with the pinned Firebase CLI, non-interactively |
-| `npm run release` | Routine release: `release:guard`, `release:appcheck`, `pages:deploy`, `deploy:backend`, `release:indexes`, `pages:activate`, then `release:verify` |
+| `npm run deploy:firestore` | Check the tree and refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks, then deploy only the Firestore rules and indexes with the pinned Firebase CLI, non-interactively; the release's first deploy |
+| `npm run deploy:backend` | Check the tree and refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks, then deploy the whole backend (functions, rules, indexes) with the pinned Firebase CLI, non-interactively |
+| `npm run release` | Routine release: `release:guard -- --firestore-indexes`, `release:appcheck`, `deploy:firestore`, `release:indexes`, `pages:deploy`, `deploy:backend`, `pages:activate`, then `release:verify` |
 | `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes or with a Functions dotenv file that misdirects the time-tracking endpoint; with `-- --firestore-indexes`, also refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks |
 | `npm run release:appcheck` | Set the web app's App Check token lifetime to the value in code if it differs; prints what it did |
-| `npm run release:indexes` | Wait up to 20 minutes for every composite index in `firestore.indexes.json` to be `READY` in production; fails at once on a missing index or one that needs repair (`--list` prints the states without waiting) |
+| `npm run release:indexes` | Wait up to 20 minutes for every composite index in `firestore.indexes.json` to be `READY` in production, before the release publishes the site; fails at once on a missing index or one that needs repair (`--list` prints the states without waiting) |
 | `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle, that the edge reads through and was rendered for `HEAD`'s release key while the entries `pages:activate` primed are still cached, and that the time-tracking queue's delivery deadline covers its trigger's timeout; run within five minutes of `pages:activate` |
 | `node docs/architecture/verify.ts` | Route coverage, image freshness, and map sanitization |
 
@@ -291,24 +292,37 @@ For a routine release:
    the generated files with `HEAD`, so this step belongs after the artifact
    commit and before deployment. Confirm the working tree remains clean.
 7. Release with `npm run release`, then follow the private verification and
-   rollback runbooks. It runs `npm run release:guard`, then `npm run
-   release:appcheck`, then `npm run pages:deploy` (the site, to Cloudflare
-   Pages), then `npm run deploy:backend` (the pinned firebase-tools@15.24.0
-   CLI), then `npm run release:indexes` (waits for new composite indexes to
-   finish building), then `npm run pages:activate`, then
-   `npm run release:verify`. None
+   rollback runbooks. It runs `npm run release:guard -- --firestore-indexes`,
+   then `npm run release:appcheck`, then `npm run deploy:firestore` (the
+   Firestore rules and indexes, with the pinned firebase-tools@15.24.0 CLI),
+   then `npm run release:indexes` (waits for new composite indexes to finish
+   building), then `npm run pages:deploy` (the site, to Cloudflare Pages),
+   then `npm run deploy:backend` (the rest of the backend, with the same
+   CLI), then `npm run pages:activate`, then `npm run release:verify`. None
    of them asks a question; a failed step stops the release.
 
-A release ships only what is committed. `pages:deploy`, `deploy:backend` and
-`pages:activate` each start with `npm run release:guard`, which refuses a working tree with
+The order follows what each side needs of the other:
+
+| Step | Why it comes here |
+| --- | --- |
+| `release:guard -- --firestore-indexes` | Every refusal, a missing CLI login and a network failure surface before anything is deployed. |
+| `release:appcheck` | A configuration change that every client works with. |
+| `deploy:firestore`, then `release:indexes` | The new client needs the new rules (its timer batches write fields the old rules refuse) and the new composite indexes (a query on an index still building fails). The new rules must accept the released client anyway, because a device keeps its bundle until it navigates, so they go first, and the site waits until every index is `READY`. |
+| `pages:deploy` | The site goes live with the worker's staged key. |
+| `deploy:backend` | The profile renderer is a function, and the shell it serves references the new bundle. That bundle must already be on Pages, or direct profile loads are blank (2026-09-21), and the staged key keeps the previous renderer's output out of the final key's cache. For the few minutes of this deploy the new client calls the previous functions. |
+| `pages:activate`, then `release:verify` | Activation switches the edge to the final key once the renderer is new, and verification proves the result. |
+
+A release ships only what is committed. `npm run release` itself,
+`deploy:firestore`, `pages:deploy`, `deploy:backend` and `pages:activate`
+each start with `npm run release:guard`, which refuses a working tree with
 staged, unstaged or untracked changes (ignored files aside), so commit the
 source and the generated artifacts first, as above. `firebase deploy` also
 uploads the gitignored Functions dotenv files in the checkout
 (`functions/.env`, `functions/.env.<project>`), so the guard reads those too
 and refuses one that sets `THREEGGLE_LOCAL_MODE` or any `THREEGGLE_API_URL`.
 None is needed: the production time-tracking endpoint is a public URL and a
-code default, changed only in a commit. `release:appcheck`, `deploy:backend`,
-`release:indexes` and `release:verify` use the operator's own Google Cloud CLI login and
+code default, changed only in a commit. `release:appcheck`, `deploy:firestore`,
+`deploy:backend`, `release:indexes` and `release:verify` use the operator's own Google Cloud CLI login and
 Firebase CLI login; no Cloudflare API token is involved.
 
 ```bash
@@ -319,6 +333,13 @@ npm run release
 
 ```bash
 npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force
+```
+
+`deploy:firestore` is the same CLI limited to the Firestore rules and
+indexes of both databases. `deploy:backend` deploys them again, unchanged:
+
+```bash
+npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only firestore --force
 ```
 
 `--force` answers the CLI's confirmation prompts, which would otherwise stop
@@ -333,7 +354,8 @@ that production has and `firestore.indexes.json` lacks, and a deleted field
 override takes its TTL policy and its per-field index settings with it. A
 field override that both sides have is rewritten to the file's version, so
 a per-field index or TTL policy that the file leaves out is dropped as
-well. `deploy:backend` therefore runs `npm run release:guard --
+well. `npm run release`, `deploy:firestore` and `deploy:backend` therefore
+run `npm run release:guard --
 --firestore-indexes` first. That reads production's indexes and field
 overrides with the pinned CLI and the operator's Firebase CLI login. It
 refuses the release while production holds a composite index, a field
@@ -409,21 +431,41 @@ site, which only redirects to the canonical domain. A routine release must
 not rerun database migrations, legacy configuration exports, or completed
 rollout steps.
 
-`firebase deploy` only starts building a new composite index, and a client
-activated before it is `READY` fails every query that needs it.
-`release:indexes` therefore reads the production index states every 10
-seconds and lets activation proceed only once every index declared in
+`firebase deploy` only starts building a new composite index, and the
+client fails every query that needs one still building. The client runs
+on every device that loads the site from `pages:deploy` on, so
+`deploy:firestore` deploys the indexes before the site, and
+`release:indexes` reads the production index states every 10 seconds and
+lets the release publish the site only once every index declared in
 `firestore.indexes.json` is `READY`. A declared index production lacks, or one
 in `NEEDS_REPAIR`, stops the release at once; one still building after 20
 minutes stops it too. Single-field overrides are not checked.
 
-If `npm run release` stops after `deploy:backend` (both sides are live and
-the edge still reads through the staged key), finish it from the same commit
-without reassembling:
+The staged entries `pages:activate` primes may have been stored minutes
+before it reads them, by a crawler fetching the sitemap or a visitor, and
+then expire before `release:verify` reads the edge. When they last less
+than three minutes more, `pages:activate` waits them out and primes again,
+so its own read stores fresh ones; after three short primings it refuses.
+It also refuses when the second read of a path carries no `Age` header:
+that read was not served from the edge cache, so nothing is primed.
+
+If `npm run release` stops before `pages:deploy` uploads the site, only the
+Firestore rules and indexes may be new, and the released client works with
+them. Fix the cause and run `npm run release` again from the same commit.
+
+If it stops after `pages:deploy` uploaded the site (the new site is live
+with the staged key, and the functions may still be the previous ones),
+finish it from the same commit without reassembling:
 
 ```bash
-npm run release:indexes && npm run pages:activate && npm run release:verify
+npm run deploy:backend && npm run pages:activate && npm run release:verify
 ```
+
+If it stops in `pages:activate`, after `deploy:backend` finished, run
+`npm run pages:activate && npm run release:verify`. That also finishes an
+activation whose upload failed after it had switched `.pages-dist/` to the
+final key: `pages:activate` accepts that worker while the live edge still
+serves the staged one.
 
 If `release:verify` fails only because the primed entries expired, the
 release is live but the edge-cache proof was not made. Run `npm run
