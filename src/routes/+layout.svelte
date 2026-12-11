@@ -7,7 +7,7 @@
   import { page } from '$app/state';
   import Footer from '$lib/components/Footer.svelte';
   import ErrorBanner from '$lib/components/ErrorBanner.svelte';
-  import { checkForUpdatesOnResume, loadNewReleaseOnNavigate } from '$lib/app-update.ts';
+  import { checkForUpdatesOnResume, loadNewReleaseAtLaunch, loadNewReleaseOnNavigate } from '$lib/app-update.ts';
   import type { Snippet } from 'svelte';
 
   let { children }: { children: Snippet } = $props();
@@ -30,6 +30,7 @@
   });
 
   onMount(checkForUpdatesOnResume);
+  onMount(loadNewReleaseAtLaunch);
   beforeNavigate(loadNewReleaseOnNavigate);
 </script>
 

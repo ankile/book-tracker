@@ -1,5 +1,6 @@
 // The released bundle (master 66e0232) keeps running on a device after a
-// deploy until it takes a link navigation, so what new code writes must pass
+// deploy until the page loads again (an installed app kept in memory runs
+// it until it is relaunched), so what new code writes must pass
 // that release's strict decoders. tests/released-66e0232 holds its decoders;
 // the Functions runtime suite and the client timer fixture run every
 // document they write through readAsReleased. This file pins the copies to

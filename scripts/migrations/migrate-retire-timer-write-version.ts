@@ -7,9 +7,10 @@
 // Run it only after every device has loaded the release that stopped
 // reading the field, not merely after that release is deployed. The
 // released bundle before it (66e0232) requires timerWriteVersion in
-// decodeTimerControls and stops rendering timers without it, and an
-// installed app keeps running its bundle until a link navigation picks up
-// the new one (src/lib/app-update.ts). No device reports its release, so
+// decodeTimerControls and stops rendering timers without it, and it has no
+// update handover: an installed app kept in memory runs it until the page
+// loads again (a relaunch or a reload, which its network-first worker
+// answers with the new release). No device reports its release, so
 // nothing here can prove the gate: the operator confirms it, as in step 3 of
 // docs/time-tracking-release.md, by opening and reloading the app on every
 // participating device. The field is harmless meanwhile.

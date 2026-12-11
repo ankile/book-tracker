@@ -23,7 +23,7 @@ registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { checkForUpdatesOnResume, loadNewReleaseOnNavigate } = await import('../src/lib/app-update.ts');
+const { LAUNCH_TAKEOVER_MS, checkForUpdatesOnResume, loadNewReleaseAtLaunch, loadNewReleaseOnNavigate } = await import('../src/lib/app-update.ts');
 
 test('the persisted-session check reads the key Auth itself writes', () => {
   const apiKey = 'AIzaSy-test-key';
@@ -353,6 +353,176 @@ test('returning to the foreground checks for a new release and a new worker', as
 
   stop();
   assert.equal(browser.listeners.has('visibilitychange'), false);
+});
+
+// --- launch handover ----------------------------------------------------------
+
+// A registration whose worker installs when the test says: `waiting` is set
+// before the installing worker reports `installed`, as browsers do.
+function launchWorker(options: { waiting?: boolean; activates?: boolean; controlled?: boolean } = {}) {
+  const messages: unknown[] = [];
+  const controllerListeners = new Set<() => void>();
+  const updateFound = new Set<() => void>();
+  const waitingWorker = () => ({
+    postMessage(message: unknown) {
+      messages.push(message);
+      if (options.activates ?? true) setTimeout(() => { for (const listener of controllerListeners) listener(); }, 10);
+    },
+  });
+  const registration = {
+    waiting: options.waiting ? waitingWorker() : null as ReturnType<typeof waitingWorker> | null,
+    installing: null as null | { state: string; addEventListener(type: string, listener: () => void): void; listeners: Array<() => void> },
+    addEventListener: (type: string, listener: () => void) => { if (type === 'updatefound') updateFound.add(listener); },
+    update: async () => {},
+  };
+  const startInstall = () => {
+    const worker = { state: 'installing', listeners: [] as Array<() => void>, addEventListener(type: string, listener: () => void) { if (type === 'statechange') this.listeners.push(listener); } };
+    registration.installing = worker;
+    for (const listener of updateFound) listener();
+    return () => {
+      registration.installing = null;
+      registration.waiting = waitingWorker();
+      worker.state = 'installed';
+      for (const listener of worker.listeners) listener();
+    };
+  };
+  return {
+    messages,
+    registration,
+    startInstall,
+    container: {
+      controller: options.controlled === false ? null : {},
+      ready: Promise.resolve(registration),
+      getRegistration: async () => registration,
+      addEventListener: (type: string, listener: () => void) => { if (type === 'controllerchange') controllerListeners.add(listener); },
+    },
+  };
+}
+
+function launchBrowser(container: unknown, session: Map<string, string> = new Map()) {
+  const browser = installBrowser(container);
+  let reloads = 0;
+  Object.assign(browser.location, { reload: () => { reloads += 1; } });
+  Object.assign(globalThis, {
+    sessionStorage: { getItem: (key: string) => session.get(key) ?? null, setItem: (key: string, value: string) => session.set(key, value) },
+  });
+  return { ...browser, session, reloads: () => reloads };
+}
+
+const settle = async (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('at an untouched launch, a release already installed takes over and the page reloads into it', async () => {
+  const worker = launchWorker({ waiting: true });
+  const browser = launchBrowser(worker.container);
+  loadNewReleaseAtLaunch();
+  await settle();
+  assert.deepEqual(worker.messages, ['book-tracker:skip-waiting']);
+  assert.equal(browser.reloads(), 1);
+  assert.equal(browser.session.size, 1);
+  // The reloaded page, still this session, never hands over at launch again.
+  const again = launchBrowser(launchWorker({ waiting: true }).container, browser.session);
+  loadNewReleaseAtLaunch();
+  await settle();
+  assert.equal(again.reloads(), 0);
+});
+
+test('a release that finishes installing during an untouched launch takes over then', async () => {
+  const worker = launchWorker();
+  const browser = launchBrowser(worker.container);
+  loadNewReleaseAtLaunch();
+  await settle();
+  assert.equal(browser.reloads(), 0, 'nothing waiting yet');
+  const finish = worker.startInstall();
+  await settle();
+  assert.equal(browser.reloads(), 0, 'still installing');
+  finish();
+  await settle();
+  assert.deepEqual(worker.messages, ['book-tracker:skip-waiting']);
+  assert.equal(browser.reloads(), 1);
+});
+
+test('a tap or a key before the install finishes leaves the new release to the next link tap', async () => {
+  for (const type of ['pointerdown', 'keydown']) {
+    const worker = launchWorker();
+    const browser = launchBrowser(worker.container);
+    loadNewReleaseAtLaunch();
+    await settle();
+    const finish = worker.startInstall();
+    const touch = browser.listeners.get(type);
+    assert.ok(touch, type);
+    touch();
+    finish();
+    await settle();
+    assert.deepEqual(worker.messages, [], type);
+    assert.equal(browser.reloads(), 0, type);
+    assert.equal(browser.listeners.has(type), false, `${type} listener removed`);
+  }
+});
+
+test('an install that finishes after the launch window, or while the page is hidden, does not reload it', async () => {
+  const late = launchWorker();
+  const lateBrowser = launchBrowser(late.container);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    loadNewReleaseAtLaunch();
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    const finish = late.startInstall();
+    mock.timers.tick(LAUNCH_TAKEOVER_MS);
+    finish();
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    assert.deepEqual(late.messages, []);
+    assert.equal(lateBrowser.reloads(), 0);
+    assert.equal(lateBrowser.listeners.has('pointerdown'), false);
+  } finally {
+    mock.timers.reset();
+  }
+  const hidden = launchWorker();
+  const hiddenBrowser = launchBrowser(hidden.container);
+  loadNewReleaseAtLaunch();
+  await settle();
+  const finish = hidden.startInstall();
+  hiddenBrowser.document.visibilityState = 'hidden';
+  finish();
+  await settle();
+  assert.deepEqual(hidden.messages, []);
+  assert.equal(hiddenBrowser.reloads(), 0);
+});
+
+test('a first visit, with no worker in control, has no launch handover', async () => {
+  const worker = launchWorker({ waiting: true, controlled: false });
+  const browser = launchBrowser(worker.container);
+  loadNewReleaseAtLaunch();
+  await settle();
+  assert.deepEqual(worker.messages, []);
+  assert.equal(browser.reloads(), 0);
+  assert.equal(browser.listeners.has('pointerdown'), false);
+});
+
+test('a new worker that never takes control still reloads once, and the session does not hand over again', async () => {
+  const stuck = launchWorker({ waiting: true, activates: false });
+  const browser = launchBrowser(stuck.container);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    loadNewReleaseAtLaunch();
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    assert.deepEqual(stuck.messages, ['book-tracker:skip-waiting']);
+    mock.timers.tick(3_000);
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    assert.equal(browser.reloads(), 1);
+  } finally {
+    mock.timers.reset();
+  }
+  const reloaded = launchBrowser(launchWorker({ waiting: true, activates: false }).container, browser.session);
+  loadNewReleaseAtLaunch();
+  await settle();
+  assert.equal(reloaded.reloads(), 0);
+});
+
+test('the root layout runs all three update hooks', () => {
+  const layout = readFileSync(new URL('../src/routes/+layout.svelte', import.meta.url), 'utf8');
+  for (const hook of ['onMount(checkForUpdatesOnResume);', 'onMount(loadNewReleaseAtLaunch);', 'beforeNavigate(loadNewReleaseOnNavigate);']) {
+    assert.ok(layout.includes(`\n  ${hook}\n`), hook);
+  }
 });
 
 // --- admin console gate ------------------------------------------------------

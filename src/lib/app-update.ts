@@ -8,6 +8,13 @@ const SKIP_WAITING = 'book-tracker:skip-waiting';
 // navigation forever.
 const ACTIVATION_TIMEOUT_MS = 3000;
 
+// A launch's new release may take over this long after the page mounts,
+// if the reader has not touched the page by then.
+export const LAUNCH_TAKEOVER_MS = 15_000;
+// Set in sessionStorage once a launch has handed over, so a reload that
+// lands on the same release again cannot hand over (and reload) again.
+const LAUNCH_TAKEOVER_KEY = 'book-tracker:launch-takeover';
+
 // The active registration, held so a navigation can ask synchronously
 // whether a new worker is waiting (beforeNavigate can only cancel in the
 // same tick). `waiting` is a live attribute: it fills in when an install
@@ -83,4 +90,44 @@ async function activate(container: ServiceWorkerContainer, waiting: ServiceWorke
     controllerChanged,
     new Promise<void>((resolve) => setTimeout(resolve, ACTIVATION_TIMEOUT_MS)),
   ]);
+}
+
+// A cold launch of the installed app paints from its worker's cached
+// release at once, while the browser fetches the worker script behind it
+// and installs a newer release if there is one. If that install finishes
+// (or had already finished) before the reader touches the page, the new
+// worker takes over and the page reloads into the new release: nothing has
+// been typed or opened yet, so nothing is lost. After a tap or a key, or
+// once LAUNCH_TAKEOVER_MS has passed, the new release waits for the next
+// link tap instead (loadNewReleaseOnNavigate). A hidden page is left
+// alone, and a session hands over at launch at most once.
+export function loadNewReleaseAtLaunch(): () => void {
+  const container = navigator.serviceWorker;
+  if (!container?.controller || sessionStorage.getItem(LAUNCH_TAKEOVER_KEY) !== null) return () => {};
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    clearTimeout(timer);
+    document.removeEventListener('pointerdown', stop, true);
+    document.removeEventListener('keydown', stop, true);
+  };
+  const timer = setTimeout(stop, LAUNCH_TAKEOVER_MS);
+  document.addEventListener('pointerdown', stop, true);
+  document.addEventListener('keydown', stop, true);
+  void container.ready.then((ready) => {
+    const takeOver = () => {
+      const waiting = ready.waiting;
+      if (stopped || waiting === null || document.visibilityState !== 'visible') return;
+      stop();
+      sessionStorage.setItem(LAUNCH_TAKEOVER_KEY, String(Date.now()));
+      void activate(container, waiting).then(() => location.reload());
+    };
+    // The browser sets `waiting` before it reports the install finished;
+    // until then (or if the install fails) takeOver finds nothing waiting.
+    const watch = (worker: ServiceWorker | null) => worker?.addEventListener('statechange', takeOver);
+    takeOver();
+    watch(ready.installing);
+    ready.addEventListener('updatefound', () => watch(ready.installing));
+  });
+  return stop;
 }
