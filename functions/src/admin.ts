@@ -15,7 +15,6 @@ import {
   applyAdminCatalogOperation,
   reviewCatalogRecords,
 } from "./adminCatalog";
-import {logAppCheckPresence} from "./appCheck";
 import {
   ANONYMOUS_ISSUE_LIMIT,
   assembleIssueFeed,
@@ -162,7 +161,6 @@ function adminCallable<Request>(
       enforceAppCheck: true,
     })
     .https.onCall(async (data: unknown, context) => {
-      logAppCheckPresence(endpointName, context);
       const identity = await requireAdmin(context);
       const request = decode(data, invalidArgument);
       // Before the handler, not after: a handler that throws half-way
@@ -202,7 +200,12 @@ async function domainStats(uid: string) {
     .where("type", "==", "reading");
   // One aggregate per query: combining count + two sums in a single
   // aggregate requires a composite (pagesRead, timeRead) index, while
-  // single-field aggregates run on the automatic indexes.
+  // single-field aggregates run on the automatic indexes. It would also
+  // change the numbers: a multi-field aggregate only includes documents
+  // that hold every aggregated field, and rules let a book omit pagesRead
+  // or timeRead, so such a book would drop out of the count and the other
+  // sum. The seven requests run in parallel, so splitting them costs
+  // request count, not latency (perf audit 2026-12, finding left as is).
   const [bookAgg, pagesAgg, timeAgg, finishedAgg, sessionAgg, lastEdit, lastRead] =
     await Promise.all([
       books.count().get(),
