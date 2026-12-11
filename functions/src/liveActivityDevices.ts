@@ -1,0 +1,215 @@
+import {FieldValue, getFirestore} from "firebase-admin/firestore";
+import type {DocumentReference, DocumentSnapshot} from "firebase-admin/firestore";
+import {logger} from "firebase-functions";
+import {deadToken} from "./liveActivityApns";
+import type {ApnsPush, ApnsTransport} from "./liveActivityApns";
+import {
+  decodeBookForActivity,
+  decodeDeviceRecord,
+  deviceSecretMatches,
+  endPayload,
+  hashDeviceSecret,
+  newDeviceSecret,
+  shownTimerId,
+  startPayload,
+} from "./liveActivityProtocol";
+import type {Environment, LiveActivityReport} from "./liveActivityProtocol";
+import {decodeClaimV2} from "./shared/timeTracking";
+
+// The Firestore half of the Live Activity backend (docs/ios-live-activity.md,
+// "Registration callable", "Report endpoint", "Device record", "Sync
+// trigger"). Device records live in the deny-all secrets database; the
+// claim and the book live in the default database. The two databases share
+// no transaction, so each side writes first and reads the other second (see
+// applyReport), which leaves no interleaving where a shown activity is
+// missed by both.
+
+const db = getFirestore();
+const secrets = getFirestore("secrets");
+
+// The phone that starts a timer reports that it already shows it; this is
+// how long the trigger gives it before pushing a start to every device.
+export const START_PUSH_DELAY_MS = 3000;
+
+export interface LiveActivityDeps {
+  transport: ApnsTransport;
+  wait: (_ms: number) => Promise<void>;
+  now: () => number;
+}
+
+export function devicesRef(uid: string) {
+  return secrets.collection(`liveActivityDevices/${uid}/devices`);
+}
+
+function claimRef(uid: string): DocumentReference {
+  return db.doc(`users/${uid}/timerLifecycle/current`);
+}
+
+async function currentShownTimer(uid: string): Promise<string | null> {
+  return shownTimerId((await claimRef(uid).get()).data());
+}
+
+async function send(deps: LiveActivityDeps, push: ApnsPush) {
+  const result = await deps.transport(push);
+  logger.info("liveactivity.push", {
+    kind: push.kind,
+    environment: push.environment,
+    status: result.status,
+    reason: result.reason,
+  });
+  return result;
+}
+
+export async function registerDevice(uid: string, deviceId: string): Promise<{secret: string}> {
+  const secret = newDeviceSecret();
+  await devicesRef(uid).doc(deviceId).set({
+    secretHash: hashDeviceSecret(secret),
+    environment: null,
+    pushToStartToken: null,
+    activities: {},
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+  return {secret};
+}
+
+// timerId is a decoded UUID, so the dotted path has exactly two segments.
+function activityPath(timerId: string): string {
+  return `activities.${timerId}`;
+}
+
+async function endActivity(
+  deps: LiveActivityDeps,
+  environment: Environment,
+  updateToken: string | null,
+  stoppedAtMs: number,
+): Promise<void> {
+  if (updateToken === null) return;
+  // A dead update token needs no removal here: every caller is dropping
+  // the activity entry that held it, or never stored it.
+  await send(deps, {
+    kind: "end",
+    environment,
+    token: updateToken,
+    payload: endPayload(stoppedAtMs, deps.now()),
+  });
+}
+
+// 204 or 401; a malformed body never gets this far (400 in the endpoint).
+export async function applyReport(report: LiveActivityReport, deps: LiveActivityDeps): Promise<204 | 401> {
+  const ref = devicesRef(report.uid).doc(report.deviceId);
+  const snapshot = await ref.get();
+  if (!snapshot.exists) return 401;
+  const device = decodeDeviceRecord(snapshot.data());
+  if (!deviceSecretMatches(report.secret, device.secretHash)) return 401;
+  if (report.unregister) {
+    await ref.delete();
+    return 204;
+  }
+
+  const shown = await currentShownTimer(report.uid);
+  const kept = report.activities.filter((activity) => activity.timerId === shown);
+  const late = report.activities.filter((activity) => activity.timerId !== shown);
+  const fields: Record<string, unknown> = {
+    environment: report.environment,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (report.pushToStartToken !== null) fields.pushToStartToken = report.pushToStartToken;
+  for (const activity of kept) {
+    fields[activityPath(activity.timerId)] = {
+      updateToken: activity.updateToken,
+      reportedAt: FieldValue.serverTimestamp(),
+    };
+  }
+  for (const timerId of report.ended) fields[activityPath(timerId)] = FieldValue.delete();
+  await ref.update(fields);
+
+  // A push-started activity can report its token after its timer stopped:
+  // end it now and keep nothing for it.
+  const stoppedAtMs = deps.now();
+  await Promise.all(late.map((activity) =>
+    endActivity(deps, report.environment, activity.updateToken, stoppedAtMs)));
+
+  // The entries above were written before this read. If the timer stopped
+  // in between, the trigger may have listed the devices before the write
+  // landed; ending it here as well closes that window (a second end push
+  // for one activity is harmless).
+  if (kept.length > 0 && await currentShownTimer(report.uid) !== shown) {
+    await Promise.all(kept.map((activity) =>
+      endActivity(deps, report.environment, activity.updateToken, deps.now())));
+    await ref.update(Object.fromEntries(kept.map((activity) =>
+      [activityPath(activity.timerId), FieldValue.delete()])));
+  }
+  return 204;
+}
+
+async function dropPushToStartToken(ref: DocumentReference, token: string): Promise<void> {
+  // Only the token that failed: a fresh one may have been reported since.
+  await secrets.runTransaction(async (tx) => {
+    const current = await tx.get(ref);
+    if (current.exists && current.get("pushToStartToken") === token) {
+      tx.update(ref, {pushToStartToken: null, updatedAt: FieldValue.serverTimestamp()});
+    }
+  });
+}
+
+async function startTimer(uid: string, timerId: string, deps: LiveActivityDeps): Promise<void> {
+  await deps.wait(START_PUSH_DELAY_MS);
+  const claimSnapshot = await claimRef(uid).get();
+  if (shownTimerId(claimSnapshot.data()) !== timerId) return;
+  const claim = decodeClaimV2(claimSnapshot.data());
+  if (claim.state !== "active") throw new Error("A shown timer must be an active claim.");
+  const book = decodeBookForActivity(
+    (await db.doc(`users/${uid}/books/${claim.bookId}`).get()).data(),
+  );
+  const attributes = {
+    timerId,
+    bookId: claim.bookId,
+    title: book.title,
+    currentPage: book.currentPage,
+    pageCount: book.pageCount,
+    startedAtMs: Date.parse(claim.timer.start),
+  };
+  const devices = await devicesRef(uid).get();
+  await Promise.all(devices.docs.map(async (snapshot: DocumentSnapshot) => {
+    const device = decodeDeviceRecord(snapshot.data());
+    const token = device.pushToStartToken;
+    if (token === null || device.environment === null || timerId in device.activities) return;
+    const result = await send(deps, {
+      kind: "start",
+      environment: device.environment,
+      token,
+      payload: startPayload(attributes, deps.now()),
+    });
+    if (deadToken(result)) await dropPushToStartToken(snapshot.ref, token);
+  }));
+}
+
+async function endTimer(uid: string, timerId: string, stoppedAtMs: number, deps: LiveActivityDeps): Promise<void> {
+  const devices = await devicesRef(uid).get();
+  await Promise.all(devices.docs.map(async (snapshot: DocumentSnapshot) => {
+    const device = decodeDeviceRecord(snapshot.data());
+    const activity = device.activities[timerId];
+    if (activity === undefined) return;
+    if (device.environment !== null) {
+      await endActivity(deps, device.environment, activity.updateToken, stoppedAtMs);
+    }
+    await snapshot.ref.update({[activityPath(timerId)]: FieldValue.delete()});
+  }));
+}
+
+// The sync trigger's whole decision, from the claim before and after a
+// write. stoppedAtMs is when the claim stopped showing the old timer.
+export async function syncClaimChange(
+  uid: string,
+  before: unknown,
+  after: unknown,
+  stoppedAtMs: number,
+  deps: LiveActivityDeps,
+): Promise<void> {
+  const previous = shownTimerId(before);
+  const next = shownTimerId(after);
+  if (previous === next) return;
+  if (previous !== null) await endTimer(uid, previous, stoppedAtMs, deps);
+  if (next !== null) await startTimer(uid, next, deps);
+}

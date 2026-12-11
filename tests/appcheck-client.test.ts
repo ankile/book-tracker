@@ -50,8 +50,8 @@ test('only dev builds use the App Check debug token, sourced from the environmen
 // checked for the option in its own runWith.
 // Eight on master plus catalog.search, catalog.create, catalog.ensureauthors,
 // catalog.workreaders and catalog.setwordestimate, which share one runWith
-// chain in catalog.ts.
-const CALLABLE_COUNT = 24;
+// chain in catalog.ts. liveactivity.registerdevice is the twenty-fifth.
+const CALLABLE_COUNT = 25;
 
 function callableChains(): { file: string; chain: string }[] {
   const dir = 'functions/src';
