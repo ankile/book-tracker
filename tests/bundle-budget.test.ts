@@ -89,9 +89,15 @@ test('the production JavaScript bundle stays within its transfer budget', () => 
   // plan stores, decoders, rank arithmetic, the catalog draft shared with
   // the add-book dialog, and the navigation entry. Measured 368.1 -> 387.4
   // KiB; the rest is headroom. No dependency was added.
+  // Total raised 390 -> 396 KiB for the iPhone shell bridge
+  // (docs/ios-live-activity.md): the timer mirror, registration and message
+  // decoders are 2.2 KiB compressed in chunks that load only inside the
+  // shell, and the Reading list's stop hook adds 0.4 KiB elsewhere. Master
+  // had reached 389.4 KiB (words per minute, time left in words); measured
+  // 389.4 -> 392.0 KiB, the rest is headroom. No dependency was added.
   assert.ok(
-    totalBytes <= 390 * 1024,
-    `Expected at most 390 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
+    totalBytes <= 396 * 1024,
+    `Expected at most 396 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
   );
   assert.ok(
     largestChunk.bytes <= 170 * 1024,
