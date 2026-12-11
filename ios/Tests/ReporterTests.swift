@@ -26,7 +26,9 @@ final class StubProtocol: URLProtocol {
         }
         stream.close()
         Self.bodies.append(try! JSONSerialization.jsonObject(with: data) as! [String: Any])
-        switch Self.outcomes.removeFirst() {
+        // An unscripted request fails as offline, so the test's assertions
+        // on what was sent and kept report it.
+        switch Self.outcomes.isEmpty ? .offline : Self.outcomes.removeFirst() {
         case .offline:
             client!.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
         case .status(let code):
