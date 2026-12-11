@@ -1,4 +1,3 @@
-import { consumeQuota } from "./quota";
 import { phaseTimer } from "./phaseTiming";
 import { logAppCheckPresence } from "./appCheck";
 import * as functions from "firebase-functions/v1";
@@ -18,8 +17,13 @@ import {
   connectionQuota,
   inspectThreeggle,
   timerCredential,
+  warmCredentialStore,
 } from "./timeTrackingConnections";
-import { acceptAndDeliver, processTimerQueue } from "./timeTrackingQueue";
+import {
+  acceptAndDeliver,
+  leaseReleased,
+  processTimerQueue,
+} from "./timeTrackingQueue";
 import {
   acknowledgeTimerFailure,
   acknowledgeRecoveredReading,
@@ -32,6 +36,10 @@ import { decodeConnection, decodeTimerIntent } from "./shared/timeTracking";
 import { isOperationId, wireRecord } from "./shared/time-tracking-api";
 import { getFirestore } from "firebase-admin/firestore";
 
+// Every callable here sits behind a reader's tap. gen1 ties CPU to memory:
+// 256 MB runs at 400 MHz, 1 GB at 1.4 GHz, which shortens the ~2 s cold
+// boot (mostly loading firebase-admin) and every request's CPU work. At one
+// reader's volume this stays inside the free tier.
 const callable = functions
   .region("europe-west1")
   .runWith({
@@ -39,6 +47,7 @@ const callable = functions
     maxInstances: CALLABLE_MAX_INSTANCES,
     enforceAppCheck: true,
     timeoutSeconds: 120,
+    memory: "1GB",
   });
 function input(value: unknown): Record<string, unknown> {
   if (!wireRecord(value))
@@ -65,14 +74,19 @@ function operation(value: unknown): string {
   return value;
 }
 // A reader-visible timer list starts the start/stop callables before the
-// tap, so the ~2 s instance boot and the first Firestore channel setup are
-// already paid. It reads only the caller's own user document.
+// tap, so the ~2 s instance boot and the first channel setup of both
+// Firestore databases (default and secrets) are already paid. It reads
+// only the caller's own user document and credential parent.
 async function warmUp(
   data: unknown,
   context: functions.https.CallableContext,
 ): Promise<{ warm: true } | null> {
   if (!wireRecord(data) || data.warmup !== true) return null;
-  await getFirestore().doc(`users/${requireVerifiedUid(context)}`).get();
+  const uid = requireVerifiedUid(context);
+  await Promise.all([
+    getFirestore().doc(`users/${uid}`).get(),
+    warmCredentialStore(uid),
+  ]);
   return { warm: true };
 }
 exports.inspect = callable.https.onCall(async (data: unknown, context) => {
@@ -128,21 +142,8 @@ exports.context = callable.https.onCall(async (data: unknown, context) => {
       "Threeggle is not connected.",
     );
   timing.mark("live");
-  const [quota, token] = await Promise.all([
-    consumeQuota(
-      getFirestore(),
-      `users/${uid}/functionQuotas/timeTrackingContext`,
-      60,
-      3600000,
-    ),
-    timerCredential(uid, connection),
-  ]);
-  if (!quota.granted)
-    throw new functions.https.HttpsError(
-      "resource-exhausted",
-      "Too many timer context requests. Try again later.",
-    );
-  timing.mark("quota");
+  const token = await timerCredential(uid, connection);
+  timing.mark("credential");
   if (!token)
     throw new functions.https.HttpsError(
       "failed-precondition",
@@ -179,10 +180,7 @@ exports.accept = callable.https.onCall(async (data: unknown, context) => {
       version: text(running.version, 256),
     };
   }
-  const timing = phaseTimer("timetracking.accept_timing");
   await acceptAndDeliver(uid, intent, expectedRunning);
-  timing.mark("deliver");
-  timing.log({ operationId: intent.operationId, action: intent.action });
   return { accepted: true, operationId: intent.operationId };
 });
 exports.retry = callable.https.onCall(async (data: unknown, context) => {
@@ -244,11 +242,13 @@ exports.acknowledgelegacy = callable.https.onCall(
     return { accepted: true };
   },
 );
+// timeoutSeconds covers waiting out a full 180 s lease and then one
+// delivery, including Toggl's 429 backoff on this queue path.
 exports.syncqueue = onDocumentWritten(
   {
     document: "users/{uid}/timeTrackingQueue/{operationId}",
     region: "europe-west1",
-    timeoutSeconds: 120,
+    timeoutSeconds: 540,
     maxInstances: 5,
     concurrency: 1,
     serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
@@ -272,9 +272,13 @@ exports.syncqueue = onDocumentWritten(
       claimedAt > Date.now() - 180000
     ) {
       // An accepted operation is claimed by its callable in the creating
-      // transaction. A plain read, not a claim transaction, checks whether
-      // that worker finished, so this delivery never contends with it.
-      const leased = await ref.get();
+      // transaction, and a queue worker's own claim write lands here too.
+      // Watch the row, without a claim transaction, until that worker
+      // finishes (usually about a second) or its lease runs out. A worker
+      // that died leaves an expired lease, which processTimerQueue below
+      // reclaims; if this delivery dies while waiting, Eventarc redelivers
+      // it. So the row is never acknowledged while still open.
+      const leased = await leaseReleased(ref);
       if (
         !leased.exists ||
         leased.get("resolution") ||
@@ -282,8 +286,6 @@ exports.syncqueue = onDocumentWritten(
         !["pending", "processing"].includes(leased.get("status"))
       )
         return;
-      if (leased.get("status") === "processing")
-        throw new Error("Timer operation is leased by an active worker.");
     }
     await requireLiveUser(event.params.uid);
     await processTimerQueue(event.params.uid, event.params.operationId);
@@ -323,23 +325,14 @@ exports.acknowledge = callable.https.onCall(async (data: unknown, context) => {
 exports.sweep = callable.https.onCall(async (_data: unknown, context) => {
   logAppCheckPresence("timetracking.sweep", context);
   const uid = requireVerifiedUid(context);
-  await requireLiveUser(uid);
-  if (
-    !(
-      await consumeQuota(
-        getFirestore(),
-        `users/${uid}/functionQuotas/timeTrackingSweep`,
-        30,
-        3600000,
-      )
-    ).granted
-  )
-    return { processed: 0 };
-  const rows = await getFirestore()
-    .collection(`users/${uid}/timeTrackingQueue`)
-    .where("status", "in", ["pending", "processing"])
-    .limit(60)
-    .get();
+  const [, rows] = await Promise.all([
+    requireLiveUser(uid),
+    getFirestore()
+      .collection(`users/${uid}/timeTrackingQueue`)
+      .where("status", "in", ["pending", "processing"])
+      .limit(60)
+      .get(),
+  ]);
   let processed = 0;
   for (const row of rows.docs) {
     const retryAt: unknown = row.get("retryAt"),

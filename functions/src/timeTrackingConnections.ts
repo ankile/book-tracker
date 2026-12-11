@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
-import type { Transaction } from "firebase-admin/firestore";
+import type { DocumentSnapshot, Transaction } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v1/https";
 import { assertLiveAccount } from "./callerGuards";
 import { consumeQuota } from "./quota";
@@ -32,6 +32,14 @@ export async function timerCredential(
       : await credentialRef(uid, connection.revision).get();
   const token: unknown = doc.get("apiToken");
   return typeof token === "string" && token.length > 0 ? token : null;
+}
+// The secrets database is a separate Firestore client with its own gRPC
+// channel, so warming only the default database left the first credential
+// read of a fresh instance paying the channel setup (~200 ms) inside the
+// tap. Reading the caller's credential parent opens that channel without
+// needing the connection revision or loading the token.
+export async function warmCredentialStore(uid: string): Promise<void> {
+  await secrets.doc(`timeTrackingTokens/${uid}`).get();
 }
 export async function assertConnectionIdle(
   tx: Transaction,
@@ -72,18 +80,25 @@ export async function assertConnectionIdle(
     );
   }
 }
-export async function assertCurrentConnection(
-  tx: Transaction,
-  uid: string,
+// The judgement of assertCurrentConnection on a user snapshot the caller
+// already read, so a transaction can fetch it in its single getAll.
+export function assertConnectionSnapshot(
+  user: DocumentSnapshot,
   expected: Connection,
-): Promise<void> {
-  const user = await tx.get(db.doc(`users/${uid}`));
+): void {
   assertLiveAccount(user.exists, user.get("deletedAt"));
   if (!sameConnection(effectiveConnection(user.data()), expected))
     throw new HttpsError(
       "failed-precondition",
       "The time tracking connection changed. Reload before continuing.",
     );
+}
+export async function assertCurrentConnection(
+  tx: Transaction,
+  uid: string,
+  expected: Connection,
+): Promise<void> {
+  assertConnectionSnapshot(await tx.get(db.doc(`users/${uid}`)), expected);
 }
 export async function assertLegacyDestination(
   tx: Transaction,
