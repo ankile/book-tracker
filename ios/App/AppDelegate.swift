@@ -1,3 +1,4 @@
+import ActivityKit
 import Network
 import UIKit
 import os
@@ -25,21 +26,38 @@ enum AppOrigin {
     }
 }
 
-/// Everything that must exist from launch, before any web view: a push that
-/// starts an activity launches the app in the background with no UI.
+/// What the bridge and the Stop flow work with. A push that starts an
+/// activity launches the app in the background with no UI, so these start at
+/// launch, before any web view; see `StartGate` for the one case that waits.
 @MainActor
 final class AppServices {
-    private(set) static var shared: AppServices!
+    /// Nil until the services have started.
+    private(set) static var shared: AppServices?
+    private static let pathMonitor = NWPathMonitor()
+    private static let keychain = Keychain(service: "com.ankile.booktracker")
 
     let identity: DeviceIdentity
     let reporter: Reporter
     let activities: LiveActivityController
     let inbox: StopInbox
-    private let pathMonitor = NWPathMonitor()
 
-    private init() {
-        identity = DeviceIdentity(store: Keychain(service: "com.ankile.booktracker"))
-        reporter = Reporter(
+    init(identity: DeviceIdentity, reporter: Reporter, activities: LiveActivityController, inbox: StopInbox) {
+        self.identity = identity
+        self.reporter = reporter
+        self.activities = activities
+        self.inbox = inbox
+    }
+
+    /// Whether the Keychain can be read yet; the device id is the item every
+    /// installed copy that has loaded the page holds.
+    static func keychainIsOpen() -> Bool {
+        keychain.isOpen(probing: "deviceId")
+    }
+
+    static func start() {
+        precondition(shared == nil)
+        let identity = DeviceIdentity(store: keychain)
+        let reporter = Reporter(
             endpoint: AppOrigin.reportEndpoint,
             session: .shared,
             identity: identity,
@@ -47,21 +65,15 @@ final class AppServices {
             defaults: .standard,
             backgroundTask: UIApplicationBackgroundTask()
         )
-        activities = LiveActivityController(reporter: reporter)
-        inbox = StopInbox.shared
-    }
-
-    static func launch() {
-        precondition(shared == nil)
-        let services = AppServices()
-        shared = services
-        services.activities.startObserving()
-        services.pathMonitor.pathUpdateHandler = { path in
+        let activities = LiveActivityController(system: SystemReadingActivities()) { reporter.report($0) }
+        shared = AppServices(identity: identity, reporter: reporter, activities: activities, inbox: .shared)
+        activities.startObserving()
+        pathMonitor.pathUpdateHandler = { path in
             guard path.status == .satisfied else { return }
-            Task { @MainActor in await services.reporter.flush() }
+            Task { @MainActor in await reporter.flush() }
         }
-        services.pathMonitor.start(queue: .main)
-        Task { await services.reporter.flush() }
+        pathMonitor.start(queue: .main)
+        Task { await reporter.flush() }
     }
 }
 
@@ -92,12 +104,17 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         if isUnitTestHost { return true }
-        AppServices.launch()
-        #if DEBUG
-        simulateStopTapIfAsked()
-        #endif
+        Self.gate = StartGate(keychainIsOpen: AppServices.keychainIsOpen, notifications: .default) {
+            AppServices.start()
+            #if DEBUG
+            simulateStopTapIfAsked()
+            #endif
+        }
         return true
     }
+
+    /// Set at launch, before any scene connects.
+    private(set) static var gate: StartGate!
 }
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
@@ -110,21 +127,24 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     ) {
         let window = UIWindow(windowScene: scene as! UIWindowScene)
         window.backgroundColor = .theme
-        window.rootViewController = isUnitTestHost
-            ? UIViewController()
-            : WebViewController(mode: WebViewController.Mode.fromLaunchArguments())
+        window.rootViewController = UIViewController()
         window.makeKeyAndVisible()
         self.window = window
+        if isUnitTestHost { return }
+        // The page talks to the services from its first message.
+        AppDelegate.gate.whenStarted {
+            window.rootViewController = WebViewController(mode: WebViewController.Mode.fromLaunchArguments())
+        }
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
-        if isUnitTestHost { return }
-        AppServices.shared.activities.forgetDesired()
+        // Nothing has started in the unit test host, or before the first unlock.
+        AppServices.shared?.activities.forgetDesired()
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
-        if isUnitTestHost { return }
-        Task { @MainActor in await AppServices.shared.reporter.flush() }
+        guard let services = AppServices.shared else { return }
+        Task { @MainActor in await services.reporter.flush() }
     }
 }
 
@@ -147,7 +167,7 @@ private func simulateStopTapIfAsked() {
     let seconds = Double(arguments[index + 1])!
     Task { @MainActor in
         try await Task.sleep(for: .seconds(seconds))
-        let activity = LiveActivityController.ReadingActivity.activities.first!
+        let activity = Activity<ReadingActivityAttributes>.activities.first!
         log.info("simulating a Stop tap for \(activity.attributes.timerId)")
         _ = try await StopReadingIntent(timerId: activity.attributes.timerId).perform()
     }

@@ -6,34 +6,37 @@ import Foundation
 /// and reports the new activity with no web page loaded.
 @MainActor
 final class LiveActivityController {
-    typealias ReadingActivity = Activity<ReadingActivityAttributes>
+    typealias ReadingActivity = any ReadingActivityHandle
 
-    private let reporter: Reporter
+    private let system: any ReadingActivitySystem
+    private let report: (ReportChange) -> Void
     private var desired: DesiredTimer = .unknown
     /// Activity ids in the order this process first saw them; later is newer.
     private var order: [String] = []
     private var ending = Set<String>()
     private var pushToStartToken: String?
 
-    init(reporter: Reporter) {
-        self.reporter = reporter
+    /// `report` receives every change the backend should hear about.
+    init(system: any ReadingActivitySystem, report: @escaping (ReportChange) -> Void) {
+        self.system = system
+        self.report = report
     }
 
     func startObserving() {
-        pushToStartToken = ReadingActivity.pushToStartToken?.hex
-        for activity in ReadingActivity.activities {
+        pushToStartToken = system.pushToStartToken?.hex
+        for activity in system.activities {
             observe(activity)
         }
         Task {
-            for await token in ReadingActivity.pushToStartTokenUpdates {
+            for await token in system.pushToStartTokenUpdates {
                 let hex = token.hex
                 guard hex != pushToStartToken else { continue }
                 pushToStartToken = hex
-                reporter.report(ReportChange(pushToStartToken: hex))
+                report(ReportChange(pushToStartToken: hex))
             }
         }
         Task {
-            for await activity in ReadingActivity.activityUpdates {
+            for await activity in system.activityUpdates {
                 observe(activity)
                 apply()
             }
@@ -85,7 +88,7 @@ final class LiveActivityController {
     /// Observed activities on screen, oldest first. One the system has not yet
     /// handed to `activityUpdates` is left out until it is observed.
     private func live() -> [ReadingActivity] {
-        ReadingActivity.activities
+        system.activities
             .filter { order.contains($0.id) && $0.activityState.isShowing && !ending.contains($0.id) }
             .sorted { order.firstIndex(of: $0.id)! < order.firstIndex(of: $1.id)! }
     }
@@ -115,7 +118,7 @@ final class LiveActivityController {
     private func start(_ attributes: ReadingActivityAttributes) {
         let activity: ReadingActivity
         do {
-            activity = try ReadingActivity.request(
+            activity = try system.request(
                 attributes: attributes,
                 content: ActivityContent(state: .running, staleDate: attributes.staleDate),
                 pushType: .token
@@ -153,7 +156,7 @@ final class LiveActivityController {
                 ending.remove(activity.id)
                 order.removeAll { $0 == activity.id }
                 if !live().contains(where: { $0.attributes.timerId == timerId }) {
-                    reporter.report(ReportChange(ended: [timerId]))
+                    report(ReportChange(ended: [timerId]))
                 }
                 break
             }
@@ -162,7 +165,7 @@ final class LiveActivityController {
 
     private func reportShown(_ activity: ReadingActivity, token: Data?) {
         guard isKept(activity) else { return }
-        reporter.report(ReportChange(activities: [
+        report(ReportChange(activities: [
             ReportedActivity(timerId: activity.attributes.timerId, updateToken: token?.hex),
         ]))
     }

@@ -1,4 +1,3 @@
-import UIKit
 import WebKit
 
 /// The `bookTracker` script message handler. Replies resolve the page's
@@ -6,11 +5,13 @@ import WebKit
 @MainActor
 final class BridgeHandler: NSObject, WKScriptMessageHandlerWithReply {
     private let services: AppServices
+    private let appIsInBackground: () -> Bool
     /// Called on `hello`: the current page can now receive stop events.
     private let onHello: () -> Void
 
-    init(services: AppServices, onHello: @escaping () -> Void) {
+    init(services: AppServices, appIsInBackground: @escaping () -> Bool, onHello: @escaping () -> Void) {
         self.services = services
+        self.appIsInBackground = appIsInBackground
         self.onHello = onHello
     }
 
@@ -36,7 +37,7 @@ final class BridgeHandler: NSObject, WKScriptMessageHandlerWithReply {
         replyHandler(handle(decoded), nil)
     }
 
-    private func handle(_ message: BridgeMessage) -> [String: Any] {
+    func handle(_ message: BridgeMessage) -> [String: Any] {
         switch message {
         case .hello:
             onHello()
@@ -56,7 +57,7 @@ final class BridgeHandler: NSObject, WKScriptMessageHandlerWithReply {
             // The page keeps running for a moment after the app leaves the
             // foreground. What it says then would be held, stale, for as long
             // as the app is suspended.
-            if UIApplication.shared.applicationState != .background {
+            if !appIsInBackground() {
                 services.activities.setDesired(timer)
             }
             return ["registeredUid": services.identity.registration?.uid ?? NSNull()]

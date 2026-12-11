@@ -42,7 +42,10 @@ final class WebViewController: UIViewController {
         // and lets the shell evaluate JavaScript (the stop event) only when
         // the web view is limited to those domains.
         configuration.limitsNavigationsToAppBoundDomains = true
-        let bridge = BridgeHandler(services: services) { [weak self] in
+        let bridge = BridgeHandler(
+            services: services,
+            appIsInBackground: { UIApplication.shared.applicationState == .background }
+        ) { [weak self] in
             self?.pageListening = true
         }
         configuration.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "bookTracker")
