@@ -14,7 +14,6 @@ import {
   getDoc,
   getDocFromCache,
   getDocsFromServer,
-  orderBy,
   runTransaction,
   writeBatch,
   arrayUnion,
@@ -105,11 +104,12 @@ import {
 } from './decoders.ts';
 import { ensureCatalogAuthors } from './functions.ts';
 import { snapshotDecoder } from './snapshotDecode.ts';
+import { recentReadingQuery } from './recentReadingQuery.ts';
 import {
-  readEdition,
-  WORD_ESTIMATE_REFRESH_KEY,
-  wordEstimateRefreshDue,
-  type EditionRead,
+  EditionServerReads,
+  LEGACY_WORD_ESTIMATE_REFRESH_KEY,
+  readTrackedEdition,
+  WORD_ESTIMATE_SERVER_READS_KEY,
 } from './wordEstimateReads.ts';
 import { reloadOnFirestoreAssertion } from './firestoreRecovery.ts';
 
@@ -243,12 +243,22 @@ function setSnapshotState(
 function readSnapshotState(stores: StateStores, key: string): Readable<SnapshotState | undefined> {
   return { subscribe: snapshotState(stores, key).subscribe };
 }
+// The error path of a listener with a state store. The listener is dead once
+// its error fires, so its state must stop vouching for the data it left
+// behind: /me's publish gate would otherwise stay open on frozen data.
+function listenErrorWithState(label: string, stores: StateStores, key: string) {
+  const report = listenError(label);
+  return (error: FirestoreError) => {
+    setSnapshotState(stores, key, undefined);
+    report(error);
+  };
+}
 const readingPlanStores = new Map<string, Readable<PlanSnapshot<PlanEntry[]> | undefined>>();
 // One read per edition per session; across sessions the local cache answers
-// first (wordEstimateReads.ts). Whether this session is the periodic
-// refresh is decided on its first read.
-const wordEstimateReads = new Map<string, Promise<EditionRead<EditionWordEstimate | null>>>();
-let wordEstimateRefresh: boolean | undefined;
+// first, and each edition goes to the server at most once a day
+// (wordEstimateReads.ts). The stamps are loaded on the first read.
+const wordEstimateReads = new Map<string, Promise<EditionWordEstimate | null>>();
+let wordEstimateServerReads: EditionServerReads | undefined;
 const readingPlanSettingsStores = new Map<string, Readable<ReadingPlanSettings | null | undefined>>();
 const CATALOG_AUTHORS_KEY = 'catalog';
 const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Author[] | undefined>(
@@ -265,7 +275,7 @@ const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Autho
       if (authors === null) return;
       authors.sort((a, b) => (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0));
       set(authors);
-    }, listenError('load the author catalog'), { includeMetadataChanges: true });
+    }, listenErrorWithState('load the author catalog', catalogAuthorsStateStores, CATALOG_AUTHORS_KEY), { includeMetadataChanges: true });
     return () => {
       stop();
       setSnapshotState(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY, undefined);
@@ -589,7 +599,7 @@ class Database {
         setSnapshotState(allBooksStateStores, userId, snapshot.metadata);
         const books = decode(snapshot);
         if (books !== null) set(books);
-      }, listenError('load your books'), { includeMetadataChanges: true });
+      }, listenErrorWithState('load your books', allBooksStateStores, userId), { includeMetadataChanges: true });
       return () => {
         stop();
         setSnapshotState(allBooksStateStores, userId, undefined);
@@ -649,7 +659,7 @@ class Database {
             ),
           )
           : null);
-      }, listenError('load your public profile'), { includeMetadataChanges: true });
+      }, listenErrorWithState('load your public profile', profileStateStores, userId), { includeMetadataChanges: true });
       return () => {
         stop();
         ownProfileUsernames.delete(userId);
@@ -693,53 +703,46 @@ class Database {
   // Word Counter estimates for these editions, keyed by edition id; an
   // edition without one is absent. Readers may get an edition but not list
   // the collection, so this is one read per edition: from the local cache
-  // when it has the edition, from the server on a miss and, at most once a
-  // day, from the server for every edition (wordEstimateReads.ts). The
-  // rules refuse an edition whose work is hidden or merged, which counts as
-  // unmeasured (and, never cached, is asked of the server each session).
+  // when it has the edition, from the server on a miss or once the
+  // edition's daily server read is due (wordEstimateReads.ts). The rules
+  // refuse an edition whose work is hidden or merged, which counts as
+  // unmeasured; a refusal is never stamped, so a copy cached before the
+  // refusal is never served and the server is asked again each session.
   // An edition unreachable offline is left out and asked again next time.
   static async getWordEstimates(editionIds: readonly string[]): Promise<Map<string, EditionWordEstimate>> {
-    wordEstimateRefresh ??= wordEstimateRefreshDue(localStorage.getItem(WORD_ESTIMATE_REFRESH_KEY), Date.now());
-    const refresh = wordEstimateRefresh;
+    if (wordEstimateServerReads === undefined) {
+      localStorage.removeItem(LEGACY_WORD_ESTIMATE_REFRESH_KEY);
+      wordEstimateServerReads = new EditionServerReads(localStorage.getItem(WORD_ESTIMATE_SERVER_READS_KEY));
+    }
+    const serverReads = wordEstimateServerReads;
+    const now = Date.now();
     const reads = editionIds.map((editionId) => {
       let read = wordEstimateReads.get(editionId);
       if (read === undefined) {
         const ref = doc(db, 'editions', editionId);
-        read = readEdition(refresh, {
+        read = readTrackedEdition(serverReads, editionId, now, {
           cache: () => getDocFromCache(ref),
           server: () => getDoc(ref),
           servedFromCache: (snapshot) => snapshot.metadata.fromCache,
           missingFromCache: (error) => error instanceof FirebaseError && error.code === 'unavailable',
-        }).then(
-          ({ snapshot, fromServer }) => ({
-            snapshot: snapshot.exists()
-              ? decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path))
-              : null,
-            fromServer,
-          }),
-          (error: unknown) => {
-            if (!(error instanceof FirebaseError)) throw error;
-            if (error.code === 'unavailable') {
-              wordEstimateReads.delete(editionId);
-              return { snapshot: null, fromServer: false };
-            }
-            if (error.code !== 'permission-denied') throw error;
-            return { snapshot: null, fromServer: true };
-          },
-        );
+          denied: (error) => error instanceof FirebaseError && error.code === 'permission-denied',
+          unreachable: (error) => error instanceof FirebaseError && error.code === 'unavailable',
+        }).then((outcome) => {
+          if (outcome.kind === 'unreachable') wordEstimateReads.delete(editionId);
+          if (outcome.kind !== 'read' || !outcome.snapshot.exists()) return null;
+          const { snapshot } = outcome;
+          return decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path));
+        });
         wordEstimateReads.set(editionId, read);
       }
       return read;
     });
     const results = await Promise.all(reads);
-    // The refresh is done once every edition asked for came from the
-    // server; until then each app open keeps refreshing.
-    if (refresh && results.length > 0 && results.every((result) => result.fromServer)) {
-      localStorage.setItem(WORD_ESTIMATE_REFRESH_KEY, String(Date.now()));
-    }
+    const stamps = serverReads.takeChanges(Date.now());
+    if (stamps !== null) localStorage.setItem(WORD_ESTIMATE_SERVER_READS_KEY, stamps);
     const estimates = new Map<string, EditionWordEstimate>();
     editionIds.forEach((editionId, index) => {
-      const estimate = results[index].snapshot;
+      const estimate = results[index];
       if (estimate !== null) estimates.set(editionId, estimate);
     });
     return estimates;
@@ -1421,7 +1424,7 @@ class Database {
         setSnapshotState(historyStateStores, userId, snapshot.metadata);
         const sessions = decode(snapshot);
         if (sessions !== null) set(sessions);
-      }, listenError('load reading sessions'), { includeMetadataChanges: true });
+      }, listenErrorWithState('load reading sessions', historyStateStores, userId), { includeMetadataChanges: true });
       return () => {
         stop();
         setSnapshotState(historyStateStores, userId, undefined);
@@ -1438,19 +1441,11 @@ class Database {
   // reading day. The full history is ~3.5k documents; this is a few dozen.
   // A page left open past midnight keeps a listener whose window starts a
   // day early until it re-anchors, which only adds sessions dailyBudget
-  // ignores. The query matches the existing owner+type+createdAt-descending
-  // collection-group index; the rule on updates needs only the owner
-  // filter.
+  // ignores. The query is recentReadingQuery's.
   static getRecentReadingSessions(userId: string, since: Date): Readable<BookUpdate[] | undefined> {
     const key = `${userId}:${since.getTime()}`;
     return cachedStore(recentReadingStores, key, undefined, (set) => {
-      const q = query(
-        collectionGroup(db, 'updates'),
-        where('owner', '==', doc(db, 'users', userId)),
-        where('type', '==', 'reading'),
-        where('createdAt', '>=', Timestamp.fromDate(since)),
-        orderBy('createdAt', 'desc'),
-      );
+      const q = recentReadingQuery(collectionGroup(db, 'updates'), doc(db, 'users', userId), since);
       const decode = snapshotDecoder((sessionDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
         () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
       ));
@@ -1458,7 +1453,7 @@ class Database {
         setSnapshotState(recentReadingStateStores, key, snapshot.metadata);
         const sessions = decode(snapshot);
         if (sessions !== null) set(sessions);
-      }, listenError('load recent reading sessions'), { includeMetadataChanges: true });
+      }, listenErrorWithState('load recent reading sessions', recentReadingStateStores, key), { includeMetadataChanges: true });
       return () => {
         stop();
         setSnapshotState(recentReadingStateStores, key, undefined);

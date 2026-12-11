@@ -26,6 +26,7 @@
     computeBooksByYear,
     aggregateSessionsByDay,
     buildProfilePayload,
+    profileEditPayload,
     profileInputsConfirmed,
     profilePayloadEqual,
     USERNAME_PATTERN,
@@ -48,6 +49,7 @@
     ProfileDiscovery,
     ProfileLink,
     ProfileLinkType,
+    ProfilePayload,
     ProfileRecords,
   } from '$lib/interfaces/profile.ts';
   import type { BookUpdate } from '$lib/interfaces/reading.ts';
@@ -308,14 +310,14 @@
         await Database.updateProfile({
           userId: currentUser.uid, username: chosenSlug, ...names,
           links: myProfile.links ?? [], isPublic: myProfile.public,
-          ...buildProfilePayload(books, sessionDays, profileRecords),
+          ...editPayload(myProfile, books),
         });
       } else {
         await Database.renameProfile({
           userId: currentUser.uid, oldUsername: myProfile.username, newUsername: chosenSlug,
           ...names, links: myProfile.links ?? [], isPublic: myProfile.public,
           isDiscoverable: profileDiscoverable,
-          ...buildProfilePayload(books, sessionDays, profileRecords),
+          ...editPayload(myProfile, books),
         });
       }
       profileGivenName = chosenGiven;
@@ -359,9 +361,15 @@
     }
   }
 
-  // Full-doc rewrite from the current profile plus fresh stats; overrides
-  // carry the one field an immediate-write control (visibility checkbox,
-  // handle add/remove) is changing.
+  // The stats an explicit edit of an existing profile writes: fresh from
+  // server-confirmed inputs, else the published copy (profileEditPayload).
+  function editPayload(profile: Profile, books: typeof analyticsBooks): ProfilePayload {
+    return profileEditPayload(syncInputsConfirmed, profile, () => buildProfilePayload(books, sessionDays, profileRecords));
+  }
+
+  // Full-doc rewrite from the current profile plus its stats (editPayload);
+  // overrides carry the one field an immediate-write control (visibility
+  // checkbox, handle add/remove) is changing.
   interface ProfileOverrides {
     isPublic?: boolean;
     links?: ProfileLink[];
@@ -384,7 +392,7 @@
       familyName: myProfile.familyName ?? '',
       links: myProfile.links ?? [],
       isPublic: myProfile.public,
-      ...buildProfilePayload(books, sessionDays, profileRecords),
+      ...editPayload(myProfile, books),
       ...overrides,
     });
   }
