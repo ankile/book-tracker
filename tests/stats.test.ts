@@ -8,6 +8,7 @@ import {
   buildProfilePayload,
   computeBooksByYear,
   computeStats,
+  profileEditPayload,
   profileInputsConfirmed,
   profilePayloadEqual,
   USERNAME_PATTERN,
@@ -249,4 +250,35 @@ test("the profile sync waits until every input is server-confirmed", () => {
   assert.equal(profileInputsConfirmed([cached, server, server, server]), false);
   // No snapshot yet, or the listener stopped and its data is retained.
   assert.equal(profileInputsConfirmed([server, server, undefined, server]), false);
+});
+
+test("an explicit profile edit carries the published stats until the inputs are confirmed", () => {
+  const published = {
+    ...buildProfilePayload(books.slice(0, 2), [{ day: "2025-06-01", pagesRead: 40, timeRead: 30, sessions: 1 }]),
+    // Profile fields the payload must not drag along.
+    username: "reader",
+    public: true,
+    links: [],
+  };
+  const fresh = buildProfilePayload(books);
+  let built = 0;
+  const build = () => {
+    built += 1;
+    return fresh;
+  };
+  // From a cache that may be behind: the published copy, field for field,
+  // and the possibly stale inputs are never even summarised.
+  const carried = profileEditPayload(false, published, build);
+  assert.deepEqual(carried, {
+    stats: published.stats,
+    records: published.records,
+    years: published.years,
+    days: published.days,
+  });
+  assert.equal(built, 0);
+  assert.equal(profilePayloadEqual(published, carried), true);
+  assert.equal(profilePayloadEqual(published, fresh), false, "the fixture must tell the two apart");
+  // From server-confirmed inputs: the fresh stats.
+  assert.equal(profileEditPayload(true, published, build), fresh);
+  assert.equal(built, 1);
 });

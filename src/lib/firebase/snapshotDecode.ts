@@ -30,15 +30,15 @@ export function snapshotDecoder<D extends SnapshotDocLike, T>(
     // whose only change is their pending-write flag.
     const changes = snapshot.docChanges();
     if (delivered && changes.length === 0) return null;
-    const changed = new Set<string>();
-    for (const change of changes) {
-      const path = change.doc.ref.path;
-      if (change.type === 'removed') byPath.delete(path);
-      else changed.add(path);
-    }
+    // Every changed document drops its previous object before anything is
+    // decoded: if a decode throws, that document must not be served from
+    // its pre-change value by a later snapshot that changes something else.
+    // It stays absent, so every later snapshot decodes it again and throws
+    // again until the document is fixed.
+    for (const change of changes) byPath.delete(change.doc.ref.path);
     const values = snapshot.docs.map((snapshotDoc) => {
       const path = snapshotDoc.ref.path;
-      if (!changed.has(path) && byPath.has(path)) return byPath.get(path) as T;
+      if (byPath.has(path)) return byPath.get(path) as T;
       const value = decode(snapshotDoc);
       byPath.set(path, value);
       return value;

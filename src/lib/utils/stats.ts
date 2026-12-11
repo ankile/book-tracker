@@ -225,6 +225,22 @@ export function profileInputsConfirmed(
   return states.every((state) => state !== undefined && !state.fromCache);
 }
 
+// The statistics an explicit profile edit (visibility, links, names, the
+// slug) writes alongside the field it changes. Updates rewrite the whole
+// doc, so the stats go with them: fresh ones only from server-confirmed
+// inputs, and otherwise the copy already published, unchanged. The edit
+// then lands at once without letting a cache that may be behind overwrite
+// newer public stats; the auto-sync republishes once the inputs confirm.
+export function profileEditPayload(
+  confirmed: boolean,
+  published: ProfilePayload,
+  fresh: () => ProfilePayload,
+): ProfilePayload {
+  if (confirmed) return fresh();
+  const { stats, records, years, days } = published;
+  return { stats, records, years, days };
+}
+
 export function profilePayloadEqual(
   published: unknown,
   payload: ProfilePayload,

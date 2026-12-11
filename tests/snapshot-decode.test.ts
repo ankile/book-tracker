@@ -65,3 +65,27 @@ test('only changed documents are decoded; unchanged ones keep their objects', ()
   assert.deepEqual(third?.map((value) => value.value), ['D', 'B2', 'A', 'C2']);
   assert.deepEqual(decoded, ['u/1/books/c/updates/x']);
 });
+
+test('a document whose decode failed is never served from its value before the change', () => {
+  const decode = snapshotDecoder((d: FakeDoc) => {
+    if (d.value === 'corrupt') throw new Error(`corrupt ${d.ref.path}`);
+    return { path: d.ref.path, value: d.value };
+  });
+  const a = fakeDoc('u/1/books/a', 'A');
+  const b = fakeDoc('u/1/books/b', 'B');
+  assert.deepEqual(decode(snapshot([a, b], [{ type: 'added', doc: a }, { type: 'added', doc: b }]))
+    ?.map((value) => value.value), ['A', 'B']);
+
+  const corruptB = fakeDoc('u/1/books/b', 'corrupt');
+  assert.throws(() => decode(snapshot([a, corruptB], [{ type: 'modified', doc: corruptB }])), /corrupt u\/1\/books\/b/);
+
+  // An unrelated change must not deliver the list with B's old value: the
+  // corrupt document is decoded again and fails again.
+  const c = fakeDoc('u/1/books/c', 'C');
+  assert.throws(() => decode(snapshot([a, corruptB, c], [{ type: 'added', doc: c }])), /corrupt u\/1\/books\/b/);
+
+  // Once B is fixed it decodes afresh.
+  const fixedB = fakeDoc('u/1/books/b', 'B2');
+  assert.deepEqual(decode(snapshot([a, fixedB, c], [{ type: 'modified', doc: fixedB }]))
+    ?.map((value) => value.value), ['A', 'B2', 'C']);
+});

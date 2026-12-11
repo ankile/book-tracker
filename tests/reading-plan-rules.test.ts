@@ -15,14 +15,12 @@ import {
   doc,
   getDoc,
   getDocs,
-  orderBy,
-  query,
   setDoc,
   Timestamp,
   updateDoc,
-  where,
   writeBatch,
 } from 'firebase/firestore';
+import { recentReadingQuery } from '../src/lib/firebase/recentReadingQuery.ts';
 
 let environment: RulesTestEnvironment;
 
@@ -334,7 +332,7 @@ test('the daily-minutes scenario is one owner-only document with a bounded overr
 });
 
 // /to-read's daily budget listens only to the window it can count
-// (Database.getRecentReadingSessions): owner + type equality, a createdAt
+// (Database.getRecentReadingSessions, via recentReadingQuery): owner + type equality, a createdAt
 // lower bound, newest first. That shape must clear the collection-group
 // rule on updates (which keys on owner) for the owner only, and the
 // emulator answering it at all checks the query is well formed.
@@ -352,13 +350,9 @@ test('the windowed reading-session query is the owner\'s alone', async () => {
     await setDoc(doc(seed, 'users', 'reader', 'books', 'b1', 'updates', 'old'), session(Timestamp.fromMillis(cutoff.toMillis() - 86_400_000)));
     await setDoc(doc(seed, 'users', 'reader', 'books', 'b1', 'updates', 'correction'), session(Timestamp.now(), 'update'));
   });
-  const windowed = (db: ReturnType<RulesTestContext['firestore']>, uid: string) => query(
-    collectionGroup(db, 'updates'),
-    where('owner', '==', doc(db, 'users', uid)),
-    where('type', '==', 'reading'),
-    where('createdAt', '>=', cutoff),
-    orderBy('createdAt', 'desc'),
-  );
+  // The app's own query builder, so a change to its filters is checked here.
+  const windowed = (db: ReturnType<RulesTestContext['firestore']>, uid: string) =>
+    recentReadingQuery(collectionGroup(db, 'updates'), doc(db, 'users', uid), cutoff.toDate());
   const listed = await assertSucceeds(getDocs(windowed(verified('reader'), 'reader')));
   assert.deepEqual(listed.docs.map((snapshot) => snapshot.id), ['recent']);
   await assertFails(getDocs(windowed(verified('stranger'), 'reader')));

@@ -68,12 +68,26 @@
   // Only the daily budget reads sessions here, so the page listens to the
   // reading sessions its window can count, not the full history. The
   // query is re-anchored when the reading day changes, not every tick.
+  //
+  // A re-anchored window's store starts undefined until its listener
+  // delivers. That must not send the page back to "Loading" (unmounting
+  // the queue mid-drag, losing the scroll) on the first resume of each
+  // reading day: the previous window started a day earlier and so holds
+  // every session the new one can count, and dailyBudget ignores the
+  // extra day. So once this account's sessions have loaded, only a
+  // delivered list replaces them; a different account starts over.
   const windowStart = $derived(budgetQueryStart(now).getTime());
-  let recentSessions = $state<BookUpdate[] | undefined>(undefined);
+  let heldSessions = $state<{ userId: string; sessions: BookUpdate[] } | undefined>(undefined);
+  const recentSessions = $derived(
+    heldSessions !== undefined && heldSessions.userId === userId ? heldSessions.sessions : undefined,
+  );
   $effect(() => {
     if (!userId) return;
+    const owner = userId;
     const since = new Date(windowStart);
-    return Database.getRecentReadingSessions(userId, since).subscribe((sessions) => (recentSessions = sessions));
+    return Database.getRecentReadingSessions(userId, since).subscribe((sessions) => {
+      if (sessions !== undefined) heldSessions = { userId: owner, sessions };
+    });
   });
   let historyState = $state<SnapshotState | undefined>(undefined);
   $effect(() => {
