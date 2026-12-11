@@ -82,8 +82,11 @@ export async function startTimerV2(input: {
   for (;;) {
     const { intent, delivery } = await submit("accept", expected);
     // While this tap owns the operation, the recovery pass leaves its
-    // refusal to the tap (surfaceRefusedStarts).
+    // refusal to the tap (surfaceRefusedStarts). A refusal the tap
+    // acknowledged stays owned: a pass that listed the row before the
+    // acknowledge may reach it only after this tap has moved on.
     startsInFlight.add(intent.operationId);
+    let handled = false;
     try {
       // A pending or rejected delivery has no receipt to read yet. A refusal
       // that lands later, and a receipt that cannot be read now, are surfaced
@@ -95,6 +98,7 @@ export async function startTimerV2(input: {
       // remote outcome to check: settle the refused row instead of leaving it
       // in the recovery list.
       await timerAcknowledge({ operationId: intent.operationId, remoteChecked: true });
+      handled = true;
       if (refused.current === null) {
         if (expected === null)
           throw new Error("Threeggle refused a start that matched its idle state.");
@@ -104,7 +108,7 @@ export async function startTimerV2(input: {
       if (!input.confirmSwitch(refused.current.description)) return;
       expected = { key: refused.current.key, version: refused.current.version };
     } finally {
-      startsInFlight.delete(intent.operationId);
+      if (!handled) startsInFlight.delete(intent.operationId);
     }
   }
 }

@@ -497,8 +497,7 @@ export async function refusedStart(
       if (error === receiptTimeout || (error instanceof FirebaseError && error.code === "unavailable")) return null;
       throw error;
     },
-  );
-  clearTimeout(timer);
+  ).finally(() => clearTimeout(timer));
   if (result === null) return "unknown";
   if (!result.exists() || result.get("response") === undefined) return null;
   const response = decodeTimeTrackingResponse(result.get("response"));

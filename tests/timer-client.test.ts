@@ -562,6 +562,101 @@ test('recovery does not report a refusal the tap that sent it is still handling'
   assert.deepEqual(get(errors), []);
 });
 
+test('recovery does not report a refusal while the tap is still delivering it', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  state.handlers.set('context', () => contextAnswer(null));
+  // The server has refused and recorded the start, but its answer to the
+  // tap is still on the way.
+  const answered = deferred<unknown>();
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as { intent: TimerIntent };
+    refusedRow(intent, entry('work', 'Deep work'));
+    return answered.promise.then(() => ({ accepted: true, operationId: intent.operationId }));
+  });
+  const { prompts, done } = start(threeggle, [false]);
+  await settle();
+  await recovering(settle);
+  assert.equal(callsNamed('acknowledge').length, 0, 'recovery leaves the row to the tap');
+  // The tap then reads the refusal itself, settles it and asks to switch.
+  answered.resolve(undefined);
+  await done;
+  assert.equal(callsNamed('acknowledge').length, 1);
+  assert.deepEqual(prompts, ['Deep work']);
+  assert.deepEqual(get(errors), []);
+});
+
+test('a pass that listed the tap\'s refusal before the tap settled it still leaves it alone', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  state.handlers.set('context', () => contextAnswer(null));
+  // An older missed refusal comes first in the list; its receipt read is slow.
+  const older = savedIntent('start', Date.now() - 60_000);
+  refusedRow(older, entry('work', 'Deep work'));
+  const slowRead = deferred<never>();
+  state.readOverrides.set(`users/reader/timeTrackingResults/${older.operationId}`, () => slowRead.promise);
+  // The tap's start is refused while the pass is listing.
+  const answered = deferred<unknown>();
+  let sent = 0;
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as { intent: TimerIntent };
+    sent += 1;
+    if (sent > 1) {
+      state.docs.set(`users/reader/timeTrackingResults/${intent.operationId}`, { response: started(intent.operationId) });
+      return { accepted: true, operationId: intent.operationId };
+    }
+    refusedRow(intent, entry('work', 'Deep work'));
+    return answered.promise.then(() => ({ accepted: true, operationId: intent.operationId }));
+  });
+  const { prompts, done } = start(threeggle, [true]);
+  await settle();
+  const stop = startTimerRecovery('reader');
+  await settle();
+  // The pass has listed both rows and waits on the older receipt. The tap
+  // now settles its refusal, switches, and moves on.
+  answered.resolve(undefined);
+  await done;
+  assert.deepEqual(prompts, ['Deep work']);
+  state.readOverrides.delete(`users/reader/timeTrackingResults/${older.operationId}`);
+  slowRead.reject(new FirebaseError('unavailable', 'offline'));
+  await settle();
+  stop();
+  assert.equal(callsNamed('acknowledge').length, 1, 'only the tap acknowledged its refusal');
+  assert.deepEqual(get(errors), []);
+});
+
+test('a refusal the tap could not read is left to recovery, which reports it', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  state.handlers.set('context', () => contextAnswer(null));
+  let reads = 0;
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as { intent: TimerIntent };
+    refusedRow(intent, entry('work', 'Deep work'));
+    // The tap's read finds the client offline; recovery's later read works.
+    state.readOverrides.set(`users/reader/timeTrackingResults/${intent.operationId}`, () => {
+      reads += 1;
+      state.readOverrides.delete(`users/reader/timeTrackingResults/${intent.operationId}`);
+      return Promise.reject(new FirebaseError('unavailable', 'offline'));
+    });
+    return { accepted: true, operationId: intent.operationId };
+  });
+  await start(threeggle).done;
+  assert.equal(reads, 1);
+  await recovering(settle);
+  assert.deepEqual(get(errors).map((error: { message: string }) => error.message),
+    ['Threeggle was tracking “Deep work”, so reading “Dune” did not start. Start it again to switch.']);
+});
+
 test('a recovered refusal keeps its banner when the acknowledge times out', async () => {
   state.handlers.set('sweep', () => ({ processed: 0 }));
   state.handlers.set('acknowledge', () => { throw new FirebaseError('functions/deadline-exceeded', 'deadline'); });
