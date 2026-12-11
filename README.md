@@ -289,9 +289,9 @@ staged, unstaged or untracked changes (ignored files aside), so commit the
 source and the generated artifacts first, as above. `firebase deploy` also
 uploads the gitignored Functions dotenv files in the checkout
 (`functions/.env`, `functions/.env.<project>`), so the guard reads those too
-and refuses one that sets `THREEGGLE_LOCAL_MODE` or a time-tracking endpoint
-production would reject. None is needed: the production time-tracking
-endpoint is a public URL and a code default. The guard also refuses to start
+and refuses one that sets `THREEGGLE_LOCAL_MODE` or any `THREEGGLE_API_URL`.
+None is needed: the production time-tracking endpoint is a public URL and a
+code default, changed only in a commit. The guard also refuses to start
 without `CLOUDFLARE_API_TOKEN` (a Cloudflare API token with cache-purge
 permission), which `pages:purge` needs once both sides are already live.
 

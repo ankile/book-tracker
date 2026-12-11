@@ -154,33 +154,28 @@ export function releaseTreeProblems(porcelain: string): string[] {
 // them from the checkout: `firebase deploy` uploads them whether or not git
 // knows them). None is needed: threeggleEndpoint() in
 // functions/src/threeggleTransport.ts defaults to Threeggle's production
-// endpoint. One that sets THREEGGLE_LOCAL_MODE, or a THREEGGLE_API_URL that
-// production would refuse, breaks every timer call at runtime while every
-// other check passes, so it refuses the release. Mirrors the production
-// branch of threeggleEndpoint(). A missing file (null) is fine.
+// endpoint, and that default changes only in a reviewed commit. So a file
+// that sets THREEGGLE_API_URL at all is refused, whatever it names: an
+// unreviewed endpoint would receive the reader's Threeggle token and every
+// timer write. THREEGGLE_LOCAL_MODE is refused too: production rejects it,
+// breaking every timer call while every other check passes. A missing file
+// (null) is fine.
 export function threeggleEnvProblems(envSource: string | null, name: string): string[] {
   if (envSource === null) return [];
-  const values = new Map<string, string>();
+  const keys = new Set<string>();
   for (const line of envSource.split('\n')) {
     const trimmed = line.trim();
     if (trimmed === '' || trimmed.startsWith('#')) continue;
     const separator = trimmed.indexOf('=');
     if (separator === -1) return [`${name} has a line that is not KEY=VALUE: ${trimmed}`];
-    values.set(trimmed.slice(0, separator).trim(), trimmed.slice(separator + 1).trim().replace(/^(["'])(.*)\1$/, '$2'));
+    keys.add(trimmed.slice(0, separator).trim());
   }
-  if (values.has('THREEGGLE_LOCAL_MODE')) return [`${name} sets THREEGGLE_LOCAL_MODE, which production refuses`];
-  const configured = values.get('THREEGGLE_API_URL');
-  if (configured === undefined) return [];
-  if (!URL.canParse(configured)) return [`${name} sets THREEGGLE_API_URL to a value that is not a URL: ${configured}`];
-  const url = new URL(configured);
-  if (
-    url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
-    url.pathname !== '/api/time-tracking/v1' || url.hostname === 'localhost' || url.hostname === '[::1]' ||
-    /^\d+\.\d+\.\d+\.\d+$/.test(url.hostname)
-  ) {
-    return [`${name} sets THREEGGLE_API_URL to ${configured}; production needs a public https endpoint ending in /api/time-tracking/v1`];
+  const problems: string[] = [];
+  if (keys.has('THREEGGLE_LOCAL_MODE')) problems.push(`${name} sets THREEGGLE_LOCAL_MODE, which production refuses`);
+  if (keys.has('THREEGGLE_API_URL')) {
+    problems.push(`${name} sets THREEGGLE_API_URL; production uses THREEGGLE_PRODUCTION_URL in functions/src/threeggleTransport.ts, changed only in a commit`);
   }
-  return [];
+  return problems;
 }
 
 // `npm run release` purges the edge (purge-edge.ts) only after both

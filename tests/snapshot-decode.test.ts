@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { snapshotDecoder } from '../src/lib/firebase/snapshotDecode.ts';
+import { decodeThenRecord, snapshotDecoder } from '../src/lib/firebase/snapshotDecode.ts';
 
 // A QuerySnapshot stand-in: docs in query order plus the changes since the
 // previous snapshot of the same listener.
@@ -88,4 +88,29 @@ test('a document whose decode failed is never served from its value before the c
   const fixedB = fakeDoc('u/1/books/b', 'B2');
   assert.deepEqual(decode(snapshot([a, fixedB, c], [{ type: 'modified', doc: fixedB }]))
     ?.map((value) => value.value), ['A', 'B2', 'C']);
+});
+
+test('a snapshot that changes no document after a failed decode decodes again instead of reporting unchanged', () => {
+  const decode = snapshotDecoder((d: FakeDoc) => {
+    if (d.value === 'corrupt') throw new Error(`corrupt ${d.ref.path}`);
+    return { path: d.ref.path, value: d.value };
+  });
+  const a = fakeDoc('u/1/books/a', 'A');
+  assert.ok(decode(snapshot([a], [{ type: 'added', doc: a }])));
+  const corruptA = fakeDoc('u/1/books/a', 'corrupt');
+  assert.throws(() => decode(snapshot([corruptA], [{ type: 'modified', doc: corruptA }])), /corrupt/);
+  // The cache→server confirmation of the corrupt document: "unchanged"
+  // would let the listener record a confirmed state over the old list.
+  assert.throws(() => decode(snapshot([corruptA], [])), /corrupt/);
+});
+
+test('decodeThenRecord records success after the decode and a withdrawal when it throws', () => {
+  const recorded: boolean[] = [];
+  assert.equal(decodeThenRecord(() => {
+    assert.deepEqual(recorded, [], 'nothing is recorded before the decode finishes');
+    return 'list';
+  }, (succeeded) => recorded.push(succeeded)), 'list');
+  assert.deepEqual(recorded, [true]);
+  assert.throws(() => decodeThenRecord(() => { throw new Error('bad doc'); }, (succeeded) => recorded.push(succeeded)), /bad doc/);
+  assert.deepEqual(recorded, [true, false]);
 });

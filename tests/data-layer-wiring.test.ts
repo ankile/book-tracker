@@ -67,27 +67,29 @@ test('PlanQueue stops its drag frame loop and key listener on unmount', () => {
 
 // The listeners behind /me's publish gate and /to-read's budget state. Each
 // must deliver metadata-only snapshots (or the state never reaches "server
-// confirmed"), record the state before it skips an unchanged snapshot, and
+// confirmed"), record the state only once its snapshot decodes, and
 // withdraw it when the listener stops or dies: a stopped or failed listener
 // leaves retained data that nothing confirms any more.
 test('db.ts state listeners deliver metadata changes and withdraw their state on stop and on error', () => {
   const db = source('src/lib/firebase/db.ts');
   const listeners = [
-    { name: 'authors', stores: 'catalogAuthorsStateStores', key: 'CATALOG_AUTHORS_KEY', label: 'load the author catalog', skip: 'const authors = decode(snapshot);' },
-    { name: 'books', stores: 'allBooksStateStores', key: 'userId', label: 'load your books', skip: 'const books = decode(snapshot);' },
-    { name: 'profile', stores: 'profileStateStores', key: 'userId', label: 'load your public profile', skip: 'if (delivered && snapshot.docChanges().length === 0) return;' },
-    { name: 'history', stores: 'historyStateStores', key: 'userId', label: 'load reading sessions', skip: 'const sessions = decode(snapshot);' },
-    { name: 'recent-history', stores: 'recentReadingStateStores', key: 'key', label: 'load recent reading sessions', skip: 'const sessions = decode(snapshot);' },
+    { name: 'authors', stores: 'catalogAuthorsStateStores', key: 'CATALOG_AUTHORS_KEY', label: 'load the author catalog' },
+    { name: 'books', stores: 'allBooksStateStores', key: 'userId', label: 'load your books' },
+    { name: 'profile', stores: 'profileStateStores', key: 'userId', label: 'load your public profile' },
+    { name: 'history', stores: 'historyStateStores', key: 'userId', label: 'load reading sessions' },
+    { name: 'recent-history', stores: 'recentReadingStateStores', key: 'key', label: 'load recent reading sessions' },
   ];
-  for (const { name, stores, key, label, skip } of listeners) {
+  for (const { name, stores, key, label } of listeners) {
     const start = db.indexOf(`diagnosticSnapshot('${name}',`);
     assert.ok(start > 0, name);
     const teardownStart = db.indexOf('return () => {', start);
     const callback = db.slice(start, teardownStart);
     const teardown = db.slice(teardownStart, db.indexOf('};', teardownStart));
-    const record = callback.indexOf(`setSnapshotState(${stores}, ${key}, snapshot.metadata);`);
-    assert.ok(record > 0, `${name} records its snapshot state`);
-    assert.ok(callback.indexOf(skip) > record, `${name} records the state before skipping an unchanged snapshot`);
+    // The state is recorded through recordedDecode, after the decode; the
+    // only direct record is the profile's unchanged-snapshot shortcut.
+    assert.ok(callback.includes(`recordedDecode(${stores}, ${key}, snapshot.metadata, () =>`), `${name} records its state after decoding`);
+    const direct = callback.split(`setSnapshotState(${stores}, ${key}, snapshot.metadata);`).length - 1;
+    assert.equal(direct, name === 'profile' ? 1 : 0, `${name} records no state ahead of its decode`);
     assert.ok(
       callback.includes(`}, listenErrorWithState('${label}', ${stores}, ${key}), { includeMetadataChanges: true });`),
       `${name} delivers metadata changes and withdraws its state on error`,
@@ -95,6 +97,10 @@ test('db.ts state listeners deliver metadata changes and withdraw their state on
     assert.match(teardown, /stop\(\);/, name);
     assert.ok(teardown.includes(`setSnapshotState(${stores}, ${key}, undefined);`), `${name} withdraws its state on stop`);
   }
+  const recorded = db.slice(db.indexOf('function recordedDecode<T>('));
+  assert.match(recorded.slice(0, recorded.indexOf('\n}\n')), /decodeThenRecord\(decode, \(succeeded\) => setSnapshotState\(stores, key, succeeded \? metadata : undefined\)\)/);
+  const profile = db.slice(db.indexOf("diagnosticSnapshot('profile',"));
+  assert.match(profile, /return;\n {8}\}\n(?: {8}\/\/.*\n)* {8}delivered = false;/, 'a profile snapshot that fails to decode leaves the next one to decode again');
   const onError = db.slice(db.indexOf('function listenErrorWithState('));
   const body = onError.slice(0, onError.indexOf('\n}\n'));
   assert.match(body, /return \(error: FirestoreError\) => \{\s*setSnapshotState\(stores, key, undefined\);\s*report\(error\);/);

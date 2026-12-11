@@ -36,6 +36,10 @@ export function snapshotDecoder<D extends SnapshotDocLike, T>(
     // It stays absent, so every later snapshot decodes it again and throws
     // again until the document is fixed.
     for (const change of changes) byPath.delete(change.doc.ref.path);
+    // Until this snapshot decodes, nothing stands: a snapshot that changes
+    // no document after a failed one decodes the failed document again
+    // instead of reporting the failed list as unchanged.
+    delivered = false;
     const values = snapshot.docs.map((snapshotDoc) => {
       const path = snapshotDoc.ref.path;
       if (byPath.has(path)) return byPath.get(path) as T;
@@ -46,4 +50,20 @@ export function snapshotDecoder<D extends SnapshotDocLike, T>(
     delivered = true;
     return values;
   };
+}
+
+// Runs a snapshot's decode and then records its state: the snapshot's own
+// state (succeeded = true) once it decodes, a withdrawn one (false) when
+// the decode throws. The error still propagates. A listener's state must
+// never vouch for a snapshot that could not replace the data it left
+// behind: /me's publish gate would publish stats from that data.
+export function decodeThenRecord<T>(decode: () => T, record: (succeeded: boolean) => void): T {
+  let succeeded = false;
+  try {
+    const value = decode();
+    succeeded = true;
+    return value;
+  } finally {
+    record(succeeded);
+  }
 }

@@ -214,28 +214,29 @@ test('a release ships only a clean tree: staged, unstaged and untracked changes 
   }
 });
 
-test('a shipped Functions dotenv file may omit Threeggle but never misdirect it in production', () => {
+test('a shipped Functions dotenv file may not configure Threeggle at all', () => {
   const name = 'functions/.env.project';
-  const good = 'THREEGGLE_API_URL=https://example-123.convex.site/api/time-tracking/v1\n';
   // No file, or a file without Threeggle settings: the code default applies.
   assert.deepEqual(threeggleEnvProblems(null, name), []);
-  assert.deepEqual(threeggleEnvProblems('OTHER=1\n', name), []);
-  assert.deepEqual(threeggleEnvProblems(good, name), []);
-  assert.deepEqual(threeggleEnvProblems(`# comment\n\nTHREEGGLE_API_URL="https://example-123.convex.site/api/time-tracking/v1"\n`, name), []);
-  assert.match(threeggleEnvProblems('THREEGGLE_API_URL=\n', name).join(), /functions\/\.env\.project sets THREEGGLE_API_URL to a value that is not a URL/);
-  assert.match(threeggleEnvProblems('THREEGGLE_API_URL=not a url\n', name).join(), /not a URL/);
+  assert.deepEqual(threeggleEnvProblems('# comment\n\nOTHER=1\n', name), []);
+  // Any endpoint is refused, a plausible public one included: the
+  // production endpoint changes only in a reviewed commit.
   for (const url of [
-    'http://example-123.convex.site/api/time-tracking/v1',
-    'https://example-123.convex.site',
-    'https://example-123.convex.site/api/time-tracking/v1?x=1',
-    'https://user:pw@example-123.convex.site/api/time-tracking/v1',
-    'https://localhost/api/time-tracking/v1',
-    'https://10.0.0.1/api/time-tracking/v1',
+    'https://example-123.convex.site/api/time-tracking/v1',
+    '"https://example-123.convex.site/api/time-tracking/v1"',
+    'http://127.0.0.1:3321/api/time-tracking/v1',
+    '',
   ]) {
-    assert.match(threeggleEnvProblems(`THREEGGLE_API_URL=${url}\n`, name).join(), /public https endpoint/, url);
+    assert.match(
+      threeggleEnvProblems(`OTHER=1\nTHREEGGLE_API_URL=${url}\n`, name).join(),
+      /functions\/\.env\.project sets THREEGGLE_API_URL; production uses THREEGGLE_PRODUCTION_URL/,
+      url,
+    );
   }
-  // THREEGGLE_LOCAL_MODE refuses with or without a URL beside it.
-  assert.match(threeggleEnvProblems(`${good}THREEGGLE_LOCAL_MODE=isolated\n`, name).join(), /sets THREEGGLE_LOCAL_MODE/);
+  assert.deepEqual(
+    threeggleEnvProblems(' THREEGGLE_LOCAL_MODE = isolated\nTHREEGGLE_API_URL=https://example-123.convex.site/api/time-tracking/v1\n', name).length,
+    2,
+  );
   assert.match(threeggleEnvProblems('THREEGGLE_LOCAL_MODE=isolated\n', name).join(), /sets THREEGGLE_LOCAL_MODE/);
   assert.match(threeggleEnvProblems('just text\n', name).join(), /not KEY=VALUE/);
 });
@@ -278,8 +279,8 @@ test('the release guard reads ignored Functions dotenv files and requires the pu
     assert.match(noToken.out, /CLOUDFLARE_API_TOKEN is not set/);
 
     const project = (JSON.parse(await readFile('.firebaserc', 'utf8')) as {projects: {default: string}}).projects.default;
-    // A developer's leftover project file naming the production endpoint keeps deploying.
-    await writeFile(join(dir, `functions/.env.${project}`), 'THREEGGLE_API_URL=https://example-123.convex.site/api/time-tracking/v1\n');
+    // A project file without Threeggle settings keeps deploying.
+    await writeFile(join(dir, `functions/.env.${project}`), 'OTHER=1\n');
     assert.equal(guard('token').ok, true);
     for (const name of ['functions/.env', `functions/.env.${project}`, 'functions/.env.default']) {
       await writeFile(join(dir, name), 'THREEGGLE_LOCAL_MODE=isolated\n');
@@ -288,8 +289,9 @@ test('the release guard reads ignored Functions dotenv files and requires the pu
       assert.ok(refused.out.includes(`${name} sets THREEGGLE_LOCAL_MODE`), refused.out);
       await rm(join(dir, name));
     }
-    await writeFile(join(dir, 'functions/.env'), 'THREEGGLE_API_URL=http://127.0.0.1:3321/api/time-tracking/v1\n');
-    assert.match(guard('token').out, /functions\/\.env sets THREEGGLE_API_URL .*public https endpoint/);
+    // Any endpoint override is refused, a plausible public one included.
+    await writeFile(join(dir, 'functions/.env'), 'THREEGGLE_API_URL=https://example-123.convex.site/api/time-tracking/v1\n');
+    assert.match(guard('token').out, /functions\/\.env sets THREEGGLE_API_URL; production uses THREEGGLE_PRODUCTION_URL/);
   } finally {
     await rm(dir, {recursive: true, force: true});
   }
@@ -305,5 +307,5 @@ test('Functions dotenv files stay out of git; Threeggle production is a code def
   const transport = await readFile('functions/src/threeggleTransport.ts', 'utf8');
   const url = /THREEGGLE_PRODUCTION_URL =\s*"([^"]+)"/.exec(transport)?.[1];
   assert.ok(url !== undefined, 'threeggleTransport.ts names the production endpoint');
-  assert.deepEqual(threeggleEnvProblems(`THREEGGLE_API_URL=${url}\n`, 'default'), []);
+  assert.match(url, /^https:\/\/[a-z0-9-]+\.convex\.site\/api\/time-tracking\/v1$/);
 });

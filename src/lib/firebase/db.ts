@@ -103,7 +103,7 @@ import {
   type UserDocument,
 } from './decoders.ts';
 import { ensureCatalogAuthors } from './functions.ts';
-import { snapshotDecoder } from './snapshotDecode.ts';
+import { decodeThenRecord, snapshotDecoder } from './snapshotDecode.ts';
 import { recentReadingQuery } from './recentReadingQuery.ts';
 import {
   EditionServerReads,
@@ -241,6 +241,16 @@ function setSnapshotState(
 function readSnapshotState(stores: StateStores, key: string): Readable<SnapshotState | undefined> {
   return { subscribe: snapshotState(stores, key).subscribe };
 }
+// A snapshot's state is recorded once it decodes and withdrawn when the
+// decode throws (snapshotDecode.ts).
+function recordedDecode<T>(
+  stores: StateStores,
+  key: string,
+  metadata: { fromCache: boolean; hasPendingWrites: boolean },
+  decode: () => T,
+): T {
+  return decodeThenRecord(decode, (succeeded) => setSnapshotState(stores, key, succeeded ? metadata : undefined));
+}
 // The error path of a listener with a state store. The listener is dead once
 // its error fires, so its state must stop vouching for the data it left
 // behind: /me's publish gate would otherwise stay open on frozen data.
@@ -268,8 +278,7 @@ const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Autho
     // Metadata changes are delivered so /me can tell when the catalog is
     // server-confirmed; such a snapshot updates only the state.
     const stop = diagnosticSnapshot('authors', query(collection(db, 'catalogAuthors')), (snapshot) => {
-      setSnapshotState(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY, snapshot.metadata);
-      const authors = decode(snapshot);
+      const authors = recordedDecode(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY, snapshot.metadata, () => decode(snapshot));
       if (authors === null) return;
       authors.sort((a, b) => (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0));
       set(authors);
@@ -594,8 +603,7 @@ class Database {
       ));
 
       const stop = diagnosticSnapshot('books', q, (snapshot) => {
-        setSnapshotState(allBooksStateStores, userId, snapshot.metadata);
-        const books = decode(snapshot);
+        const books = recordedDecode(allBooksStateStores, userId, snapshot.metadata, () => decode(snapshot));
         if (books !== null) set(books);
       }, listenErrorWithState('load your books', allBooksStateStores, userId), { includeMetadataChanges: true });
       return () => {
@@ -643,12 +651,15 @@ class Database {
         if (!snapshot.metadata.fromCache) {
           ownProfileUsernames.set(userId, new Set(snapshot.docs.map((d) => d.id)));
         }
-        setSnapshotState(profileStateStores, userId, snapshot.metadata);
-        if (delivered && snapshot.docChanges().length === 0) return;
-        delivered = true;
+        if (delivered && snapshot.docChanges().length === 0) {
+          setSnapshotState(profileStateStores, userId, snapshot.metadata);
+          return;
+        }
+        // Until this snapshot decodes, the next one decodes again.
+        delivered = false;
         // updatedAt is a serverTimestamp(); the optimistic local snapshot
         // would otherwise carry null until the server acknowledges.
-        set(profileDoc
+        const profile = recordedDecode(profileStateStores, userId, snapshot.metadata, () => (profileDoc
           ? decodeStored(
             () => decodeProfile(
               profileDoc.id,
@@ -656,7 +667,9 @@ class Database {
               profileDoc.ref.path,
             ),
           )
-          : null);
+          : null));
+        delivered = true;
+        set(profile);
       }, listenErrorWithState('load your public profile', profileStateStores, userId), { includeMetadataChanges: true });
       return () => {
         stop();
@@ -1419,8 +1432,7 @@ class Database {
       // acknowledgement changes no document, but the state reports it. Such
       // a snapshot leaves the session list (and its identity) alone.
       const stop = diagnosticSnapshot('history', q, (snapshot) => {
-        setSnapshotState(historyStateStores, userId, snapshot.metadata);
-        const sessions = decode(snapshot);
+        const sessions = recordedDecode(historyStateStores, userId, snapshot.metadata, () => decode(snapshot));
         if (sessions !== null) set(sessions);
       }, listenErrorWithState('load reading sessions', historyStateStores, userId), { includeMetadataChanges: true });
       return () => {
@@ -1448,8 +1460,7 @@ class Database {
         () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
       ));
       const stop = diagnosticSnapshot('recent-history', q, (snapshot) => {
-        setSnapshotState(recentReadingStateStores, key, snapshot.metadata);
-        const sessions = decode(snapshot);
+        const sessions = recordedDecode(recentReadingStateStores, key, snapshot.metadata, () => decode(snapshot));
         if (sessions !== null) set(sessions);
       }, listenErrorWithState('load recent reading sessions', recentReadingStateStores, key), { includeMetadataChanges: true });
       return () => {
