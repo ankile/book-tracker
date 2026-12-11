@@ -203,6 +203,24 @@ test('migration docs mark one-time rollouts complete and prescribe idempotency',
   ]);
 });
 
+// The 66e0232 bundle's decodeTimerControls requires timerWriteVersion, and a
+// device keeps that bundle after the deploy until it navigates, so deleting
+// the field is gated on every device having loaded the new release.
+test('the timerWriteVersion retirement waits for every device, not the deploy', async () => {
+  const migrations = await readFile(migrationsUrl, 'utf8');
+  const row = migrations.split('\n').find((line) => line.startsWith('| `migrate-retire-timer-write-version.ts`'));
+  assert.ok(row);
+  assert.match(row, /only after every device has loaded the release/);
+  assert.match(row, /a deploy alone is not enough/);
+  const script = await readFile(new URL('../scripts/migrations/migrate-retire-timer-write-version.ts', import.meta.url), 'utf8');
+  const header = script.slice(0, script.indexOf('\nimport '));
+  assert.match(header, /Run it only after every device has loaded the release/);
+  assert.doesNotMatch(header, /any time/i);
+  const runbook = await readFile(new URL('../docs/time-tracking-release.md', import.meta.url), 'utf8');
+  assert.match(runbook, /only after every device has loaded the release that stopped reading it/);
+  assert.match(runbook, /never a set that drops it/);
+});
+
 test('README lists every package script', async () => {
   const [readme, rootPackage, functionsPackage] = await Promise.all([
     readFile(readmeUrl, 'utf8'),
@@ -258,7 +276,7 @@ test('the release script guards, sets App Check, deploys both sides, activates t
   assert.equal(
     scripts.release,
     'npm run release:guard && npm run release:appcheck && npm run pages:deploy && npm run deploy:backend && ' +
-      'npm run pages:activate && npm run release:verify',
+      'npm run release:indexes && npm run pages:activate && npm run release:verify',
   );
   assert.equal(scripts['release:appcheck'], 'node release-appcheck.ts');
   assert.equal(scripts['pages:deploy'], 'npm run release:guard && npm run test:artifacts && npm run pages:assemble && npm run pages:upload');

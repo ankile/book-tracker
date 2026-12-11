@@ -1,8 +1,13 @@
 import {
   decodeTimerIntent,
+  decodeTimerStartClock,
   decodeTimerV2,
 } from "../../../shared/timeTracking.ts";
-import type { TimerIntent, TimerV2 } from "../../../shared/timeTracking.ts";
+import type {
+  TimerIntent,
+  TimerStartClock,
+  TimerV2,
+} from "../../../shared/timeTracking.ts";
 import { wireRecord } from "../../../shared/time-tracking-api.ts";
 
 export type OutboxRecord = {
@@ -10,6 +15,9 @@ export type OutboxRecord = {
   id: string;
   intent: TimerIntent;
   timer: TimerV2 | null;
+  // The stopped timer's start clock as the book held it at the tap; absent
+  // from records saved before it existed.
+  startClock: TimerStartClock | null;
   method: "batch" | "accept" | "clear" | "replace";
   expectedRunning: { key: string; version: string } | null;
   sourceId: string | null;
@@ -106,11 +114,19 @@ function decoded(value: unknown): OutboxRecord {
       version: value.expectedRunning.version,
     };
   }
+  const timer = value.timer === null ? null : decodeTimerV2(value.timer);
+  const startClock =
+    value.startClock === undefined
+      ? null
+      : decodeTimerStartClock(value.startClock, timer);
+  if (startClock === null && value.startClock !== undefined && value.startClock !== null)
+    throw new TypeError("Outbox start clock is not its timer's.");
   return {
     uid: value.uid,
     id: value.id,
     intent,
-    timer: value.timer === null ? null : decodeTimerV2(value.timer),
+    timer,
+    startClock,
     method: value.method,
     expectedRunning,
     sourceId: value.sourceId,

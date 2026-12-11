@@ -263,7 +263,7 @@ export async function retryAsNewExport(
       );
     // A reviewed interval is the reader's statement of when they read, not
     // a device stamp, so no clock offset applies to it.
-    const successor: QueueV2 = initialQueue(intent, Date.now(), null, null);
+    const successor: QueueV2 = initialQueue(intent, Date.now());
     if (correctedProjectId !== undefined) {
       if (intent.connection.provider !== "threeggle" || intent.end === null)
         throw new HttpsError(

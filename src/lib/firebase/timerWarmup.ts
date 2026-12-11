@@ -1,5 +1,5 @@
 import { timerAccept, timerContext } from './functions.ts';
-import { rememberClockOffset } from './timerClock.ts';
+import { clockProbe, clockRequest, knownClockOffset, rememberClockSample } from './timerClock.ts';
 
 // A cold timer callable adds about two seconds to a tap. Warming the
 // callables while the reading list is visible moves that boot ahead of the
@@ -59,8 +59,12 @@ export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): 
     acceptWarmedAt = now;
     // The warm-up also measures this device's clock for offline stops
     // (timerClock.ts).
-    acceptWarming = timerAccept({ warmup: true, sentAt: Date.now() }).then(
-      (reply) => rememberClockOffset(reply.data),
+    const probe = clockProbe();
+    acceptWarming = timerAccept({
+      warmup: true,
+      ...clockRequest(probe, knownClockOffset()),
+    }).then(
+      (reply) => rememberClockSample(reply.data, probe),
       () => {},
     );
   }

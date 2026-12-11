@@ -22,8 +22,11 @@ import {
 } from "./functions.ts";
 import { acceptWarmupSettled } from "./timerWarmup.ts";
 import {
+  clockProbe,
+  clockRequest,
+  installId,
   knownClockOffset,
-  rememberClockOffset,
+  rememberClockSample,
   serverNow,
 } from "./timerClock.ts";
 import {
@@ -36,6 +39,8 @@ import type { OutboxRecord } from "./timerOutbox.ts";
 import {
   claimV2,
   decodeTimerControls,
+  deviceOffset,
+  stopClockFields,
   decodeTimerIntent,
   idleV2,
   initialQueue,
@@ -45,8 +50,10 @@ import {
 } from "../../../shared/timeTracking.ts";
 import type {
   Connection,
+  StopClock,
   TimerControls,
   TimerIntent,
+  TimerStartClock,
   TimerV2,
   TimerInterval,
 } from "../../../shared/timeTracking.ts";
@@ -152,12 +159,12 @@ function commitLocal(row: OutboxRecord): Promise<void> {
   const batch = writeBatch(db),
     now = Date.now(),
     // The batch may reach the server long after this commit, so the server
-    // cannot measure this device's clock from it; it carries the offset the
-    // server measured last (timerClock.ts), or none.
-    offset = knownClockOffset();
+    // cannot measure this device's clock from it; it carries this device's
+    // offset as last measured (timerClock.ts), or none.
+    live = knownClockOffset(),
+    install = installId();
+  let stopClock: StopClock | null = null;
   if (intent.action === "start") {
-    // Another device may stop this timer: the start keeps the offset of the
-    // clock that stamped it.
     const timer: TimerV2 = {
       version: 2,
       timerId: intent.timerId,
@@ -169,14 +176,25 @@ function commitLocal(row: OutboxRecord): Promise<void> {
       remote: null,
       queueId: null,
       errorCode: null,
-      ...(offset === null ? {} : { startClockOffset: offset }),
     };
-    batch.update(book, { activeTimer: timer });
+    // Another device may stop this timer: the book keeps the offset of the
+    // clock that stamped the start, beside the timer (TimerStartClock).
+    const startClock: TimerStartClock | null =
+      live === null
+        ? null
+        : { timerId: intent.timerId, startClockOffset: live, installId: install };
+    batch.update(book, { activeTimer: timer, activeTimerClock: startClock });
     batch.set(claim, claimV2(intent.bookId, timer));
   } else {
     const timer = row.timer;
     if (!timer)
       throw new Error("A stop operation must preserve the timer it stopped.");
+    // The end is this device's tap; the start the starting device's.
+    if (intent.action === "stop")
+      stopClock = {
+        clockOffset: deviceOffset(row.startClock, live, install),
+        startClockOffset: row.startClock?.startClockOffset ?? null,
+      };
     if (timer.remote !== null && intent.action === "stop") {
       const stopping: TimerV2 = {
         ...timer,
@@ -188,7 +206,7 @@ function commitLocal(row: OutboxRecord): Promise<void> {
       batch.update(book, { activeTimer: stopping });
       batch.set(claim, claimV2(intent.bookId, stopping));
     } else {
-      batch.update(book, { activeTimer: null });
+      batch.update(book, { activeTimer: null, activeTimerClock: null });
       batch.set(
         claim,
         idleV2(intent.bookId, { ...timer, operationId: intent.operationId }),
@@ -197,19 +215,16 @@ function commitLocal(row: OutboxRecord): Promise<void> {
     if (intent.action === "stop" && intent.connection.provider !== "none")
       batch.set(
         doc(db, "users", row.uid, "timeTrackingQueue", intent.operationId),
-        initialQueue(
-          intent,
-          Date.parse(intent.end ?? intent.start),
-          offset,
-          timer.startClockOffset ?? null,
-        ),
+        initialQueue(intent, Date.parse(intent.end ?? intent.start)),
       );
   }
   // Store the full canonical intent: an acknowledgement cannot authorize a
-  // second body that happens to reuse the same ID.
+  // second body that happens to reuse the same ID. A stop's clocks go here,
+  // where the worker reads them, never on the queue row (shared/timeTracking.ts).
   batch.set(doc(db, "users", row.uid, "timerOperations", intent.operationId), {
     ...operationAck(intent, now),
     intent,
+    ...(stopClock === null ? {} : stopClockFields(stopClock)),
   });
   return batch.commit();
 }
@@ -220,14 +235,21 @@ async function sendRow(row: OutboxRecord): Promise<void> {
     // A call sent while the warm-up is in flight would boot a second
     // instance; the warm one answers sooner.
     await acceptWarmupSettled();
-    // sentAt lets the server correct this device's times by its clock
-    // offset, measured now, even on a replay hours after the tap.
+    // The clock fields let the server correct this device's times by its
+    // clock offset, as it stands now, even on a replay hours after the tap.
+    const probe = clockProbe();
+    const live = knownClockOffset();
     const reply = await timerAccept({
       intent: row.intent,
       expectedRunning: row.expectedRunning,
-      sentAt: Date.now(),
+      ...clockRequest(
+        probe,
+        row.intent.action === "start"
+          ? live
+          : deviceOffset(row.startClock, live, installId()),
+      ),
     });
-    rememberClockOffset(reply.data);
+    rememberClockSample(reply.data, probe);
     return;
   }
   if (row.method === "clear") {
@@ -614,12 +636,14 @@ export function pendingOperation(
   method: OutboxRecord["method"],
   timer: TimerV2 | null = null,
   expectedRunning: OutboxRecord["expectedRunning"] = null,
+  startClock: TimerStartClock | null = null,
 ): OutboxRecord {
   return {
     uid,
     id: intent.operationId,
     intent,
     timer,
+    startClock,
     method,
     expectedRunning,
     sourceId: null,

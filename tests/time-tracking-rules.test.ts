@@ -8,7 +8,8 @@ import {
   assertSucceeds,
 } from "@firebase/rules-unit-testing";
 import type { RulesTestEnvironment } from "@firebase/rules-unit-testing";
-import { doc, setDoc, updateDoc, getDoc, deleteDoc, writeBatch, Timestamp } from "firebase/firestore";
+import { FirebaseError } from "firebase/app";
+import { doc, setDoc, updateDoc, getDoc, deleteDoc, writeBatch, Timestamp, serverTimestamp } from "firebase/firestore";
 import {
   claimV2,
   idleV2,
@@ -59,6 +60,8 @@ const client = () =>
 async function seed(
   config: Connection = connection,
   active: TimerV2 | null = null,
+  // The running timer's activeTimerClock; undefined writes none.
+  startClock?: unknown,
 ) {
   await env.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
@@ -76,6 +79,7 @@ async function seed(
       finished: false,
       pagesRead: 20,
       timeRead: 60,
+      ...(startClock === undefined ? {} : { activeTimerClock: startClock }),
     });
     await setDoc(
       doc(db, "users", uid, "timerLifecycle", "current"),
@@ -92,10 +96,15 @@ function startBatch(
   intent: TimerIntent,
   omitAck = false,
   timer: Record<string, unknown> = localTimer(intent),
+  // undefined: an older client's start, which writes no activeTimerClock.
+  clock?: unknown,
 ) {
   const db = client(),
     batch = writeBatch(db);
-  batch.update(doc(db, "users", uid, "books", "book"), { activeTimer: timer });
+  batch.update(doc(db, "users", uid, "books", "book"), {
+    activeTimer: timer,
+    ...(clock === undefined ? {} : { activeTimerClock: clock }),
+  });
   batch.set(
     doc(db, "users", uid, "timerLifecycle", "current"),
     claimV2("book", timer as TimerV2),
@@ -114,9 +123,13 @@ function stopBatch(
     omitAck?: boolean;
     forgeIntent?: boolean;
     clear?: boolean;
-    // undefined: an older client's row, without the key.
+    // On the acknowledgement; undefined: an older client's, without the key.
     clockOffset?: unknown;
     startClockOffset?: unknown;
+    // Extra keys on the queue row.
+    rowExtra?: Record<string, unknown>;
+    // The book's activeTimerClock after the stop; undefined leaves it.
+    bookClock?: unknown;
   } = {},
 ) {
   const intent: TimerIntent = {
@@ -148,7 +161,12 @@ function stopBatch(
       claimV2("book", stopping),
     );
   } else {
-    batch.update(doc(db, "users", uid, "books", "book"), { activeTimer: null });
+    batch.update(doc(db, "users", uid, "books", "book"), {
+      activeTimer: null,
+      ...(options.bookClock === undefined
+        ? {}
+        : { activeTimerClock: options.bookClock }),
+    });
     batch.set(
       doc(db, "users", uid, "timerLifecycle", "current"),
       idleV2("book", { ...timer, operationId: intent.operationId }),
@@ -157,6 +175,10 @@ function stopBatch(
   if (!options.omitAck)
     batch.set(doc(db, "users", uid, "timerOperations", intent.operationId), {
       ...operationAck(intent, Date.now()),
+      ...("clockOffset" in options ? { clockOffset: options.clockOffset } : {}),
+      ...("startClockOffset" in options
+        ? { startClockOffset: options.startClockOffset }
+        : {}),
       intent,
     });
   if (
@@ -165,19 +187,15 @@ function stopBatch(
     !options.clear
   )
   {
-    const row: Record<string, unknown> = initialQueue(
-      options.forgeIntent
-        ? { ...intent, description: "forged activity" }
-        : intent,
-      Date.now(),
-      null,
-      null,
-    );
-    if ("clockOffset" in options) row.clockOffset = options.clockOffset;
-    else delete row.clockOffset;
-    if ("startClockOffset" in options)
-      row.startClockOffset = options.startClockOffset;
-    else delete row.startClockOffset;
+    const row: Record<string, unknown> = {
+      ...initialQueue(
+        options.forgeIntent
+          ? { ...intent, description: "forged activity" }
+          : intent,
+        Date.now(),
+      ),
+      ...options.rowExtra,
+    };
     batch.set(
       doc(db, "users", uid, "timeTrackingQueue", intent.operationId),
       row,
@@ -198,6 +216,78 @@ beforeEach(async () => {
   await env.clearFirestore();
 });
 
+// Firestore evaluates at most 1000 expressions per request, and a timer
+// batch (book, lifecycle claim, acknowledgement, queue row, plus the
+// controls and user reads behind them) runs close to it. A ruleset that
+// quietly crosses the line denies real timer operations with an opaque
+// error. This measures the headroom: it loads copies of the rules with K
+// trivial conjuncts injected into the books update rule, which every timer
+// batch evaluates exactly once, and finds the largest K under which each
+// heaviest honest batch still passes: a measured Threeggle local start, its
+// offline stop with both clocks, and a remote stop. The floor is the budget
+// a rules change may not spend without first shrinking the timer path.
+const BUDGET_HEADROOM_FLOOR = 4;
+const BUDGET_HEADROOM_PROBE_MAX = 40;
+type TimerBatches = { localStart: boolean; localStop: boolean; remoteStop: boolean };
+async function timerBatchesPassWith(rules: string, projectId: string): Promise<TimerBatches> {
+  const outer = env;
+  env = await initializeTestEnvironment({ projectId, firestore: { rules } });
+  const passes = async (commit: () => Promise<unknown>): Promise<boolean> => {
+    try {
+      await commit();
+      return true;
+    } catch (error) {
+      if (error instanceof FirebaseError && error.code === "permission-denied") return false;
+      throw error;
+    }
+  };
+  try {
+    await seed();
+    const intent = makeIntent();
+    const clock = { timerId: intent.timerId, startClockOffset: -30_000, installId: randomUUID() };
+    const localStart = await passes(() => startBatch(intent, false, localTimer(intent), clock));
+    await seed(connection, localTimer(intent), clock);
+    const localStop = await passes(
+      stopBatch(localTimer(intent), { clockOffset: 60_000, startClockOffset: -30_000, bookClock: null }).commit,
+    );
+    const remote: TimerV2 = {
+      ...localTimer(makeIntent()),
+      state: "remote",
+      remote: { provider: "threeggle", entryKey: "timer:key" },
+    };
+    await seed(connection, remote);
+    const remoteStop = await passes(stopBatch(remote).commit);
+    return { localStart, localStop, remoteStop };
+  } finally {
+    await env.cleanup();
+    env = outer;
+  }
+}
+test("the timer batches keep headroom under the Rules expression budget", async (t) => {
+  const source = await readFile("firestore.rules", "utf8");
+  const anchor = "                    && validBookTimerTransition(userId, bookId)\n";
+  assert.equal(source.split(anchor).length, 2, "books update rule anchor moved");
+  const baseline = await timerBatchesPassWith(source, "book-tracker-timer-budget-0");
+  assert.deepEqual(baseline, { localStart: true, localStop: true, remoteStop: true });
+  const headroom: Record<keyof TimerBatches, number> = { localStart: 0, localStop: 0, remoteStop: 0 };
+  for (let k = 1; k <= BUDGET_HEADROOM_PROBE_MAX; k += 1) {
+    const padded = source.replace(
+      anchor,
+      `                    && validBookTimerTransition(userId, bookId)${" && true".repeat(k)}\n`,
+    );
+    const result = await timerBatchesPassWith(padded, `book-tracker-timer-budget-${k}`);
+    for (const batch of ["localStart", "localStop", "remoteStop"] as const) {
+      if (result[batch] && headroom[batch] === k - 1) headroom[batch] = k;
+    }
+    if (!result.localStart && !result.localStop && !result.remoteStop) break;
+  }
+  t.diagnostic(
+    `book-update conjuncts tolerated: local start ${headroom.localStart}, local stop ${headroom.localStop}, remote stop ${headroom.remoteStop} (floor ${BUDGET_HEADROOM_FLOOR})`,
+  );
+  for (const [batch, value] of Object.entries(headroom)) {
+    assert.ok(value >= BUDGET_HEADROOM_FLOOR, `only ${value} conjuncts of headroom left on the ${batch} batch`);
+  }
+});
 test("v2 local start and completed export fit the Rules budgets with immutable acceptance", async () => {
   await seed();
   const intent = makeIntent();
@@ -250,61 +340,129 @@ test("each None start, stop and explicit clear has an immutable acknowledgement"
   await assertSucceeds(startBatch(next));
   await assertSucceeds(stopBatch(localTimer(next), { clear: true }).commit());
 });
-test("an offline stop may carry the device's measured clock offset, as an integer or null", async () => {
-  for (const clockOffset of [7_200_000, -30_000, null, undefined]) {
+// Released clients (66e0232) decode a queue row and a timer with exact key
+// lists, so a stop's clocks go on its acknowledgement and a start's beside
+// the timer on the book (activeTimerClock), never on either.
+test("an offline stop's acknowledgement may carry its clock offsets as integers, never its queue row", async () => {
+  for (const clockOffset of [7_200_000, -30_000, undefined]) {
+    for (const startClockOffset of [-3_600_000, undefined]) {
+      await seed();
+      const intent = makeIntent();
+      await assertSucceeds(startBatch(intent));
+      const options = {
+        ...(clockOffset === undefined ? {} : { clockOffset }),
+        ...(startClockOffset === undefined ? {} : { startClockOffset }),
+      };
+      await assertSucceeds(stopBatch(localTimer(intent), options).commit());
+    }
+  }
+  for (const bad of [null, "7200000", 1.5, { offset: 1 }]) {
+    for (const key of ["clockOffset", "startClockOffset"]) {
+      await seed();
+      const intent = makeIntent();
+      await assertSucceeds(startBatch(intent));
+      await assertFails(
+        stopBatch(localTimer(intent), { [key]: bad }).commit(),
+      );
+    }
+  }
+  for (const key of ["clockOffset", "startClockOffset"]) {
     await seed();
     const intent = makeIntent();
     await assertSucceeds(startBatch(intent));
-    const options = clockOffset === undefined ? {} : { clockOffset };
-    await assertSucceeds(stopBatch(localTimer(intent), options).commit());
+    await assertFails(
+      stopBatch(localTimer(intent), { rowExtra: { [key]: 60_000 } }).commit(),
+    );
   }
-  for (const clockOffset of ["7200000", 1.5, { offset: 1 }]) {
-    await seed();
-    const intent = makeIntent();
-    await assertSucceeds(startBatch(intent));
-    await assertFails(stopBatch(localTimer(intent), { clockOffset }).commit());
-  }
+  // Only a stop's acknowledgement carries clocks.
+  const config: Connection = { provider: "none", revision: "none-revision" };
+  await seed(config);
+  const intent = makeIntent(config);
+  await assertSucceeds(startBatch(intent));
+  await assertFails(
+    stopBatch(localTimer(intent), { clear: true, clockOffset: 60_000 }).commit(),
+  );
+  await assertSucceeds(stopBatch(localTimer(intent), { clear: true }).commit());
 });
-test("a local start may carry its device's measured clock offset as an integer, and its stop row that offset", async () => {
+test("a local start keeps its clock beside the timer on the book, and its stop clears it", async () => {
+  const install = randomUUID();
   for (const startClockOffset of [7_200_000, -30_000]) {
     await seed();
     const intent = makeIntent();
-    const timer: TimerV2 = { ...localTimer(intent), startClockOffset };
-    await assertSucceeds(startBatch(intent, false, timer));
+    const clock = { timerId: intent.timerId, startClockOffset, installId: install };
+    await assertSucceeds(startBatch(intent, false, localTimer(intent), clock));
+    const book = await getDoc(doc(client(), "users", uid, "books", "book"));
+    assert.deepEqual(book.get("activeTimerClock"), clock);
     await assertSucceeds(
-      stopBatch(timer, { clockOffset: 60_000, startClockOffset }).commit(),
+      stopBatch(localTimer(intent), {
+        clockOffset: 60_000,
+        startClockOffset,
+        bookClock: null,
+      }).commit(),
     );
   }
-  for (const startClockOffset of [null, "7200000", 1.5, { offset: 1 }]) {
+  // A start without a measurement writes null; an older client none.
+  for (const clock of [null, undefined]) {
     await seed();
     const intent = makeIntent();
+    await assertSucceeds(startBatch(intent, false, localTimer(intent), clock));
+  }
+  const intent = makeIntent();
+  const good = { timerId: intent.timerId, startClockOffset: 1, installId: install };
+  for (const clock of [
+    { ...good, timerId: randomUUID() },
+    { ...good, startClockOffset: 1.5 },
+    { ...good, startClockOffset: "1" },
+    { ...good, installId: "device" },
+    { ...good, extra: 1 },
+    { timerId: good.timerId, startClockOffset: 1 },
+  ]) {
+    await seed();
+    await assertFails(startBatch(intent, false, localTimer(intent), clock));
+  }
+  await seed();
+  await assertSucceeds(startBatch(intent, false, localTimer(intent), good));
+  // The timer map stays exactly the released shape.
+  for (const extra of [{ startClockOffset: 1 }, { clockOffset: 1 }]) {
+    await seed();
     await assertFails(
-      startBatch(intent, false, { ...localTimer(intent), startClockOffset }),
+      startBatch(intent, false, { ...localTimer(intent), ...extra }),
     );
   }
   await seed();
-  const intent = makeIntent();
-  await assertFails(
-    startBatch(intent, false, { ...localTimer(intent), clockOffset: 1 }),
-  );
   await assertFails(
     startBatch(intent, false, { ...localTimer(intent), state: "remote" }),
   );
-  for (const startClockOffset of [null, undefined]) {
-    await seed();
-    const next = makeIntent();
-    await assertSucceeds(startBatch(next));
-    const options = startClockOffset === undefined ? {} : { startClockOffset };
-    await assertSucceeds(stopBatch(localTimer(next), options).commit());
-  }
-  for (const startClockOffset of ["7200000", 1.5]) {
-    await seed();
-    const next = makeIntent();
-    await assertSucceeds(startBatch(next));
-    await assertFails(
-      stopBatch(localTimer(next), { startClockOffset }).commit(),
-    );
-  }
+  // A clock is set only with the start it belongs to, never on a running
+  // timer afterwards, and never by a book create.
+  await seed();
+  const running = makeIntent();
+  await assertSucceeds(startBatch(running));
+  await assertFails(
+    updateDoc(doc(client(), "users", uid, "books", "book"), {
+      activeTimerClock: { ...good, timerId: running.timerId },
+    }),
+  );
+  const created = {
+    title: "Other",
+    activeTimer: null,
+    currentPage: 0,
+    currentPageUpdateId: null,
+    lastReadAt: null,
+    pageCount: 10,
+    finished: false,
+    updatedAt: serverTimestamp(),
+    createdAt: serverTimestamp(),
+  };
+  await assertFails(
+    setDoc(doc(client(), "users", uid, "books", "other"), {
+      ...created,
+      activeTimerClock: good,
+    }),
+  );
+  await assertSucceeds(
+    setDoc(doc(client(), "users", uid, "books", "other"), created),
+  );
 });
 test("Rules reject missing acknowledgements, missing queue, and a fabricated export body", async () => {
   await seed();

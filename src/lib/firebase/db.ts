@@ -42,22 +42,9 @@ import { cachedReadable } from '../stores/cached-readable.ts';
 import { finishedAtPatch, isFinished } from '../utils/finished.ts';
 import { isReadingActivity, readOrderMillis } from '../utils/lastRead.ts';
 import { chunkPlanWrites } from '../utils/readingPlan.ts';
-import {
-  isExpectedTogglRetryMarkerDenial,
-  isTogglSweepTransactionCandidate,
-  readTogglReportedIds,
-  togglQueueId,
-  writeTogglReportedIds,
-} from '../utils/toggl.ts';
 import { joinPersonName } from '../utils/authors.ts';
 import { MAX_BOOK_AUTHORS } from '../utils/bookForm.ts';
 import { invokeReportedWrite } from '../utils/offlineWrite.ts';
-import { runRetryableSessionTask } from '../utils/sessionTask.ts';
-import {
-  activeTimerClaim,
-  idleTimerClaim,
-  stoppingTimer,
-} from '../utils/timerClaim.ts';
 import {
   createReadingSessionWriteStore,
   queueReadingSessionDelete,
@@ -96,13 +83,10 @@ import {
   decodeBookUpdate,
   decodePlanEntry,
   decodeReadingPlanSettings,
-  decodeLiveQueueSweepItem,
   decodeProfile,
   decodeProfileDiscovery,
   profileView,
-  decodeQueueSweepBatch,
   decodeUser,
-  type NewQueueOperation,
   type UserDocument,
 } from './decoders.ts';
 import { ensureCatalogAuthors } from './functions.ts';
@@ -177,7 +161,6 @@ export async function clearLocalData(): Promise<void> {
 
 // The stalled-Toggl-sync sweep runs once per signed-in account per session,
 // not once globally: this tab can switch accounts without a reload.
-const togglSweptUsers = new Set<string>();
 
 // With the persistent cache, listeners never error on network loss (they
 // serve from IndexedDB), so anything reaching this callback is a real
@@ -1098,219 +1081,6 @@ class Database {
     return batch.commit();
   }
 
-  // Local (non-Toggl) timers reuse the activeTimer field the Toggl flow
-  // writes server-side; no entryId marks the timer as local. updatedAt is
-  // deliberately untouched so the book list doesn't reorder mid-session.
-  // The trailing `title` on this and the other positional write methods is
-  // not used by the method body — writeLabels reads it for error messages.
-  static async startLocalTimer(userId: string, bookId: string, title: string): Promise<void> {
-    const batch = writeBatch(db);
-    const timer = { start: new Date().toISOString(), operationId: crypto.randomUUID() };
-    batch.update(doc(db, 'users', userId, 'books', bookId), { activeTimer: timer });
-    batch.set(
-      doc(db, 'users', userId, 'timerLifecycle', 'current'),
-      activeTimerClaim(bookId, timer),
-    );
-    await batch.commit();
-  }
-
-  static async stopLocalTimer(
-    userId: string,
-    bookId: string,
-    title: string,
-    timer: ActiveTimer,
-  ): Promise<void> {
-    const batch = writeBatch(db);
-    const claim = activeTimerClaim(bookId, timer);
-    batch.update(doc(db, 'users', userId, 'books', bookId), { activeTimer: null });
-    batch.set(
-      doc(db, 'users', userId, 'timerLifecycle', 'current'),
-      idleTimerClaim(claim),
-    );
-    await batch.commit();
-  }
-
-  // Clear the local book timer and enqueue its Toggl operation in one
-  // offline-capable batch. Either both writes are accepted or neither is,
-  // so a rules rejection cannot erase the only copy of the interval, and a
-  // failed clear cannot leave a duplicate queue item behind.
-  static async stopTimerAndEnqueue(
-    userId: string,
-    bookId: string,
-    title: string,
-    entry: NewQueueOperation | null,
-    timer: ActiveTimer,
-  ): Promise<void> {
-    const batch = writeBatch(db);
-    const bookRef = doc(db, 'users', userId, 'books', bookId);
-    const claimRef = doc(db, 'users', userId, 'timerLifecycle', 'current');
-    const currentClaim = activeTimerClaim(bookId, timer);
-    if (entry !== null) {
-      // The stable id lets rules prove this is the one queue row coupled to
-      // this timer clear and prevents a repeated stop minting another row.
-      const queueId = togglQueueId(bookId, entry.start);
-      if (entry.type === 'stop') {
-        if ('state' in timer || timer.entryId === undefined) {
-          throw new Error('A remote stop queue requires an active Toggl timer.');
-        }
-        const stopping = stoppingTimer(timer, queueId);
-        batch.update(bookRef, { activeTimer: stopping });
-        batch.set(claimRef, activeTimerClaim(bookId, stopping));
-      } else {
-        batch.update(bookRef, { activeTimer: null });
-        batch.set(claimRef, idleTimerClaim(currentClaim));
-      }
-      batch.set(doc(db, 'users', userId, 'togglQueue', queueId), {
-        ...entry,
-        bookId,
-        timerClaimVersion: 1,
-        status: 'pending',
-        createdAt: Timestamp.now(),
-      });
-    } else {
-      batch.update(bookRef, { activeTimer: null });
-      batch.set(claimRef, idleTimerClaim(currentClaim));
-    }
-    await batch.commit();
-  }
-
-  // Requeue Toggl sync items that failed or got stuck, once per session.
-  // Flipping status back to 'pending' re-fires the syncqueue trigger. Must
-  // read from the server, never the cache: the client has no togglQueue
-  // listener, so cached docs are frozen at the locally-written 'pending'
-  // and requeuing from them would replay already-synced items.
-  //
-  // Each flip runs in a transaction so the decision is made against the
-  // doc's live state, never the query snapshot: a reconnect-flushed item
-  // that a function invocation claimed in the meantime reads 'processing'
-  // with a fresh claimedAt and is left alone. Requeuing 'pending' (lost
-  // trigger event) and 'error' items is always safe — the server's own
-  // claim transaction dedupes concurrent runs — but un-claiming
-  // 'processing' could double-sync a live invocation, so that window is
-  // six hours: far beyond any function timeout or plausible device clock
-  // skew, while still recovering claims whose invocation died.
-  static async retryStalledTogglSync(userId: string): Promise<void> {
-    if (!navigator.onLine) return;
-    await runRetryableSessionTask(togglSweptUsers, userId, async () => {
-      let items;
-      try {
-        items = await getDocsFromServer(query(
-          collection(db, 'users', userId, 'togglQueue'),
-          where('status', 'in', ['pending', 'processing', 'error', 'outcome-unknown'])
-        ));
-      } catch (error) {
-        // navigator.onLine lied; the reconnect flush will handle pending
-        // items and the next real online session will sweep the rest.
-        if (error instanceof FirebaseError && error.code === 'unavailable') return false;
-        throw error;
-      }
-      // Items past the retry cap are poison: the sweep below skips them
-      // forever, and the rules allow no client delete, so they sit in the
-      // queue for good. Report each one once per device (localStorage), not
-      // on every launch — the user can't act on it beyond taking note.
-      // attempts increments at claim time, so a doc whose fifth invocation
-      // died mid-run sits at 'processing' with attempts 5, just as stuck as
-      // a five-time 'error' — but a *live* fifth claim isn't stuck yet, so
-      // 'processing' only counts past the same six-hour window the requeue
-      // uses. Counted before the requeue transactions so a transaction
-      // failure can't swallow the report.
-      const queueDocs = new Map(items.docs.map((item) => [item.id, item]));
-      const decoded = decodeQueueSweepBatch(items.docs.filter(item => item.get("legacyResolution") === undefined).map((item) => ({
-        id: item.id,
-        value: item.data(),
-        path: item.ref.path,
-      })));
-      const decodedItems = decoded.items.map((item) => {
-        const snapshot = queueDocs.get(item.id);
-        if (!snapshot) throw new Error(`Missing Toggl queue snapshot ${item.id}`);
-        return {ref: snapshot.ref, item};
-      });
-      const uncertain = decodedItems.filter(({ item }) => item.status === 'outcome-unknown');
-      const stuck = decodedItems.filter(({ item }) => {
-        const { status, attempts, claimedAt } = item;
-        if (attempts < 5) return false;
-        if (status === 'processing') {
-          if (claimedAt === null) throw new Error(`${item.id}: processing queue item has no claimedAt`);
-          return claimedAt.toMillis() < Date.now() - 6 * 60 * 60 * 1000;
-        }
-        return status === 'error';
-      });
-      const reportedKey = `togglStuckReported:${userId}`;
-      const reported = new Set(readTogglReportedIds(localStorage, reportedKey));
-      const freshInvalid = decoded.invalidIds.filter((id) => !reported.has(id));
-      const freshUncertain = uncertain.filter(({ item }) => !reported.has(item.id));
-      const fresh = stuck.filter(({ item }) => !reported.has(item.id));
-      if (freshInvalid.length > 0) {
-        addError(`${freshInvalid.length} Toggl ${freshInvalid.length === 1 ? 'entry has' : 'entries have'} invalid stored data and was skipped.`);
-        logIssue({
-          level: 'error',
-          event: 'firestore.decode_failed',
-          message: `${freshInvalid.length} invalid Toggl queue ${freshInvalid.length === 1 ? 'entry' : 'entries'} skipped`,
-        });
-      }
-      if (freshUncertain.length > 0) {
-        addError(`${freshUncertain.length} Toggl ${freshUncertain.length === 1 ? 'entry has' : 'entries have'} an unknown outcome. Check Toggl before adding again.`);
-        logIssue({
-          level: 'warn',
-          event: 'toggl.sync_stuck',
-          message: `${freshUncertain.length} Toggl sync ${freshUncertain.length === 1 ? 'outcome is' : 'outcomes are'} unknown`,
-        });
-      }
-      if (fresh.length > 0) {
-        addError(`${fresh.length} Toggl ${fresh.length === 1 ? 'entry' : 'entries'} permanently failed to sync.`);
-        logIssue({
-          level: 'warn',
-          event: 'toggl.sync_stuck',
-          message: `${fresh.length} Toggl ${fresh.length === 1 ? 'entry' : 'entries'} permanently failed to sync`,
-        });
-      }
-      writeTogglReportedIds(
-        localStorage,
-        reportedKey,
-        [...decoded.invalidIds, ...stuck.map(({ item }) => item.id), ...uncertain.map(({ item }) => item.id)],
-      );
-
-      const retryable = decodedItems.filter(({ item }) =>
-        isTogglSweepTransactionCandidate(item)
-      );
-      await Promise.all(retryable.map(async ({ ref }) => {
-        let attemptedItem: ReturnType<typeof decodeLiveQueueSweepItem> = null;
-        try {
-          await runTransaction(db, async (tx) => {
-            attemptedItem = null;
-            const snap = await tx.get(ref);
-            if (!snap.exists() || snap.get("legacyResolution") !== undefined) return;
-            const item = decodeLiveQueueSweepItem(snap.id, snap.data(), snap.ref.path);
-            if (item === null) return;
-            if (!isTogglSweepTransactionCandidate(item)) return;
-            // A deferred row was already excluded by the candidate check
-            // above, which is the one place that decides it.
-            const { status, claimedAt, createdAt } = item;
-            const retry =
-              status === 'error' ||
-              (status === 'pending' && createdAt.toMillis() < Date.now() - 10 * 60 * 1000) ||
-              (status === 'processing' && claimedAt !== null && claimedAt.toMillis() < Date.now() - 6 * 60 * 60 * 1000);
-            if (!retry) return;
-            attemptedItem = item;
-            tx.update(ref, {
-              status: 'pending',
-              retryRequestedAt: serverTimestamp(),
-            });
-          });
-        } catch (error) {
-          // The marker uses request.time while the sweep uses the device
-          // clock. A fast device can ask slightly before the server's
-          // ten-minute window opens. That expected denial must not abort the
-          // rest of the sweep or show a permanent write-failure toast.
-          if (error instanceof FirebaseError && attemptedItem !== null &&
-              isExpectedTogglRetryMarkerDenial(attemptedItem, error.code)) return;
-          throw error;
-        }
-      }));
-      return true;
-    });
-  }
-
   // Only deletes the book document; the deletebookupdates trigger cascades
   // to the updates subcollection server-side. Deleting the subcollection
   // here would be wrong offline: an offline getDocs silently returns only
@@ -1321,21 +1091,10 @@ class Database {
     title: string,
     timer: ActiveTimer | null,
   ): Promise<void> {
-    const bookRef = doc(db, 'users', userId, 'books', bookId);
-    if (timer === null) {
-      await deleteDoc(bookRef);
-      return;
-    }
-    if ('state' in timer || timer.entryId !== undefined) {
-      throw new Error('Only a local timer can be discarded with its book.');
-    }
-    const batch = writeBatch(db);
-    batch.delete(bookRef);
-    batch.set(
-      doc(db, 'users', userId, 'timerLifecycle', 'current'),
-      idleTimerClaim(activeTimerClaim(bookId, timer)),
-    );
-    await batch.commit();
+    // A running timer is stopped or cleared through the timer lifecycle
+    // first (bookDeletionPolicy); the rules refuse deleting a book with one.
+    if (timer !== null) throw new Error('Stop the timer before deleting the book.');
+    await deleteDoc(doc(db, 'users', userId, 'books', bookId));
   }
 
   static updateReadingSession({ userId, bookId, session, bookProgress, timeRead, fromPage, toPage }: UpdateReadingSessionInput): Promise<void> {
@@ -1750,22 +1509,6 @@ Database.addBook = reportWriteFailures(
 Database.updateBook = reportWriteFailures(
   'updateBook', ({ userId }) => userId,
   ({ title }) => `save changes to "${title}"`, Database.updateBook,
-);
-Database.startLocalTimer = reportWriteFailures(
-  'startLocalTimer', (userId) => userId,
-  (_userId, _bookId, title) => `start the timer for "${title}"`, Database.startLocalTimer,
-);
-Database.stopLocalTimer = reportWriteFailures(
-  'stopLocalTimer', (userId) => userId,
-  (_userId, _bookId, title) => `stop the timer for "${title}"`, Database.stopLocalTimer,
-);
-Database.stopTimerAndEnqueue = reportWriteFailures(
-  'stopTimerAndEnqueue', (userId) => userId,
-  (_userId, _bookId, title) => `stop and queue the timer for "${title}"`, Database.stopTimerAndEnqueue,
-);
-Database.retryStalledTogglSync = reportWriteFailures(
-  'retryStalledTogglSync', (userId: string) => userId,
-  (_userId: string) => 'retry stalled Toggl syncs', Database.retryStalledTogglSync,
 );
 Database.deleteBook = reportWriteFailures(
   'deleteBook', (userId) => userId,
