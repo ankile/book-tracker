@@ -6,10 +6,9 @@ import {
   decodeShellEvent,
   decodeTimerReply,
   shownTimer,
-  stopAtMs,
-  stopTarget,
   timerPayload,
 } from "../src/lib/native/protocol.ts";
+import { stopAtMs, stopTarget } from "../src/lib/native/stopTarget.ts";
 import type { Book } from "../src/lib/interfaces/book.ts";
 import type { TimerV2 } from "../shared/timeTracking.ts";
 

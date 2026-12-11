@@ -4,8 +4,8 @@ import { writable } from 'svelte/store';
 import { Database } from '../firebase/db.ts';
 import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
-import { stopTarget } from './protocol.ts';
-import type { StopRequest } from './protocol.ts';
+import { stopTarget } from './stopTarget.ts';
+import type { StopRequest } from './stopTarget.ts';
 import { nativeShell, post } from './shell.ts';
 
 const pending = writable<StopRequest | null>(null);

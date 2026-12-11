@@ -4,6 +4,7 @@
 import { decodeClaimV2 } from '../../../shared/timeTracking.ts';
 import { isOperationId, wireRecord } from '../../../shared/time-tracking-api.ts';
 import type { Book } from '../interfaces/book.ts';
+import type { StopRequest } from './stopTarget.ts';
 
 export type TimerPayload = {
   timerId: string;
@@ -21,7 +22,6 @@ export type ShellMessage =
   | { type: 'stopHandled'; timerId: string }
   | { type: 'signedOut' };
 
-export type StopRequest = { timerId: string; atMs: number };
 
 export type HelloReply = {
   deviceId: string;
@@ -98,28 +98,4 @@ export function decodeTimerReply(value: unknown): { registeredUid: string | null
 export function decodeShellEvent(detail: unknown): StopRequest {
   if (!wireRecord(detail) || detail.v !== 1 || detail.type !== 'stop') fail('event');
   return stopRequest(detail);
-}
-
-// The stop time for a lock-screen Stop: the tap time, never before the
-// timer started and never in the future.
-export function stopAtMs(atMs: number, startedAtMs: number, nowMs: number): number {
-  return Math.min(nowMs, Math.max(atMs, startedAtMs));
-}
-
-// The book whose running v2 timer the request stops, and when it stops.
-// 'wait' while that timer is still starting: it cannot be stopped until its
-// start resolves, and the request keeps until then. null when no book has
-// the timer.
-export function stopTarget(
-  books: readonly Book[],
-  request: StopRequest,
-  nowMs: number,
-): { book: Book; atMs: number } | 'wait' | null {
-  for (const book of books) {
-    const timer = book.activeTimer;
-    if (timer === null || !('version' in timer) || timer.timerId !== request.timerId) continue;
-    if (timer.state === 'starting') return 'wait';
-    return { book, atMs: stopAtMs(request.atMs, Date.parse(timer.start), nowMs) };
-  }
-  return null;
 }
