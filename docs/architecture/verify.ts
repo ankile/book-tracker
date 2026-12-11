@@ -6,7 +6,6 @@ import { DIAGRAM_STEMS, renderProblems } from './rendered.ts';
 
 const architectureDir = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(architectureDir, '../..');
-const diagramStems = DIAGRAM_STEMS;
 
 function filesBelow(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -63,7 +62,7 @@ for (const route of routes) {
 
 const publicSourcePaths = [
   join(architectureDir, 'README.md'),
-  ...diagramStems.map((stem) => join(architectureDir, `${stem}.mmd`)),
+  ...DIAGRAM_STEMS.map((stem) => join(architectureDir, `${stem}.mmd`)),
   accessSourcePath,
 ];
 const projectConfig: unknown = JSON.parse(readFileSync(join(repositoryRoot, '.firebaserc'), 'utf8'));
@@ -103,7 +102,7 @@ function assertSanitizedText(path: string, extraPatterns: ForbiddenPattern[] = [
 
 for (const sourcePath of publicSourcePaths) assertSanitizedText(sourcePath);
 
-for (const stem of diagramStems) {
+for (const stem of DIAGRAM_STEMS) {
   const sourcePath = join(architectureDir, `${stem}.mmd`);
   const source = readFileSync(sourcePath, 'utf8');
   assert(/^\s+accTitle:/m.test(source), `${stem}.mmd is missing accTitle`);
@@ -127,7 +126,7 @@ assert(accessSvg.includes('<title id="title">'), 'site-access.svg is missing an 
 assert(accessSvg.includes('<desc id="description">'), 'site-access.svg is missing an accessible description');
 
 const renderedSvgPaths = [
-  ...diagramStems.map((stem) => join(architectureDir, `${stem}.svg`)),
+  ...DIAGRAM_STEMS.map((stem) => join(architectureDir, `${stem}.svg`)),
   accessSvgPath,
 ];
 const artifactPatterns = [
@@ -137,5 +136,5 @@ const artifactPatterns = [
 for (const svgPath of renderedSvgPaths) assertSanitizedText(svgPath, artifactPatterns);
 
 console.log(
-  `Architecture docs verified: ${routes.length} routes and ${diagramStems.length + 1} sanitized rendered diagrams.`,
+  `Architecture docs verified: ${routes.length} routes and ${DIAGRAM_STEMS.length + 1} sanitized rendered diagrams.`,
 );

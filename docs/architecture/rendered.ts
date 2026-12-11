@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
 // Whether each rendered image is the render of its current inputs, judged
 // by content: render.sh records, for every image, a hash of the files it
@@ -12,6 +11,9 @@ import { fileURLToPath } from 'node:url';
 
 export const DIAGRAM_STEMS = ['system-context', 'app-architecture', 'backend-runtime', 'site-functionality'];
 export const SHARED_STYLES = ['mermaid-config.json', 'mermaid.css'];
+// The renderer holds each image's size, scale, background and the
+// mermaid-cli version, so an image is rendered from it too.
+export const RENDERER = 'render.sh';
 export const MANIFEST = 'rendered-from.json';
 
 export interface RenderedImage {
@@ -24,10 +26,10 @@ export interface RenderedImage {
 export function renderedImages(): RenderedImage[] {
   return [
     ...DIAGRAM_STEMS.flatMap((stem) =>
-      ['svg', 'png'].map((extension) => ({ output: `${stem}.${extension}`, inputs: [`${stem}.mmd`, ...SHARED_STYLES] })),
+      ['svg', 'png'].map((extension) => ({ output: `${stem}.${extension}`, inputs: [`${stem}.mmd`, ...SHARED_STYLES, RENDERER] })),
     ),
-    { output: 'site-access.svg', inputs: ['site-access.ts'] },
-    { output: 'site-access.png', inputs: ['site-access.svg'] },
+    { output: 'site-access.svg', inputs: ['site-access.ts', RENDERER] },
+    { output: 'site-access.png', inputs: ['site-access.svg', RENDERER] },
   ];
 }
 
@@ -81,5 +83,6 @@ export function renderProblems(directory: string, images: RenderedImage[] = rend
   return problems;
 }
 
-// render.sh runs this after rendering.
-if (process.argv[1] === fileURLToPath(import.meta.url)) recordRenders(dirname(fileURLToPath(import.meta.url)));
+// render.sh runs this after rendering. It records whatever is on disk, so
+// it is run only after a render; importing the module records nothing.
+if (import.meta.main) recordRenders(import.meta.dirname);

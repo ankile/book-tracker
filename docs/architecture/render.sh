@@ -21,6 +21,11 @@ fi
 cd "${REPO_ROOT}"
 export PUPPETEER_EXECUTABLE_PATH="${CHROME_BIN}"
 
+# Every image is removed first: a step that writes nothing (Chrome can
+# exit 0 without its screenshot) must leave no previous image behind for
+# rendered.ts to record as the render of the new sources.
+rm -f docs/architecture/{system-context,app-architecture,backend-runtime,site-functionality,site-access}.{svg,png}
+
 render_diagram() {
   local stem="$1"
   local width="$2"
@@ -52,7 +57,7 @@ node docs/architecture/site-access.ts
   --window-size=1600,1200 \
   --screenshot="${REPO_ROOT}/docs/architecture/site-access.png" \
   "file://${REPO_ROOT}/docs/architecture/site-access.svg" \
-  >/dev/null 2>&1
+  >/dev/null
 
 node docs/architecture/rendered.ts
 node docs/architecture/verify.ts

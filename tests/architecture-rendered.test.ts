@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  DIAGRAM_STEMS, SHARED_STYLES, recordRenders, renderProblems, renderedImages, type RenderedImage,
+  DIAGRAM_STEMS, MANIFEST, RENDERER, SHARED_STYLES, recordRenders, renderProblems, renderedImages, type RenderedImage,
 } from '../docs/architecture/rendered.ts';
 
-const architectureDir = new URL('../docs/architecture/', import.meta.url).pathname;
+const repositoryRoot = fileURLToPath(new URL('..', import.meta.url));
+const architectureDir = fileURLToPath(new URL('../docs/architecture/', import.meta.url));
 
 // A scratch directory with one diagram rendered from its source and a
 // shared style, as render.sh leaves it.
@@ -23,9 +25,12 @@ function scratch() {
   return { directory, write, images, problems: () => renderProblems(directory, images), cleanup: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
-test('a recorded render is current, whatever the file times or history', () => {
+test('a recorded render is current, whatever the file times', () => {
   const repo = scratch();
   try {
+    // A checkout may leave the image older than its source.
+    utimesSync(join(repo.directory, 'diagram.svg'), 1_000, 1_000);
+    utimesSync(join(repo.directory, 'diagram.mmd'), 2_000, 2_000);
     assert.deepEqual(repo.problems(), []);
   } finally {
     repo.cleanup();
@@ -94,19 +99,58 @@ test('every rendered image in the architecture docs is recorded with all its inp
   const images = renderedImages();
   for (const stem of DIAGRAM_STEMS) {
     for (const extension of ['svg', 'png']) {
-      assert.deepEqual(images.find((image) => image.output === `${stem}.${extension}`)?.inputs, [`${stem}.mmd`, ...SHARED_STYLES]);
+      assert.deepEqual(images.find((image) => image.output === `${stem}.${extension}`)?.inputs, [`${stem}.mmd`, ...SHARED_STYLES, RENDERER]);
     }
   }
   assert.deepEqual(SHARED_STYLES, ['mermaid-config.json', 'mermaid.css']);
-  assert.deepEqual(images.find((image) => image.output === 'site-access.svg')?.inputs, ['site-access.ts']);
-  assert.deepEqual(images.find((image) => image.output === 'site-access.png')?.inputs, ['site-access.svg']);
+  // render.sh holds the sizes, scales, backgrounds and mermaid-cli version.
+  assert.equal(RENDERER, 'render.sh');
+  assert.deepEqual(images.find((image) => image.output === 'site-access.svg')?.inputs, ['site-access.ts', RENDERER]);
+  assert.deepEqual(images.find((image) => image.output === 'site-access.png')?.inputs, ['site-access.svg', RENDERER]);
   const onDisk = readdirSync(architectureDir).filter((name) => /\.(svg|png)$/.test(name)).sort();
   assert.deepEqual(images.map((image) => image.output).sort(), onDisk);
   // The renderer records after it renders, and the verifier checks it.
   const render = readFileSync(join(architectureDir, 'render.sh'), 'utf8');
   assert.match(render, /\nnode docs\/architecture\/rendered\.ts\nnode docs\/architecture\/verify\.ts\n$/);
+  // It removes every image before rendering, so a step that writes nothing
+  // leaves nothing for the record to bless.
+  const removal = /\nrm -f docs\/architecture\/\{([a-z,-]+)\}\.\{svg,png\}\n/.exec(render);
+  assert.ok(removal !== null, 'render.sh removes the images first');
+  assert.ok(render.indexOf(removal[0]) < render.indexOf('render_diagram system-context'), 'before the first render');
+  const removed = removal[1].split(',').flatMap((stem) => [`${stem}.svg`, `${stem}.png`]).sort();
+  assert.deepEqual(removed, images.map((image) => image.output).sort());
+  // Chrome's screenshot errors are shown, not discarded.
+  assert.match(render, /\/site-access\.svg" \\\n {2}>\/dev\/null\n/);
   const verify = readFileSync(join(architectureDir, 'verify.ts'), 'utf8');
   assert.match(verify, /const renderProblemList = renderProblems\(architectureDir\);\s*assert\(renderProblemList\.length === 0, renderProblemList\.join\('\\n'\)\);/);
+});
+
+// The recorder runs as a script (render.sh), also through a symlinked
+// path (macOS keeps the temporary directory behind /var -> /private/var),
+// and an import never records: verify.ts imports it, and recording there
+// would bless whatever is on disk before checking it.
+test('running the recorder records, through a symlinked path too, and importing it does not', () => {
+  const directory = join(mkdtempSync(join(tmpdir(), 'architecture-recorder-')), 'architecture');
+  try {
+    cpSync(architectureDir, directory, { recursive: true });
+    appendFileSync(join(directory, 'system-context.mmd'), '\n%% edited\n');
+    assert.equal(renderProblems(directory).length, 2, 'the svg and png are stale');
+    execFileSync(process.execPath, [join(directory, 'rendered.ts')]);
+    assert.deepEqual(renderProblems(directory), []);
+    appendFileSync(join(directory, 'system-context.mmd'), '%% again\n');
+    const recorded = readFileSync(join(directory, MANIFEST));
+    execFileSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(directory, 'rendered.ts')).href)});`]);
+    assert.deepEqual(readFileSync(join(directory, MANIFEST)), recorded);
+  } finally {
+    rmSync(join(directory, '..'), { recursive: true, force: true });
+  }
+});
+
+// A checkout that converts line endings would hash other bytes than were
+// rendered.
+test('git converts no line endings in the architecture docs', () => {
+  const attributes = execFileSync('git', ['check-attr', 'text', '--', 'docs/architecture/system-context.mmd', 'docs/architecture/rendered-from.json', 'docs/architecture/site-access.svg'], { cwd: repositoryRoot, encoding: 'utf8' });
+  assert.deepEqual(attributes.trim().split('\n').map((line) => line.split(': ').at(-1)), ['unset', 'unset', 'unset']);
 });
 
 test('the committed architecture docs verify', () => {
