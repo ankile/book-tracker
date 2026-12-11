@@ -83,4 +83,22 @@ a distribution profile with `aps-environment = production`; a Release build
 signed with a development profile fails signing on purpose, because its tokens
 would be sandbox tokens labelled production.
 
-On the phone, Settings > Book Tracker > Live Activities must be on.
+On the phone, Settings > Book Tracker > Live Activities must be on. The first
+activity a push starts shows Always Allow and Don't Allow under it on the lock
+screen. Tap Always Allow: until then iOS gives the app no update token for
+push-started activities, and a stop on another device cannot end them
+(`docs/ios-live-activity.md`, Known limits).
+
+## Drive a device from the command line
+
+Nothing can tap a phone, but `devicectl` can move the app between states on an
+unlocked, paired device:
+
+```sh
+xcrun devicectl device process launch --device <id> --terminate-existing com.ankile.booktracker
+xcrun devicectl device process launch --device <id> com.apple.mobilesafari   # puts Book Tracker in the background
+xcrun devicectl device process launch --device <id> --console -- com.ankile.booktracker -BridgeHarness
+```
+
+`--console` streams the app's stderr, not its `Logger` output. Installing a
+build removed the running Live Activity when tried on iOS 26.

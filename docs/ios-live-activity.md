@@ -243,10 +243,18 @@ The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
 
 ## Known limits
 
-- A force-quit app may not be woken when a push starts an activity, so it
-  never reports that activity's update token and a stop on another device
-  cannot end it. It ends when the app is next opened, or goes stale 8 hours
-  after the timer started.
+- iOS withholds the update token of a push-started activity until the reader
+  has tapped Always Allow under one on the lock screen. Until then the
+  activity is reported with no token and a stop on another device cannot end
+  it: it ends when the app is next opened, or goes stale 8 hours after the
+  timer started. An activity the phone starts itself gets its token at once.
+  Seen on iOS 26 (2026-12-11): the token arrived the second the prompt was
+  answered. The first answer did not carry over to the next activity; the
+  second did, and later push-started activities reported a token within two
+  seconds, whether the app was suspended or had been terminated by the
+  system.
+- An app the reader force-quit is not woken by a start push, so it reports no
+  update token either, with the same result.
 - Stop opening the app from the lock screen is verified on iOS 26 only.
 - The trigger does not retry. A start or end push lost to a crash or an APNs
   failure is not sent again; the shell corrects itself when the app is opened.
