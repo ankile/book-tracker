@@ -142,11 +142,15 @@ test('activation switches only HEAD\'s staged worker to the final key, and only 
     }
 
     // The staged entries the edge holds expire as activation reads them:
-    // it waits them out (the slack, five seconds) and primes fresh ones.
+    // it waits until every entry it read has gone (a second at most, plus
+    // the five-second slack) and primes fresh ones.
     const started = Date.now();
     const activated = activate(stagedRelease(head), true);
     assert.equal(activated.ok, true, activated.out);
-    assert.match(activated.out, /expire in 0 s, under the 180 s verification needs; waiting 5 s and priming again/);
+    assert.match(
+      activated.out,
+      /last only 0 s more, under the 180 s verification needs; waiting [56] s for every entry read to expire and priming again/,
+    );
     assert.ok(Date.now() - started >= 5_000, String(Date.now() - started));
     assert.match(activated.out, new RegExp(`${head}-staged -> ${head}`));
     const after = await readFile(workerFile, 'utf8');

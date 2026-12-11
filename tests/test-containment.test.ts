@@ -134,6 +134,46 @@ test('an unmocked fetch outside any test fails the run', () => {
   assert.match(result.output, /Unmocked network fetch: https:\/\/api\.track\.toggl\.com/);
 });
 
+// A test that leaves a promise pending while a handle keeps the process
+// alive (a timer, a listener) never ends without a timeout: the run would
+// hang instead of failing. With process isolation node applies the timeout
+// to each test file's whole process, so it must exceed the slowest file
+// (2026-12-11: 7.4 s unit, 12.8 s emulator, 1.1 s Functions).
+test('every node --test script fails a hung test instead of waiting for it forever', async () => {
+  const scripts = await Promise.all(['../package.json', '../functions/package.json'].map(async (path) =>
+    Object.entries((JSON.parse(await readFile(new URL(path, import.meta.url), 'utf8')) as {scripts: Record<string, string>}).scripts)));
+  const runs = scripts.flat().flatMap(([name, script]) =>
+    [...script.matchAll(/--test(?![-\w])(?<rest>[^&"]*)/g)].map((match) => ({name, timeout: /^ --test-timeout=(\d+) /.exec(match.groups?.rest ?? '')?.[1]})));
+  assert.ok(runs.length >= 10, String(runs.length));
+  for (const {name, timeout} of runs) {
+    assert.ok(timeout !== undefined, `${name} runs node --test without --test-timeout`);
+    assert.ok(Number(timeout) >= 60_000, `${name}: --test-timeout=${timeout}`);
+  }
+
+  const directory = mkdtempSync(join(tmpdir(), 'test-timeout-'));
+  try {
+    const file = join(directory, 'hang.test.mjs');
+    writeFileSync(file, `
+      import test from 'node:test';
+      test('waits for a promise nothing settles', async () => {
+        setInterval(() => {}, 1_000);
+        await new Promise(() => {});
+      });
+    `);
+    const env = {...process.env};
+    delete env.NODE_TEST_CONTEXT;
+    const started = Date.now();
+    const result = spawnSync(process.execPath, ['--import', setupPath, '--test', '--test-timeout=1000', file], {
+      encoding: 'utf8', env, timeout: 30_000,
+    });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /test timed out after 1000ms/);
+    assert.ok(Date.now() - started < 20_000);
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
 // Root scripts reach Toggl or Threeggle only against an explicit production
 // target. The token migration's --rotate calls real Toggl; against the
 // emulator (which may hold a production snapshot) it would rotate the

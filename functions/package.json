@@ -1,7 +1,7 @@
 {
   "name": "functions",
   "scripts": {
-    "test": "npm run lint && npm run build && npm run check:test && node --require ./test/setup.cts --test test/*.test.cts",
+    "test": "npm run lint && npm run build && npm run check:test && node --require ./test/setup.cts --test --test-timeout=60000 test/*.test.cts",
     "check:test": "tsc --noEmit -p tsconfig.test.json",
     "lint": "eslint --flag unstable_native_nodejs_ts_config \"src/**/*\"",
     "clean": "node -e \"require('node:fs').rmSync('lib', {recursive: true, force: true})\"",
