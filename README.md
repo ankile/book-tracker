@@ -122,7 +122,8 @@ boundary is in [MIGRATIONS.md](MIGRATIONS.md#shared-catalog-rollout).
 
 ## Requirements
 
-- Node.js 22.18 or newer. `.nvmrc` pins the repository version.
+- Node.js 22.18 or newer on the 22 line, or 24.2 or newer. `.nvmrc` pins the
+  repository version.
 - npm.
 - Firebase CLI only for emulator and deployment work. Commands in this
   repository pin the CLI version.

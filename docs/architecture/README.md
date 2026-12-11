@@ -167,7 +167,11 @@ The renderer writes SVG and PNG versions, then verifies that:
   fails. Commit `rendered-from.json` with the images.
   `node docs/architecture/rendered.ts` records whatever is on disk, so run it
   only through `render.sh`, which renders into a temporary directory and
-  replaces the committed images only once every render has succeeded;
+  replaces the committed images only once every render has succeeded. It
+  keeps an image whose inputs are unchanged since its committed render, since
+  Chrome's rasterizer can differ by a few anti-aliased pixels between
+  identical runs, and it stops if `mmdc` would load another mermaid than the
+  pinned one. Chrome and the browser driver mermaid-cli uses are not pinned;
 - the public sources do not contain common forms of infrastructure identifiers.
 
 Run the verifier directly when checking an existing render:

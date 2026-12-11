@@ -84,6 +84,24 @@ export function renderProblems(directory: string, images: RenderedImage[] = rend
   return problems;
 }
 
-// render.sh runs this after rendering. It records whatever is on disk, so
-// it is run only after a render; importing the module records nothing.
-if (import.meta.main) recordRenders(import.meta.dirname);
+// The images whose committed render is still the render of their current
+// inputs. Chrome's rasterizer is not deterministic to the byte (a PNG can
+// differ in a few thousand anti-aliased pixels between identical runs), so
+// render.sh keeps these instead of committing that jitter.
+export function freshImages(directory: string, images: RenderedImage[] = renderedImages()): string[] {
+  const recorded = JSON.parse(readFileSync(join(directory, MANIFEST), 'utf8')) as RenderManifest;
+  const current = renderManifest(directory, images);
+  return images
+    .map(({ output }) => output)
+    .filter((output) => recorded[output]?.inputs === current[output].inputs && recorded[output].output === current[output].output);
+}
+
+// render.sh runs this: `fresh` before moving its renders into place, then
+// with no argument after, to record. Recording takes whatever is on disk,
+// so it is run only after a render; importing the module does nothing.
+if (import.meta.main) {
+  const [command] = process.argv.slice(2);
+  if (command === 'fresh') process.stdout.write(freshImages(import.meta.dirname).map((output) => `${output}\n`).join(''));
+  else if (command === undefined) recordRenders(import.meta.dirname);
+  else throw new Error(`Usage: node rendered.ts [fresh]; got ${command}`);
+}

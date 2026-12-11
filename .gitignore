@@ -1,3 +1,5 @@
+# render.sh's temporary render directory (docs/architecture/render.sh)
+/.render.*/
 /node_modules/
 /public/build/
 /public/_app/

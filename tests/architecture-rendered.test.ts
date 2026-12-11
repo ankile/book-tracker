@@ -110,28 +110,12 @@ test('every rendered image in the architecture docs is recorded with all its inp
   assert.deepEqual(images.find((image) => image.output === 'site-access.png')?.inputs, ['site-access.svg', RENDERER]);
   const onDisk = readdirSync(architectureDir).filter((name) => /\.(svg|png)$/.test(name)).sort();
   assert.deepEqual(images.map((image) => image.output).sort(), onDisk);
-  // The renderer records after it renders, and the verifier checks it.
+  // The renderer sources the hashed settings, and records after it renders
+  // and before it verifies. What it does on a failed or partial render is
+  // run for real in architecture-render-script.test.ts.
   const render = readFileSync(join(architectureDir, 'render.sh'), 'utf8');
-  assert.match(render, /\nnode docs\/architecture\/rendered\.ts\nnode docs\/architecture\/verify\.ts\n$/);
   assert.match(render, /\nsource "\$\{SCRIPT_DIR\}\/render-settings\.sh"\n/);
-  // Every render goes to an empty temporary directory, and every image is
-  // moved into place only after all of them were written: a step that
-  // writes nothing fails the move instead of leaving an old image for the
-  // record to bless, and a failed render leaves the committed images alone.
-  assert.match(render, /\nOUT="\$\(mktemp -d\)"\ntrap 'rm -rf "\$\{OUT\}"' EXIT\n/);
-  assert.equal((render.match(/-o "\$\{OUT\}\/\$\{stem\}\.(svg|png)"/g) ?? []).length, 2);
-  assert.match(render, /\nnode docs\/architecture\/site-access\.ts "\$\{OUT\}\/site-access\.svg"\n/);
-  assert.match(render, /--screenshot="\$\{OUT\}\/site-access\.png"/);
-  assert.doesNotMatch(render, /\brm -f\b|-o "docs\/architecture\/|--screenshot="\$\{REPO_ROOT\}/);
-  const moved = /\nfor image in \{([a-z,-]+)\}\.\{svg,png\}; do\n {2}mv "\$\{OUT\}\/\$\{image\}" "docs\/architecture\/\$\{image\}"\ndone\n+node docs\/architecture\/rendered\.ts\n/.exec(render);
-  assert.ok(moved !== null, 'render.sh moves the images into place, then records');
-  assert.ok(render.indexOf(moved[0]) > render.indexOf('render_diagram site-functionality'), 'after the last render');
-  assert.deepEqual(moved[1].split(',').flatMap((stem) => [`${stem}.svg`, `${stem}.png`]).sort(), images.map((image) => image.output).sort());
-  // Chrome exits 0 without a screenshot; its log is shown then, and the
-  // render stops.
-  assert.match(render, /\nif \[\[ ! -s "\$\{OUT\}\/site-access\.png" \]\]; then\n {2}cat "\$\{OUT\}\/chrome\.log" >&2\n/);
-  // mermaid is pinned beside mermaid-cli, which accepts any mermaid ^11.14.
-  assert.equal((render.match(/--package "@mermaid-js\/mermaid-cli@\$\{MERMAID_CLI_VERSION\}" --package "mermaid@\$\{MERMAID_VERSION\}"/g) ?? []).length, 2);
+  assert.match(render, /\nnode docs\/architecture\/rendered\.ts\nnode docs\/architecture\/verify\.ts\n$/);
   const settings = readFileSync(join(architectureDir, RENDERER), 'utf8');
   assert.match(settings, /\nMERMAID_CLI_VERSION="\d+\.\d+\.\d+"\nMERMAID_VERSION="\d+\.\d+\.\d+"\n/);
   const verify = readFileSync(join(architectureDir, 'verify.ts'), 'utf8');
@@ -157,6 +141,13 @@ test('running the recorder records, through a symlinked path too, and importing 
     const recorded = readFileSync(join(directory, MANIFEST));
     execFileSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(directory, 'rendered.ts')).href)});`]);
     assert.deepEqual(readFileSync(join(directory, MANIFEST)), recorded);
+    // A mistyped command is an error, not a silent record or no-op.
+    assert.throws(() => execFileSync(process.execPath, [join(directory, 'rendered.ts'), 'frsh'], { stdio: 'pipe' }), /Usage: node rendered\.ts \[fresh\]; got frsh/);
+    assert.deepEqual(readFileSync(join(directory, MANIFEST)), recorded);
+    // `fresh` lists the images whose committed render is current: here all
+    // but the two of the source edited since.
+    const fresh = execFileSync(process.execPath, [join(directory, 'rendered.ts'), 'fresh'], { encoding: 'utf8' }).trim().split('\n');
+    assert.deepEqual(fresh, renderedImages().map(({ output }) => output).filter((output) => !output.startsWith('system-context.')));
   } finally {
     rmSync(scratchRoot, { recursive: true, force: true });
   }
@@ -164,10 +155,15 @@ test('running the recorder records, through a symlinked path too, and importing 
 
 // import.meta.main, which the recorder's guard reads, exists from Node
 // 22.18 and 24.2; 23.6 to 24.1 run .ts files without it.
-test('the Node versions the app admits all have import.meta.main', async () => {
+test('the Node versions the app admits all have import.meta.main', () => {
   assert.equal(typeof import.meta.main, 'boolean');
   const pkg = JSON.parse(readFileSync(join(repositoryRoot, 'package.json'), 'utf8')) as { engines: { node: string } };
   assert.equal(pkg.engines.node, '^22.18.0 || >=24.2.0');
+  // npm ci checks the lockfile's copy (engine-strict in .npmrc).
+  const lock = JSON.parse(readFileSync(join(repositoryRoot, 'package-lock.json'), 'utf8')) as { packages: Record<string, { engines: { node: string } }> };
+  assert.equal(lock.packages[''].engines.node, pkg.engines.node);
+  assert.match(readFileSync(join(repositoryRoot, '.npmrc'), 'utf8'), /^engine-strict=true$/m);
+  assert.match(readFileSync(join(repositoryRoot, 'README.md'), 'utf8'), /- Node\.js 22\.18 or newer on the 22 line, or 24\.2 or newer\./);
 });
 
 // A checkout that converts line endings would hash other bytes than were
