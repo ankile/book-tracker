@@ -255,7 +255,7 @@ Functions package commands:
 | `npm --prefix functions run serve` | Build and start the local emulator suite |
 | `npm --prefix functions run shell` | Alias for the emulator workflow |
 | `npm --prefix functions start` | Alias for the emulator workflow |
-| `npm --prefix functions run deploy` | Deploy only the functions with the pinned CLI, non-interactively (`--force`, as in `deploy:backend`); a release uses `npm run release` |
+| `npm --prefix functions run deploy` | Deploy only the functions with the pinned CLI, after the same release guard and non-interactively (`--force`), as in `deploy:backend`; a release uses `npm run release` |
 | `npm --prefix functions run logs` | Read backend logs with the pinned CLI |
 
 `test:rules`, `test:catalog-emulator` and `test:e2e` start their emulators

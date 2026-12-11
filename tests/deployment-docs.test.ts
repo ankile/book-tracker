@@ -271,7 +271,9 @@ test('the release script guards, sets App Check, deploys both sides, activates t
   assert.equal(scripts['deploy:backend'], 'npm run release:guard && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force');
   // The functions-only deploy answers the same prompts the same way.
   const functionsScripts = (JSON.parse(await readFile(functionsPackageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
-  assert.equal(functionsScripts.deploy, 'npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only functions --force');
+  // Like deploy:backend, it ships the working tree, so it refuses anything
+  // but the committed tree first.
+  assert.equal(functionsScripts.deploy, 'npm --prefix .. run release:guard && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only functions --force');
   assert.equal(scripts['pages:purge'], undefined);
   // Each deploy refuses an uncommitted tree before it builds or uploads anything.
   assert.match(scripts['pages:deploy'], /^npm run release:guard && /);
