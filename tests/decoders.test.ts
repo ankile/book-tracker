@@ -737,3 +737,42 @@ test('reading plan settings decoder bounds the override', () => {
   assert.throws(() => decodeReadingPlanSettings({ dailyMinutesOverride: 0, updatedAt }, 'p'), /positive number/);
   assert.throws(() => decodeReadingPlanSettings({ dailyMinutesOverride: 45, updatedAt, extra: 1 }, 'p'), /only keys/);
 });
+
+// Word Counter calls the catalog-setwordestimate callable with the payload
+// its own builder emits (test-fixtures/word-counter-setwordestimate.json
+// says where each part comes from). The server decoder must accept those
+// payloads unchanged, and the fixture must carry exactly the validator's
+// keys, so a field renamed or added on either side fails here.
+test("the server's setwordestimate decoder accepts Word Counter's payloads verbatim", async () => {
+  const { registerHooks } = await import('node:module');
+  const { readFile } = await import('node:fs/promises');
+  const functionsSrc = new URL('../functions/src/', import.meta.url).href;
+  // functions/src imports ../shared extensionless through its build-time
+  // copy (functions/src/shared); point those at the repository's shared/.
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.startsWith(functionsSrc) && specifier.startsWith('./shared/')) {
+        return next(new URL(`../shared/${specifier.slice('./shared/'.length)}.ts`, import.meta.url).href, context);
+      }
+      const resolved = next(specifier, context);
+      return resolved.url.startsWith(functionsSrc) ? { ...resolved, format: 'module-typescript' } : resolved;
+    },
+  });
+  const decoders = await import(new URL('../functions/src/decoders.ts', import.meta.url).href) as {
+    decodeSetWordEstimateRequest(value: unknown): unknown;
+  };
+  const fixture = JSON.parse(await readFile(
+    new URL('../test-fixtures/word-counter-setwordestimate.json', import.meta.url),
+    'utf8',
+  )) as { validatorFields: string[]; payloads: Record<string, unknown>[] };
+
+  assert.ok(fixture.payloads.length >= 2);
+  for (const payload of fixture.payloads) {
+    assert.deepEqual(Object.keys(payload).sort(), [...fixture.validatorFields].sort());
+    assert.deepEqual(decoders.decodeSetWordEstimateRequest(payload), payload);
+  }
+  // Both optional blocks travel as explicit nulls, never as absent keys.
+  assert.ok(fixture.payloads.some((payload) => payload.readability === null));
+  assert.ok(fixture.payloads.some((payload) => payload.vocabulary === null));
+  assert.throws(() => decoders.decodeSetWordEstimateRequest({ ...fixture.payloads[0], source: 'word-counter' }));
+});

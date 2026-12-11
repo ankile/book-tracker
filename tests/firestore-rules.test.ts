@@ -856,6 +856,60 @@ test('the shared author catalog is readable only to verified live accounts and i
   await assertSucceeds(getDoc(doc(db, 'users', uid, 'authors', 'legacy')));
 });
 
+// Word Counter (a separate app on the same Firebase project, signed in as
+// the same reader) reads Book Tracker's Firestore directly: it lists the
+// reader's own users/{uid}/books and resolves each authorIds entry through
+// catalogAuthors, following one mergedInto hop (word-counter
+// src/app/lib/bookTracker.ts). This is exactly that read set; a rules
+// change that breaks it breaks Word Counter's library import.
+test("Word Counter's read set: the owner's book list and catalog authors, merged ones included", async () => {
+  const uid = 'word-counter-reader';
+  await seedAccount(uid);
+  await seedAccount('word-counter-other');
+  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
+    const adminDb = context.firestore();
+    await setDoc(doc(adminDb, 'catalogAuthors', 'wc-merged'), {
+      canonicalName: 'Old Name', alternateNames: [], nameKeys: ['old name'],
+      sortName: 'Name', kind: 'person', status: 'merged', mergedInto: 'author',
+      mergedFrom: [], createdAt: Timestamp.now(), updatedAt: Timestamp.now(),
+    });
+    await setDoc(doc(adminDb, 'users', uid, 'books', 'linked'), {
+      ...readingBook({ title: 'Linked book', pageCount: 320 }),
+      owner: doc(adminDb, 'users', uid),
+      authorIds: ['author', 'wc-merged'],
+      lastReadAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      workId: 'some-work',
+      editionId: 'some-edition',
+      language: 'en',
+    });
+  });
+
+  const db = verified(uid);
+  const books = await assertSucceeds(getDocs(collection(db, 'users', uid, 'books')));
+  assert.equal(books.size, 1);
+  const book = books.docs[0].data();
+  // The fields Word Counter's TrackerBookDoc mirrors.
+  assert.equal(book.title, 'Linked book');
+  assert.deepEqual(book.authorIds, ['author', 'wc-merged']);
+  assert.equal(book.pageCount, 320);
+  assert.equal(book.finished, false);
+  assert.ok(book.lastReadAt instanceof Timestamp);
+  assert.ok(book.createdAt instanceof Timestamp);
+  assert.equal(book.workId, 'some-work');
+  assert.equal(book.editionId, 'some-edition');
+  assert.equal(book.language, 'en');
+
+  const merged = await assertSucceeds(getDoc(doc(db, 'catalogAuthors', 'wc-merged')));
+  assert.equal(merged.data()?.status, 'merged');
+  assert.equal(merged.data()?.mergedInto, 'author');
+  const target = await assertSucceeds(getDoc(doc(db, 'catalogAuthors', 'author')));
+  assert.equal(target.data()?.canonicalName, 'author');
+
+  // Only the reader's own books, never another reader's.
+  await assertFails(getDocs(collection(verified('word-counter-other'), 'users', uid, 'books')));
+});
+
 test('book author references must exist while one-hop shared aliases remain usable', async () => {
   const uid = 'shared-author-writer';
   const db = environment.authenticatedContext(uid).firestore();

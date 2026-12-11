@@ -1,0 +1,66 @@
+{
+  "_comment": [
+    "Word Counter's catalog-setwordestimate requests, exactly as its own builder emits them:",
+    "word-counter convex/publish.ts buildWordEstimatePayload() on the inputs of its contract test",
+    "(convex/publish.test.ts, 'matches the catalog-setwordestimate contract' and the Norwegian vocabulary case).",
+    "validatorFields is the key set of Word Counter's wordEstimatePayload validator (convex/validators.ts).",
+    "If Word Counter changes its payload, regenerate these from its builder and update tests/decoders.test.ts."
+  ],
+  "validatorFields": [
+    "bookId",
+    "editionId",
+    "method",
+    "countingVersion",
+    "pageCountBasis",
+    "chosenPages",
+    "randomPages",
+    "ordinaryShare",
+    "wordsPerPage",
+    "wordsPerPageLow",
+    "wordsPerPageHigh",
+    "language",
+    "readability",
+    "vocabulary"
+  ],
+  "payloads": [
+    {
+      "bookId": "tracker-1",
+      "editionId": "edition_1",
+      "method": "random-pages",
+      "countingVersion": 1,
+      "pageCountBasis": 400,
+      "chosenPages": 0,
+      "randomPages": 8,
+      "ordinaryShare": 0.75,
+      "wordsPerPage": 300,
+      "wordsPerPageLow": 289,
+      "wordsPerPageHigh": 311,
+      "language": "en",
+      "readability": {
+        "fleschKincaidGrade": 0,
+        "fleschReadingEase": 100
+      },
+      "vocabulary": null
+    },
+    {
+      "bookId": "tracker-1",
+      "editionId": "edition_1",
+      "method": "random-pages",
+      "countingVersion": 1,
+      "pageCountBasis": 400,
+      "chosenPages": 0,
+      "randomPages": 8,
+      "ordinaryShare": 0.75,
+      "wordsPerPage": 300,
+      "wordsPerPageLow": 289,
+      "wordsPerPageHigh": 311,
+      "language": "no",
+      "readability": null,
+      "vocabulary": {
+        "uniqueWords": 9000,
+        "low": 7000,
+        "high": 11000
+      }
+    }
+  ]
+}

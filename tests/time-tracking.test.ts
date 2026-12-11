@@ -238,3 +238,32 @@ test("the protocol rejects extra request fields, bad operation IDs and malformed
     }),
   );
 });
+
+// Cross-repo contract pin. shared/time-tracking-api.ts and
+// shared/time-tracking-fixtures.json are byte-identical copies of the files
+// of the same names in the Threeggle repository, which pins the same two
+// hashes in its own tests. A change to either file is a wire-protocol
+// change: make it in both repositories in the same change, copy the file
+// across byte for byte, and update the pin here and in Threeggle together.
+const THREEGGLE_CONTRACT_SHA256 = {
+  "shared/time-tracking-api.ts":
+    "cae3809deafb4a5fbf3fff3bb72df514f2d66e0b0b31670567768505d216b176",
+  "shared/time-tracking-fixtures.json":
+    "c2841c430c50cdde9520744ca2b7947db4b89dee6fb62af2c8de05d80acc1f90",
+} as const;
+
+test("the time-tracking contract files match the copies pinned with Threeggle", async () => {
+  const { createHash } = await import("node:crypto");
+  for (const [path, pinned] of Object.entries(THREEGGLE_CONTRACT_SHA256)) {
+    const actual = createHash("sha256")
+      .update(await readFile(new URL(`../${path}`, import.meta.url)))
+      .digest("hex");
+    assert.equal(
+      actual,
+      pinned,
+      `${path} changed (sha256 ${actual}). It is a byte-identical copy of Threeggle's ` +
+        `${path}: make the same change in Threeggle, copy the file across, and update ` +
+        "this pin and Threeggle's pin in the same change.",
+    );
+  }
+});
