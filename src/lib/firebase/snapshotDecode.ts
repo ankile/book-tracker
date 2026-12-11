@@ -67,3 +67,22 @@ export function decodeThenRecord<T>(decode: () => T, record: (succeeded: boolean
     record(succeeded);
   }
 }
+
+// For a listener whose snapshot decodes as one value (the own-profile
+// query): returns { value } when the snapshot is decoded, or null when it
+// changed no document and the previous value still stands. A snapshot that
+// changes no document after a failed decode decodes again instead of
+// reporting the failed value as unchanged: until a decode succeeds,
+// nothing stands.
+export function wholeSnapshotDecoder<S extends { docChanges(): readonly unknown[] }, T>(
+  decode: (snapshot: S) => T,
+): (snapshot: S) => { value: T } | null {
+  let delivered = false;
+  return (snapshot) => {
+    if (delivered && snapshot.docChanges().length === 0) return null;
+    delivered = false;
+    const value = decode(snapshot);
+    delivered = true;
+    return { value };
+  };
+}

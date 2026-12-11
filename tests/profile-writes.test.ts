@@ -146,3 +146,30 @@ test('client caps mirror the rules literals for books', async () => {
   const maxIsbn = Number(form.match(/const MAX_ISBN_LENGTH = (\d+);/)![1]);
   assert.match(body, new RegExp(`book\\.isbn\\.size\\(\\) <= ${maxIsbn}\\b`));
 });
+
+// An edit from inputs the server has not confirmed carries no stats
+// (profileEditPayload): updateProfile then updates the profile's own fields
+// and leaves the published stats on the server alone, and a rename copies
+// them from the server's copy of the old doc. The rules suite checks that
+// such an update is accepted and keeps the stats.
+test('an unconfirmed profile edit leaves the server stats alone', async () => {
+  const { source, method } = await loadDatabase();
+  const update = method('updateProfile');
+  const writes = batchWrites(source, update).filter((w) => w.collection === 'profiles');
+  assert.deepEqual(writes.map((w) => w.verb).sort(), ['set', 'update']);
+  const fieldsOf = (expression: ts.Expression) => {
+    assert.ok(ts.isIdentifier(expression), 'the profile write names its data');
+    const declaration = (find(update, (n) => ts.isVariableDeclaration(n)) as ts.VariableDeclaration[])
+      .find((d) => d.name.getText(source) === expression.text);
+    assert.ok(declaration?.initializer && ts.isObjectLiteralExpression(declaration.initializer));
+    return declaration.initializer.properties.map((p) => p.name?.getText(source) ?? p.getText(source));
+  };
+  const partial = writes.find((w) => w.verb === 'update')!;
+  assert.deepEqual(fieldsOf(partial.args[1]).sort(), ['familyName', 'givenName', 'links', 'public', 'uid', 'updatedAt']);
+  assert.match(update.getText(source), /if \(payload === null\) batch\.update\(profileRef, fields\);\s*else batch\.set\(profileRef, \{ \.\.\.fields, \.\.\.payload \}\);/);
+
+  const rename = method('renameProfile').getText(source);
+  assert.match(rename, /if \(payload !== null\) \{\s*const batch = writeBatch\(db\);\s*move\(batch, payload\);\s*await batch\.commit\(\);\s*return;\s*\}/);
+  assert.match(rename, /await runTransaction\(db, async \(tx\) => \{\s*const published = await tx\.get\(oldRef\);/);
+  assert.match(rename, /move\(tx, publishedPayload\(profile\)\);/);
+});

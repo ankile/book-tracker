@@ -67,43 +67,42 @@ test('PlanQueue stops its drag frame loop and key listener on unmount', () => {
 
 // The listeners behind /me's publish gate and /to-read's budget state. Each
 // must deliver metadata-only snapshots (or the state never reaches "server
-// confirmed"), record the state only once its snapshot decodes, and
-// withdraw it when the listener stops or dies: a stopped or failed listener
-// leaves retained data that nothing confirms any more.
-test('db.ts state listeners deliver metadata changes and withdraw their state on stop and on error', () => {
+// confirmed"), record the state only through recordDecode (after its
+// snapshot decodes; 'failed' when it throws, listener-state.test.ts), mark
+// it failed when the listener dies, and reset it when the listener stops:
+// a stopped or failed listener leaves retained data that nothing confirms
+// any more.
+test('db.ts state listeners deliver metadata changes, fail on error and reset on stop', () => {
   const db = source('src/lib/firebase/db.ts');
   const listeners = [
-    { name: 'authors', stores: 'catalogAuthorsStateStores', key: 'CATALOG_AUTHORS_KEY', label: 'load the author catalog' },
-    { name: 'books', stores: 'allBooksStateStores', key: 'userId', label: 'load your books' },
-    { name: 'profile', stores: 'profileStateStores', key: 'userId', label: 'load your public profile' },
-    { name: 'history', stores: 'historyStateStores', key: 'userId', label: 'load reading sessions' },
-    { name: 'recent-history', stores: 'recentReadingStateStores', key: 'key', label: 'load recent reading sessions' },
+    { name: 'authors', states: 'catalogAuthorsStates', key: 'CATALOG_AUTHORS_KEY', label: 'load the author catalog' },
+    { name: 'books', states: 'allBooksStates', key: 'userId', label: 'load your books' },
+    { name: 'profile', states: 'profileStates', key: 'userId', label: 'load your public profile' },
+    { name: 'history', states: 'historyStates', key: 'userId', label: 'load reading sessions' },
+    { name: 'recent-history', states: 'recentReadingStates', key: 'key', label: 'load recent reading sessions' },
   ];
-  for (const { name, stores, key, label } of listeners) {
+  for (const { name, states, key, label } of listeners) {
     const start = db.indexOf(`diagnosticSnapshot('${name}',`);
     assert.ok(start > 0, name);
     const teardownStart = db.indexOf('return () => {', start);
     const callback = db.slice(start, teardownStart);
     const teardown = db.slice(teardownStart, db.indexOf('};', teardownStart));
-    // The state is recorded through recordedDecode, after the decode; the
-    // only direct record is the profile's unchanged-snapshot shortcut.
-    assert.ok(callback.includes(`recordedDecode(${stores}, ${key}, snapshot.metadata, () =>`), `${name} records its state after decoding`);
-    const direct = callback.split(`setSnapshotState(${stores}, ${key}, snapshot.metadata);`).length - 1;
-    assert.equal(direct, name === 'profile' ? 1 : 0, `${name} records no state ahead of its decode`);
+    assert.ok(callback.includes(`${states}.recordDecode(${key}, snapshot.metadata, () => decode(snapshot))`), `${name} records its state after decoding`);
+    assert.doesNotMatch(callback, new RegExp(`${states}\\.(?:fail|stop)\\(`), `${name} records no state outside recordDecode`);
     assert.ok(
-      callback.includes(`}, listenErrorWithState('${label}', ${stores}, ${key}), { includeMetadataChanges: true });`),
-      `${name} delivers metadata changes and withdraws its state on error`,
+      callback.includes(`}, listenErrorWithState('${label}', ${states}, ${key}), { includeMetadataChanges: true });`),
+      `${name} delivers metadata changes and fails its state on error`,
     );
     assert.match(teardown, /stop\(\);/, name);
-    assert.ok(teardown.includes(`setSnapshotState(${stores}, ${key}, undefined);`), `${name} withdraws its state on stop`);
+    assert.ok(teardown.includes(`${states}.stop(${key});`), `${name} resets its state on stop`);
   }
-  const recorded = db.slice(db.indexOf('function recordedDecode<T>('));
-  assert.match(recorded.slice(0, recorded.indexOf('\n}\n')), /decodeThenRecord\(decode, \(succeeded\) => setSnapshotState\(stores, key, succeeded \? metadata : undefined\)\)/);
-  const profile = db.slice(db.indexOf("diagnosticSnapshot('profile',"));
-  assert.match(profile, /return;\n {8}\}\n(?: {8}\/\/.*\n)* {8}delivered = false;/, 'a profile snapshot that fails to decode leaves the next one to decode again');
+  // The profile listener's unchanged-snapshot shortcut lives in
+  // wholeSnapshotDecoder (snapshot-decode.test.ts).
+  const profile = db.slice(db.indexOf('static getMyProfile('));
+  assert.match(profile.slice(0, profile.indexOf('\n  }\n')), /const decode = wholeSnapshotDecoder\(/);
   const onError = db.slice(db.indexOf('function listenErrorWithState('));
   const body = onError.slice(0, onError.indexOf('\n}\n'));
-  assert.match(body, /return \(error: FirestoreError\) => \{\s*setSnapshotState\(stores, key, undefined\);\s*report\(error\);/);
+  assert.match(body, /return \(error: FirestoreError\) => \{\s*states\.fail\(key\);\s*report\(error\);/);
 });
 
 test('db.ts reads word estimates under the per-edition refresh and stores its stamps', () => {
@@ -134,14 +133,22 @@ test('db.ts listens to the windowed sessions through the query the rules test ru
   );
 });
 
-test('/me edits an existing profile with the published stats unless its inputs are confirmed', () => {
+test('/me edits an existing profile with fresh stats or none, and creates only from a confirmed "no profile"', () => {
   const me = source('src/routes/me/+page.svelte');
-  assert.match(me, /return profileEditPayload\(syncInputsConfirmed, profile, \(\) => buildProfilePayload\(books, sessionDays, profileRecords\)\);/);
+  assert.match(me, /return profileEditPayload\(syncInputsConfirmed, \(\) => buildProfilePayload\(books, sessionDays, profileRecords\)\);/);
   // Only creating a profile (born private) builds stats directly; every
   // write to an existing one goes through editPayload.
   assert.equal(me.match(/\.\.\.buildProfilePayload\(/g)?.length, 1);
   assert.match(me, /await Database\.createProfile\(\{[^}]*\.\.\.buildProfilePayload\(books, sessionDays, profileRecords\),\s*\}\);/);
-  assert.equal(me.match(/\.\.\.editPayload\(myProfile, books\),/g)?.length, 3);
+  assert.equal(me.match(/payload: editPayload\(books\),/g)?.length, 3);
+  assert.doesNotMatch(me, /\.\.\.editPayload\(/);
+  // A "no profile" from the cache is no proof: the create waits for the
+  // profile listener's server confirmation.
+  const save = me.slice(me.indexOf('async function saveProfile()'));
+  const gate = save.indexOf('if (!myProfile && !profileInputsConfirmed([profileState])) {');
+  assert.ok(gate > 0, 'saveProfile gates creation');
+  assert.ok(gate < save.indexOf('await Database.createProfile('), 'before it creates');
+  assert.match(save.slice(gate, save.indexOf('}', gate)), /return;/);
 });
 
 test('/to-read keeps the loaded sessions while a re-anchored window loads', () => {
@@ -151,5 +158,5 @@ test('/to-read keeps the loaded sessions while a re-anchored window loads', () =
     page,
     /const recentSessions = \$derived\(\s*heldSessions !== undefined && heldSessions\.userId === userId \? heldSessions\.sessions : undefined,\s*\);/,
   );
-  assert.match(page, /const loading = \$derived\(allBooks === undefined \|\| plan === undefined \|\| recentSessions === undefined\);/);
+  assert.match(page, /const loading = \$derived\(planPageLoading\(\{\s*booksLoaded: allBooks !== undefined,\s*planLoaded: plan !== undefined,\s*sessionsLoaded: recentSessions !== undefined,\s*historyState,\s*\}\)\);/);
 });

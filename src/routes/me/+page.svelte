@@ -12,7 +12,7 @@
   import ProfileLinks from '$lib/components/ProfileLinks.svelte';
   import StatCard from '$lib/components/StatCard.svelte';
   import StatGrid from '$lib/components/StatGrid.svelte';
-  import { Database, type BookSharingSettings, type SnapshotState } from '$lib/firebase/db.ts';
+  import { Database, type BookSharingSettings, type ListenerState } from '$lib/firebase/db.ts';
   import TimeTrackingSettings from '$lib/components/TimeTrackingSettings.svelte';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
@@ -294,6 +294,16 @@
       profileError = 'Profile slug: 3–30 characters, lowercase letters, numbers, and dashes.';
       return;
     }
+    // "No profile" from a cache that may be behind is no proof there is
+    // none: a create under a slug this account already holds (made on
+    // another device) reads to the rules as an update of our own doc, and
+    // would replace it, links, visibility and stats included.
+    if (!myProfile && !profileInputsConfirmed([profileState])) {
+      profileError = profileState === 'failed'
+        ? 'Your profile could not be loaded. Reload the page and try again.'
+        : 'Still checking with the server whether you already have a profile. Try again in a moment.';
+      return;
+    }
     savingProfile = true;
     profileError = '';
     profileSaved = false;
@@ -310,14 +320,14 @@
         await Database.updateProfile({
           userId: currentUser.uid, username: chosenSlug, ...names,
           links: myProfile.links ?? [], isPublic: myProfile.public,
-          ...editPayload(myProfile, books),
+          payload: editPayload(books),
         });
       } else {
         await Database.renameProfile({
           userId: currentUser.uid, oldUsername: myProfile.username, newUsername: chosenSlug,
           ...names, links: myProfile.links ?? [], isPublic: myProfile.public,
           isDiscoverable: profileDiscoverable,
-          ...editPayload(myProfile, books),
+          payload: editPayload(books),
         });
       }
       profileGivenName = chosenGiven;
@@ -362,13 +372,14 @@
   }
 
   // The stats an explicit edit of an existing profile writes: fresh from
-  // server-confirmed inputs, else the published copy (profileEditPayload).
-  function editPayload(profile: Profile, books: typeof analyticsBooks): ProfilePayload {
-    return profileEditPayload(syncInputsConfirmed, profile, () => buildProfilePayload(books, sessionDays, profileRecords));
+  // server-confirmed inputs, else none, leaving the server's stats alone
+  // (profileEditPayload).
+  function editPayload(books: typeof analyticsBooks): ProfilePayload | null {
+    return profileEditPayload(syncInputsConfirmed, () => buildProfilePayload(books, sessionDays, profileRecords));
   }
 
-  // Full-doc rewrite from the current profile plus its stats (editPayload);
-  // overrides carry the one field an immediate-write control (visibility
+  // Rewrite of the current profile's fields, plus its stats when the inputs
+  // are confirmed (editPayload); overrides carry the one field an immediate-write control (visibility
   // checkbox, handle add/remove) is changing.
   interface ProfileOverrides {
     isPublic?: boolean;
@@ -392,7 +403,7 @@
       familyName: myProfile.familyName ?? '',
       links: myProfile.links ?? [],
       isPublic: myProfile.public,
-      ...editPayload(myProfile, books),
+      payload: editPayload(books),
       ...overrides,
     });
   }
@@ -541,10 +552,10 @@
   // Snapshot state of every listener the published doc is built from: the
   // books, the sessions and the author catalog feed the stats, and the
   // profile itself supplies names, links and visibility.
-  let booksState = $state<SnapshotState | undefined>(undefined);
-  let sessionsState = $state<SnapshotState | undefined>(undefined);
-  let authorsState = $state<SnapshotState | undefined>(undefined);
-  let profileState = $state<SnapshotState | undefined>(undefined);
+  let booksState = $state<ListenerState>(undefined);
+  let sessionsState = $state<ListenerState>(undefined);
+  let authorsState = $state<ListenerState>(undefined);
+  let profileState = $state<ListenerState>(undefined);
   $effect(() => {
     if (!userId) return;
     return Database.getAllBooksState(userId).subscribe((state) => (booksState = state));

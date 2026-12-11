@@ -28,8 +28,10 @@ import {
   persistentSingleTabManager,
   type FirestoreError,
   type QueryDocumentSnapshot,
+  type QuerySnapshot,
+  type DocumentReference,
 } from 'firebase/firestore';
-import { derived, get, writable, type Readable, type Unsubscriber, type Writable } from 'svelte/store';
+import { derived, type Readable, type Unsubscriber } from 'svelte/store';
 import { FirebaseError } from 'firebase/app';
 import { app } from './index.ts';
 import { auth } from './auth.ts';
@@ -86,6 +88,7 @@ import type {
 } from '../interfaces/profile.ts';
 import type { BookUpdate, ReadingSession } from '../interfaces/reading.ts';
 import { resolveProfileView } from '../utils/profileRead.ts';
+import { publishedPayload } from '../utils/stats.ts';
 import {
   decodeCatalogAuthor,
   decodeBook,
@@ -103,7 +106,9 @@ import {
   type UserDocument,
 } from './decoders.ts';
 import { ensureCatalogAuthors } from './functions.ts';
-import { decodeThenRecord, snapshotDecoder } from './snapshotDecode.ts';
+import { snapshotDecoder, wholeSnapshotDecoder } from './snapshotDecode.ts';
+import { ListenerStates, type ListenerState } from './listenerState.ts';
+export type { ListenerState } from './listenerState.ts';
 import { recentReadingQuery } from './recentReadingQuery.ts';
 import {
   EditionServerReads,
@@ -198,66 +203,21 @@ const bookSharingStores = new Map<string, Readable<BookSharingSettings | null | 
 const bookUpdatesStores = new Map<string, Readable<BookUpdate[]>>();
 const allReadingSessionsStores = new Map<string, Readable<BookUpdate[] | undefined>>();
 const recentReadingStores = new Map<string, Readable<BookUpdate[] | undefined>>();
-// Companion to a listener's data store: the metadata of its latest
-// snapshot, so the planner can say whether the sessions it averaged are
-// cache-only or still have local writes waiting (docs/to-read-plan.md), and
-// /me publishes its profile only from server-confirmed inputs. Undefined
-// until the listener has delivered, and again once it stops: the retained
-// data is then no longer confirmed by anything, so a remount must wait for
-// the restarted listener before it may treat that data as current.
-export interface SnapshotState {
-  fromCache: boolean;
-  hasPendingWrites: boolean;
-}
-type StateStores = Map<string, Writable<SnapshotState | undefined>>;
-const historyStateStores: StateStores = new Map();
-const recentReadingStateStores: StateStores = new Map();
-const allBooksStateStores: StateStores = new Map();
-const profileStateStores: StateStores = new Map();
-const catalogAuthorsStateStores: StateStores = new Map();
-function snapshotState(stores: StateStores, key: string): Writable<SnapshotState | undefined> {
-  let store = stores.get(key);
-  if (store === undefined) {
-    store = writable<SnapshotState | undefined>(undefined);
-    stores.set(key, store);
-  }
-  return store;
-}
-// Writes only a real change: every subscriber reruns on a set.
-function setSnapshotState(
-  stores: StateStores,
-  key: string,
-  metadata: { fromCache: boolean; hasPendingWrites: boolean } | undefined,
-): void {
-  const store = snapshotState(stores, key);
-  const previous = get(store);
-  if (metadata === undefined) {
-    if (previous !== undefined) store.set(undefined);
-    return;
-  }
-  if (previous?.fromCache === metadata.fromCache && previous.hasPendingWrites === metadata.hasPendingWrites) return;
-  store.set({ fromCache: metadata.fromCache, hasPendingWrites: metadata.hasPendingWrites });
-}
-function readSnapshotState(stores: StateStores, key: string): Readable<SnapshotState | undefined> {
-  return { subscribe: snapshotState(stores, key).subscribe };
-}
-// A snapshot's state is recorded once it decodes and withdrawn when the
-// decode throws (snapshotDecode.ts).
-function recordedDecode<T>(
-  stores: StateStores,
-  key: string,
-  metadata: { fromCache: boolean; hasPendingWrites: boolean },
-  decode: () => T,
-): T {
-  return decodeThenRecord(decode, (succeeded) => setSnapshotState(stores, key, succeeded ? metadata : undefined));
-}
-// The error path of a listener with a state store. The listener is dead once
-// its error fires, so its state must stop vouching for the data it left
-// behind: /me's publish gate would otherwise stay open on frozen data.
-function listenErrorWithState(label: string, stores: StateStores, key: string) {
+// Each state listener's state (listenerState.ts): loading, failed, or the
+// metadata of its latest decoded snapshot.
+const historyStates = new ListenerStates();
+const recentReadingStates = new ListenerStates();
+const allBooksStates = new ListenerStates();
+const profileStates = new ListenerStates();
+const catalogAuthorsStates = new ListenerStates();
+// The error path of a listener with a state. The listener is dead once its
+// error fires, so its state must stop vouching for the data it left behind
+// (/me's publish gate would otherwise stay open on frozen data) and must
+// not read as loading either: nothing more will arrive.
+function listenErrorWithState(label: string, states: ListenerStates, key: string) {
   const report = listenError(label);
   return (error: FirestoreError) => {
-    setSnapshotState(stores, key, undefined);
+    states.fail(key);
     report(error);
   };
 }
@@ -278,14 +238,14 @@ const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Autho
     // Metadata changes are delivered so /me can tell when the catalog is
     // server-confirmed; such a snapshot updates only the state.
     const stop = diagnosticSnapshot('authors', query(collection(db, 'catalogAuthors')), (snapshot) => {
-      const authors = recordedDecode(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY, snapshot.metadata, () => decode(snapshot));
+      const authors = catalogAuthorsStates.recordDecode(CATALOG_AUTHORS_KEY, snapshot.metadata, () => decode(snapshot));
       if (authors === null) return;
       authors.sort((a, b) => (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0));
       set(authors);
-    }, listenErrorWithState('load the author catalog', catalogAuthorsStateStores, CATALOG_AUTHORS_KEY), { includeMetadataChanges: true });
+    }, listenErrorWithState('load the author catalog', catalogAuthorsStates, CATALOG_AUTHORS_KEY), { includeMetadataChanges: true });
     return () => {
       stop();
-      setSnapshotState(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY, undefined);
+      catalogAuthorsStates.stop(CATALOG_AUTHORS_KEY);
     };
   },
 );
@@ -348,17 +308,25 @@ function decodeStored<T>(decode: () => T): T {
   }
 }
 
-interface ProfileWrite extends ProfilePayload {
+interface ProfileFields {
   userId: string;
   username: string;
   givenName: string;
   familyName: string;
   links: ProfileLink[];
   isPublic: boolean;
+}
+
+interface ProfileWrite extends ProfileFields, ProfilePayload {}
+
+// An edit of an existing profile. payload is null when the edit must leave
+// the stats on the server as they are (profileEditPayload).
+interface ProfileEditWrite extends ProfileFields {
+  payload: ProfilePayload | null;
   removeDiscovery?: boolean;
 }
 
-interface RenameProfileWrite extends Omit<ProfileWrite, 'username'> {
+interface RenameProfileWrite extends Omit<ProfileEditWrite, 'username' | 'removeDiscovery'> {
   oldUsername: string;
   newUsername: string;
   isDiscoverable: boolean;
@@ -603,18 +571,18 @@ class Database {
       ));
 
       const stop = diagnosticSnapshot('books', q, (snapshot) => {
-        const books = recordedDecode(allBooksStateStores, userId, snapshot.metadata, () => decode(snapshot));
+        const books = allBooksStates.recordDecode(userId, snapshot.metadata, () => decode(snapshot));
         if (books !== null) set(books);
-      }, listenErrorWithState('load your books', allBooksStateStores, userId), { includeMetadataChanges: true });
+      }, listenErrorWithState('load your books', allBooksStates, userId), { includeMetadataChanges: true });
       return () => {
         stop();
-        setSnapshotState(allBooksStateStores, userId, undefined);
+        allBooksStates.stop(userId);
       };
     });
   }
 
-  static getAllBooksState(userId: string): Readable<SnapshotState | undefined> {
-    return readSnapshotState(allBooksStateStores, userId);
+  static getAllBooksState(userId: string): Readable<ListenerState> {
+    return allBooksStates.read(userId);
   }
 
   // The shared author catalog, for autocomplete and the book-list join. One
@@ -630,8 +598,8 @@ class Database {
     return catalogAuthorsStore;
   }
 
-  static getAuthorsState(): Readable<SnapshotState | undefined> {
-    return readSnapshotState(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY);
+  static getAuthorsState(): Readable<ListenerState> {
+    return catalogAuthorsStates.read(CATALOG_AUTHORS_KEY);
   }
 
   // The signed-in user's own public profile doc, found by uid because the
@@ -644,22 +612,11 @@ class Database {
   static getMyProfile(userId: string): Readable<Profile | null | undefined> {
     return cachedStore(profileStores, userId, undefined, (set) => {
       const q = query(collection(db, 'profiles'), where('uid', '==', userId));
-      let delivered = false;
-
-      const stop = diagnosticSnapshot('profile', q, (snapshot) => {
+      // updatedAt is a serverTimestamp(); the optimistic local snapshot
+      // would otherwise carry null until the server acknowledges.
+      const decode = wholeSnapshotDecoder((snapshot: QuerySnapshot<DocumentData>) => {
         const profileDoc = snapshot.docs[0];
-        if (!snapshot.metadata.fromCache) {
-          ownProfileUsernames.set(userId, new Set(snapshot.docs.map((d) => d.id)));
-        }
-        if (delivered && snapshot.docChanges().length === 0) {
-          setSnapshotState(profileStateStores, userId, snapshot.metadata);
-          return;
-        }
-        // Until this snapshot decodes, the next one decodes again.
-        delivered = false;
-        // updatedAt is a serverTimestamp(); the optimistic local snapshot
-        // would otherwise carry null until the server acknowledges.
-        const profile = recordedDecode(profileStateStores, userId, snapshot.metadata, () => (profileDoc
+        return profileDoc
           ? decodeStored(
             () => decodeProfile(
               profileDoc.id,
@@ -667,20 +624,26 @@ class Database {
               profileDoc.ref.path,
             ),
           )
-          : null));
-        delivered = true;
-        set(profile);
-      }, listenErrorWithState('load your public profile', profileStateStores, userId), { includeMetadataChanges: true });
+          : null;
+      });
+
+      const stop = diagnosticSnapshot('profile', q, (snapshot) => {
+        if (!snapshot.metadata.fromCache) {
+          ownProfileUsernames.set(userId, new Set(snapshot.docs.map((d) => d.id)));
+        }
+        const decoded = profileStates.recordDecode(userId, snapshot.metadata, () => decode(snapshot));
+        if (decoded !== null) set(decoded.value);
+      }, listenErrorWithState('load your public profile', profileStates, userId), { includeMetadataChanges: true });
       return () => {
         stop();
         ownProfileUsernames.delete(userId);
-        setSnapshotState(profileStateStores, userId, undefined);
+        profileStates.stop(userId);
       };
     });
   }
 
-  static getMyProfileState(userId: string): Readable<SnapshotState | undefined> {
-    return readSnapshotState(profileStateStores, userId);
+  static getMyProfileState(userId: string): Readable<ListenerState> {
+    return profileStates.read(userId);
   }
 
   // One-shot read for the /profiles/<username> page; null when the profile
@@ -842,28 +805,30 @@ class Database {
     await batch.commit();
   }
 
-  // Full overwrite with the freshly computed payload (the Me page keeps the
-  // published doc in step with live stats whenever it differs, and the
-  // profile-edit form and visibility checkbox write through here too).
-  static async updateProfile({ userId, username, givenName, familyName, links, isPublic, removeDiscovery = false, stats, records, years, days }: ProfileWrite): Promise<void> {
+  // With a payload: a full overwrite (the Me page keeps the published doc
+  // in step with live stats whenever it differs, and an edit made from
+  // server-confirmed inputs writes fresh stats). Without one: a field-level
+  // update that leaves the stats, records, years and days on the server
+  // untouched, so an edit made from a cache that may be behind cannot roll
+  // back stats another device published. The rules validate the merged
+  // doc, which keeps the server's stats. An update of a profile deleted
+  // elsewhere fails (not-found) instead of resurrecting it.
+  static async updateProfile({ userId, username, givenName, familyName, links, isPublic, removeDiscovery = false, payload }: ProfileEditWrite): Promise<void> {
     const profileRef = doc(db, 'profiles', username);
-    const profile = {
+    const fields = {
       uid: userId,
       public: isPublic,
       givenName,
       familyName,
       links,
-      stats,
-      records,
-      years,
-      days,
       updatedAt: serverTimestamp(),
     };
     // The ownership record rides along on every update too, so a profile
     // from before the record existed converges on the next stats sync
     // instead of waiting for a rename.
     const batch = writeBatch(db);
-    batch.set(profileRef, profile);
+    if (payload === null) batch.update(profileRef, fields);
+    else batch.set(profileRef, { ...fields, ...payload });
     batch.set(doc(db, 'profileOwners', userId), { username });
     if (removeDiscovery) batch.delete(doc(db, 'profileDiscovery', username));
     await batch.commit();
@@ -903,32 +868,53 @@ class Database {
   // profile is never gone or doubled — offline included. A taken new
   // username rejects the whole batch (see createProfile), which is why
   // this, like createProfile, stays out of writeLabels and reports inline.
-  static async renameProfile({ userId, oldUsername, newUsername, givenName, familyName, links, isPublic, isDiscoverable, stats, records, years, days }: RenameProfileWrite): Promise<void> {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'profiles', newUsername), {
-      uid: userId,
-      public: isPublic,
-      givenName,
-      familyName,
-      links,
-      stats,
-      records,
-      years,
-      days,
-      updatedAt: serverTimestamp(),
-    });
-    batch.delete(doc(db, 'profiles', oldUsername));
-    batch.set(doc(db, 'profileOwners', userId), { username: newUsername });
-    if (isDiscoverable) {
-      batch.set(doc(db, 'profileDiscovery', newUsername), {
+  //
+  // The new doc needs stats, so a rename without a payload (inputs not
+  // server-confirmed) cannot leave them alone the way updateProfile does:
+  // it runs as a transaction that copies the stats from the server's copy
+  // of the old doc, never from a cache that may be behind. That needs the
+  // network; offline it fails and says so.
+  static async renameProfile({ userId, oldUsername, newUsername, givenName, familyName, links, isPublic, isDiscoverable, payload }: RenameProfileWrite): Promise<void> {
+    const oldRef = doc(db, 'profiles', oldUsername);
+    const move = (
+      batch: { set(ref: DocumentReference, data: DocumentData): unknown; delete(ref: DocumentReference): unknown },
+      stats: ProfilePayload,
+    ) => {
+      batch.set(doc(db, 'profiles', newUsername), {
         uid: userId,
-        createdAt: serverTimestamp(),
+        public: isPublic,
+        givenName,
+        familyName,
+        links,
+        ...stats,
+        updatedAt: serverTimestamp(),
       });
+      batch.delete(oldRef);
+      batch.set(doc(db, 'profileOwners', userId), { username: newUsername });
+      if (isDiscoverable) {
+        batch.set(doc(db, 'profileDiscovery', newUsername), {
+          uid: userId,
+          createdAt: serverTimestamp(),
+        });
+      }
+      // Always clear the old marker. This is a no-op when it is absent and a
+      // privacy-safe cleanup if local discovery state was stale.
+      batch.delete(doc(db, 'profileDiscovery', oldUsername));
+    };
+    if (payload !== null) {
+      const batch = writeBatch(db);
+      move(batch, payload);
+      await batch.commit();
+      return;
     }
-    // Always clear the old marker. This is a no-op when it is absent and a
-    // privacy-safe cleanup if local discovery state was stale.
-    batch.delete(doc(db, 'profileDiscovery', oldUsername));
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      const published = await tx.get(oldRef);
+      if (!published.exists()) {
+        throw new Error(`The profile "${oldUsername}" no longer exists; reload the page before renaming it.`);
+      }
+      const profile = decodeStored(() => decodeProfile(oldUsername, published.data(), published.ref.path));
+      move(tx, publishedPayload(profile));
+    });
   }
 
   static async deleteProfile({ userId, username }: ProfileDiscoveryWrite): Promise<void> {
@@ -1432,18 +1418,18 @@ class Database {
       // acknowledgement changes no document, but the state reports it. Such
       // a snapshot leaves the session list (and its identity) alone.
       const stop = diagnosticSnapshot('history', q, (snapshot) => {
-        const sessions = recordedDecode(historyStateStores, userId, snapshot.metadata, () => decode(snapshot));
+        const sessions = historyStates.recordDecode(userId, snapshot.metadata, () => decode(snapshot));
         if (sessions !== null) set(sessions);
-      }, listenErrorWithState('load reading sessions', historyStateStores, userId), { includeMetadataChanges: true });
+      }, listenErrorWithState('load reading sessions', historyStates, userId), { includeMetadataChanges: true });
       return () => {
         stop();
-        setSnapshotState(historyStateStores, userId, undefined);
+        historyStates.stop(userId);
       };
     });
   }
 
-  static getReadingHistoryState(userId: string): Readable<SnapshotState | undefined> {
-    return readSnapshotState(historyStateStores, userId);
+  static getReadingHistoryState(userId: string): Readable<ListenerState> {
+    return historyStates.read(userId);
   }
 
   // The 'reading' sessions created since `since`: for the planner's daily
@@ -1460,18 +1446,18 @@ class Database {
         () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
       ));
       const stop = diagnosticSnapshot('recent-history', q, (snapshot) => {
-        const sessions = recordedDecode(recentReadingStateStores, key, snapshot.metadata, () => decode(snapshot));
+        const sessions = recentReadingStates.recordDecode(key, snapshot.metadata, () => decode(snapshot));
         if (sessions !== null) set(sessions);
-      }, listenErrorWithState('load recent reading sessions', recentReadingStateStores, key), { includeMetadataChanges: true });
+      }, listenErrorWithState('load recent reading sessions', recentReadingStates, key), { includeMetadataChanges: true });
       return () => {
         stop();
-        setSnapshotState(recentReadingStateStores, key, undefined);
+        recentReadingStates.stop(key);
       };
     });
   }
 
-  static getRecentReadingState(userId: string, since: Date): Readable<SnapshotState | undefined> {
-    return readSnapshotState(recentReadingStateStores, `${userId}:${since.getTime()}`);
+  static getRecentReadingState(userId: string, since: Date): Readable<ListenerState> {
+    return recentReadingStates.read(`${userId}:${since.getTime()}`);
   }
 
   // ---------------------------------------------------------------------
