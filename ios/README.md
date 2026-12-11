@@ -50,7 +50,19 @@ origin check as the site. Its buttons send `hello`, `timer` (a new timer or
 `null`), `stopHandled` and `signedOut`, and it logs every reply and every
 `booktracker-native` stop event. It never sends `register`, so nothing is
 reported to the backend. Lock the simulator (Device > Lock, or Cmd-L) to see the
-Live Activity; push tokens and push-started activities need a real device.
+Live Activity.
+
+Two more Debug launch arguments drive the harness without taps:
+`-BridgeHarnessAutostart` starts a timer once the harness loads, and
+`-SimulateStopAfter <seconds>` performs the Stop intent in the app's process,
+as a lock screen tap would. Nothing can tap the simulator's lock screen from
+the command line.
+
+```sh
+xcrun simctl launch booted com.ankile.booktracker -BridgeHarness -BridgeHarnessAutostart -SimulateStopAfter 15
+```
+
+Push-started activities and end pushes need a real device.
 
 ## Install on a device
 
