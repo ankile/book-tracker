@@ -54,9 +54,12 @@ service cloud.firestore {
              && ack.action == ack.intent.action && ack.acceptedAt is int
              && v2Intent(ack.intent, operationId);
     }
+    // clockOffset: the server's last measured offset from this device's
+    // clock (absent from older clients); the worker corrects stop times by it.
     function v2InitialQueue(row, operationId) {
       return row.keys().hasAll(['version','intent','status','createdAt','attempts','claimedAt','retryAt','prepared','errorCode','successorId','resolution','rowCounted'])
-             && row.keys().hasOnly(['version','intent','status','createdAt','attempts','claimedAt','retryAt','prepared','errorCode','successorId','resolution','rowCounted'])
+             && row.keys().hasOnly(['version','intent','status','createdAt','attempts','claimedAt','retryAt','prepared','errorCode','successorId','resolution','rowCounted','clockOffset'])
+             && (row.get('clockOffset', null) == null || row.clockOffset is int)
              && row.version == 2 && row.status == 'pending' && row.attempts == 0
              && row.createdAt is int && row.claimedAt == null && row.retryAt == null
              && row.rowCounted == false && row.prepared == null && row.errorCode == null && row.successorId == null && row.resolution == null

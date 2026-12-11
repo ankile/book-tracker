@@ -15,11 +15,52 @@ process.env.FIRESTORE_EMULATOR_HOST = DEAD_EMULATOR_HOST;
 process.env.FIREBASE_AUTH_EMULATOR_HOST = DEAD_EMULATOR_HOST;
 process.env.GOOGLE_APPLICATION_CREDENTIALS = MISSING_CREDENTIALS_PATH;
 
-global.fetch = async () => {
+// No Functions unit test may reach the network: a forgotten mock would send
+// a real request to production Threeggle (threeggleEndpoint() defaults to it
+// outside the emulator) or Toggl. The request is refused, and because code
+// under test may catch that refusal (the timer queue turns a failed send
+// into a pending retry), every refused call also fails the test that made
+// it, and a call made outside any test fails the run. A test that mocks
+// fetch with t.mock.method(global, "fetch", ...) replaces this guard for
+// its own duration only.
+const unmockedFetches: string[] = [];
+function fetchTarget(input: unknown): string {
+  if (input instanceof Request) return input.url;
+  return String(input);
+}
+global.fetch = async (input: string | URL | Request) => {
+  const target = fetchTarget(input);
+  unmockedFetches.push(target);
   throw new Error(
-    "Network access is disabled in Functions unit tests. Mock fetch explicitly.",
+    `Network access is disabled in Functions unit tests (fetch ${target}). Mock fetch explicitly.`,
   );
 };
+function unmockedFetchFailure(): Error | null {
+  if (!unmockedFetches.length) return null;
+  return new Error(
+    `Unmocked network fetch: ${unmockedFetches.splice(0).join(", ")}`,
+  );
+}
+// Only in a process whose entry is a test file: a hook makes node:test
+// report a run, so the --test runner that spawns one process per file, or
+// a script that loads this preload, would otherwise print a report of its
+// own. Those still fail the run on exit below.
+if (
+  /\.test\.[cm]?[jt]s$/.test(process.argv[1] ?? "") &&
+  !process.execArgv.includes("--test")
+) {
+  const {afterEach}: typeof import("node:test") = require("node:test");
+  afterEach(() => {
+    const failure = unmockedFetchFailure();
+    if (failure) throw failure;
+  });
+}
+process.on("exit", () => {
+  const failure = unmockedFetchFailure();
+  if (!failure) return;
+  console.error(failure.message);
+  process.exitCode = 1;
+});
 
 module.exports = {
   DEAD_EMULATOR_HOST,

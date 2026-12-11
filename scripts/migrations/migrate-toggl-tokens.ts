@@ -16,7 +16,7 @@
 //   node scripts/migrations/migrate-toggl-tokens.ts                    # emulator dry-run
 //   node scripts/migrations/migrate-toggl-tokens.ts --apply            # emulator apply
 //   node scripts/migrations/migrate-toggl-tokens.ts --prod             # prod dry-run
-//   node scripts/migrations/migrate-toggl-tokens.ts --prod --apply [--rotate]
+//   node scripts/migrations/migrate-toggl-tokens.ts --prod --apply [--rotate]   # --rotate: --prod only
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { parseFlags, connect, openDatabase } from '../../migrate-lib.ts';
 
@@ -24,6 +24,10 @@ const argv = process.argv.slice(2);
 const rotateFlag = argv.includes('--rotate');
 const flags = parseFlags(argv.filter((arg) => arg !== '--rotate'));
 if (rotateFlag && !flags.apply) throw new Error('--rotate changes the credential at Toggl; it needs --apply');
+// Rotation always calls real Toggl. Against the emulator, which may hold a
+// production snapshot with the owner's real token, it would rotate that
+// token at Toggl from a rehearsal, so it runs against --prod only.
+if (rotateFlag && !flags.prod) throw new Error('--rotate calls real Toggl; it needs --prod, never the emulator');
 const { db } = await connect({ ...flags, confirmWrite: flags.apply });
 const secretsDb = openDatabase('secrets');
 const tag = flags.apply ? 'MIGRATE' : 'DRY';

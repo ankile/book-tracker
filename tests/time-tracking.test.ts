@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
+  CLOCK_TOLERANCE_MS,
+  clockCorrection,
+  correctedStop,
   decodeConnection,
   decodeTimerV2,
   decodeClaimV2,
@@ -137,7 +140,7 @@ test("v2 timers and claims decode known states and reject provider-reference con
   );
 });
 test("retained queues keep original intent independently of normalized frozen requests", () => {
-  const row = initialQueue(intent, Date.now());
+  const row = initialQueue(intent, Date.now(), null);
   row.prepared = {
     provider: "threeggle",
     request: {
@@ -266,4 +269,32 @@ test("the time-tracking contract files match the copies pinned with Threeggle", 
         "this pin and Threeggle's pin in the same change.",
     );
   }
+});
+
+// A row keeps the device's intent; clockOffset (server minus device clock,
+// measured on delivery) is what the worker adds to the device's times.
+test("queue rows decode with a clock offset, without one (older rows), and refuse a malformed one", () => {
+  const measured = initialQueue(intent, Date.now(), 7_200_000);
+  assert.deepEqual(decodeQueueV2(measured), measured);
+  assert.equal(decodeQueueV2({ ...measured, clockOffset: null }).clockOffset, null);
+  const { clockOffset: _dropped, ...older } = measured;
+  assert.equal(decodeQueueV2(older).clockOffset, null);
+  for (const clockOffset of ["7200000", 1.5, Number.MAX_SAFE_INTEGER + 2, undefined])
+    assert.throws(() => decodeQueueV2({ ...measured, clockOffset }), String(clockOffset));
+});
+
+test("a stop is moved onto the server's clock beyond the tolerance only, its start only for a local timer", () => {
+  const behind = 2 * 3_600_000;
+  const local: TimerIntent = { ...intent, action: "stop", remote: null };
+  const remote: TimerIntent = { ...local, remote: { provider: "threeggle", entryKey: "k" } };
+  const start = Date.parse(local.start),
+    end = Date.parse(local.end ?? "");
+  assert.deepEqual(correctedStop(local, behind), { start: start + behind, end: end + behind });
+  assert.deepEqual(correctedStop(local, -behind), { start: start - behind, end: end - behind });
+  assert.deepEqual(correctedStop(remote, behind), { start, end: end + behind });
+  for (const small of [null, 0, CLOCK_TOLERANCE_MS, -CLOCK_TOLERANCE_MS])
+    assert.deepEqual(correctedStop(remote, small), { start, end }, String(small));
+  assert.equal(clockCorrection(CLOCK_TOLERANCE_MS + 1), CLOCK_TOLERANCE_MS + 1);
+  assert.equal(clockCorrection(-CLOCK_TOLERANCE_MS - 1), -CLOCK_TOLERANCE_MS - 1);
+  assert.throws(() => correctedStop({ ...local, action: "start", end: null }, behind));
 });

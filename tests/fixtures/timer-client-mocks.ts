@@ -87,12 +87,12 @@ export async function getDocFromServer(ref: { path: string }) {
   if (override) return override();
   return snapshot(state.docs.get(ref.path));
 }
-type Filter = { field: string; value: unknown };
+type Filter = { field: string; op: '==' | '>='; value: unknown };
 export function collection(_db: unknown, ...segments: string[]): { path: string } {
   return { path: segments.join('/') };
 }
-export function where(field: string, _op: '==', value: unknown): Filter {
-  return { field, value };
+export function where(field: string, op: '==' | '>=', value: unknown): Filter {
+  return { field, op, value };
 }
 export function limit(count: number): { limit: number } {
   return { limit: count };
@@ -100,12 +100,15 @@ export function limit(count: number): { limit: number } {
 export function query(ref: { path: string }, ...constraints: (Filter | { limit: number })[]) {
   return { path: ref.path, filters: constraints.filter((c): c is Filter => 'field' in c) };
 }
-// Equality filters over the documents directly inside the collection.
+// Equality and lower-bound filters over the documents directly inside the
+// collection.
 export async function getDocsFromServer(q: { path: string; filters: Filter[] }) {
   const docs = [...state.docs.entries()]
     .filter(([path, data]) =>
       path.startsWith(`${q.path}/`) && !path.slice(q.path.length + 1).includes('/') &&
-      q.filters.every((filter) => data[filter.field] === filter.value))
+      q.filters.every((filter) => filter.op === '=='
+        ? data[filter.field] === filter.value
+        : (data[filter.field] as number) >= (filter.value as number)))
     .map(([, data]) => snapshot(data));
   return { docs };
 }

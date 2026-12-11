@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {deleteApp, initializeApp} from 'firebase-admin/app';
@@ -68,4 +71,78 @@ test('Admin emulator tests contain direct single-file runs before Firebase impor
       `${relativePath} must load the fail-closed Firebase setup first`,
     );
   }
+});
+
+// Runs one test file under the root preload, as `npm run test:unit` does.
+function runUnderSetup(source: string): {status: number | null; output: string} {
+  const directory = mkdtempSync(join(tmpdir(), 'fetch-guard-'));
+  try {
+    const file = join(directory, 'probe.test.mjs');
+    writeFileSync(file, source);
+    const env = {...process.env};
+    delete env.NODE_TEST_CONTEXT; // the probe is a run of its own
+    const result = spawnSync(process.execPath, ['--import', setupPath, '--test', file], {
+      encoding: 'utf8', env, timeout: 30_000,
+    });
+    return {status: result.status, output: result.stdout + result.stderr};
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+}
+
+test('an unmocked fetch to a real service fails its test even when the refusal is swallowed', () => {
+  const result = runUnderSetup(`
+    import test from 'node:test';
+    test('forgot to mock fetch', async () => {
+      try {
+        await fetch('https://flexible-lapwing-141.convex.site/api/time-tracking/v1', {method: 'POST'});
+      } catch {}
+    });
+  `);
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Unmocked network fetch: https:\/\/flexible-lapwing-141\.convex\.site/);
+});
+
+test('loopback emulators stay reachable and a t.mock.method fetch still answers', () => {
+  const result = runUnderSetup(`
+    import assert from 'node:assert/strict';
+    import test from 'node:test';
+    test('loopback is not refused by the guard', async () => {
+      const error = await fetch('http://127.0.0.1:1/').then(() => null, (failure) => failure);
+      assert.ok(error instanceof Error);
+      assert.doesNotMatch(error.message, /Network access is disabled/);
+    });
+    test('mocked', async (t) => {
+      t.mock.method(globalThis, 'fetch', async () => new Response('mocked'));
+      assert.equal(await (await fetch('https://api.track.toggl.com/api/v9/me')).text(), 'mocked');
+    });
+  `);
+  assert.equal(result.status, 0, result.output);
+});
+
+test('an unmocked fetch outside any test fails the run', () => {
+  const result = runUnderSetup(`
+    import test from 'node:test';
+    test('passes', () => {});
+    test.after(async () => {
+      try {
+        await fetch('https://api.track.toggl.com/api/v9/me');
+      } catch {}
+    });
+  `);
+  assert.notEqual(result.status, 0, result.output);
+  assert.match(result.output, /Unmocked network fetch: https:\/\/api\.track\.toggl\.com/);
+});
+
+// Root scripts reach Toggl or Threeggle only against an explicit production
+// target. The token migration's --rotate calls real Toggl; against the
+// emulator (which may hold a production snapshot) it would rotate the
+// owner's real token, so it refuses before connecting anywhere.
+test('the token migration refuses --rotate against the emulator', () => {
+  const script = fileURLToPath(new URL('../scripts/migrations/migrate-toggl-tokens.ts', import.meta.url));
+  const result = spawnSync(process.execPath, ['--import', setupPath, script, '--apply', '--rotate'], {
+    encoding: 'utf8', env: process.env, timeout: 30_000,
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /--rotate calls real Toggl; it needs --prod/);
 });

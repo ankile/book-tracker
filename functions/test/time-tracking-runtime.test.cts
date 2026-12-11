@@ -193,7 +193,7 @@ test("accept reads its five documents in one getAll and never a quota counter", 
     [`users/${uid}/timerLifecycle/current`]: {version: 2, state: "idle", cleared: null},
   });
   const start = intent("start");
-  const claimed = await queueModule.acceptTimerIntent(uid, start, null);
+  const claimed = await queueModule.acceptTimerIntent(uid, start, null, null);
   assert.ok(claimed);
   assert.equal(claimed.status, "processing");
   assert.deepEqual(store.transactionReads, [[
@@ -222,7 +222,7 @@ test("a queued stop claims, persists and records with one getAll each, recording
     ...docs,
     [`users/${uid}/books/book`]: {title: "The Book", activeTimer: stopping},
     [`users/${uid}/timerLifecycle/current`]: claimV2("book", stopping),
-    [queuePath]: {...initialQueue(stop, Date.now()), rowCounted: true},
+    [queuePath]: {...initialQueue(stop, Date.now(), null), rowCounted: true},
   });
   const requests: string[] = [];
   t.mock.method(global, "fetch", async (url: string, init: RequestInit) => {
@@ -251,7 +251,7 @@ test("a queued stop claims, persists and records with one getAll each, recording
 test("an inline Toggl 429 becomes a queued retry at once instead of sleeping in the tap", {timeout: 5000}, async (t) => {
   const {docs, stop} = runningTimer();
   const store = installStore(t, docs);
-  const claimed = await queueModule.acceptTimerIntent(uid, stop, null);
+  const claimed = await queueModule.acceptTimerIntent(uid, stop, null, null);
   assert.ok(claimed);
   assert.equal(claimed.prepared?.provider === "toggl" && claimed.prepared.action, "stop_now");
   const fetches = t.mock.method(global, "fetch", async () => new Response("", {status: 429}));
@@ -275,7 +275,7 @@ test("a redelivered stop_now stops at the tap time, not at Toggl's clock", {time
     end: new Date(Math.floor((Date.now() - 5000) / 1000) * 1000).toISOString(),
   };
   const store = installStore(t, docs);
-  const claimed = await queueModule.acceptTimerIntent(uid, stop, null);
+  const claimed = await queueModule.acceptTimerIntent(uid, stop, null, null);
   assert.ok(claimed);
   const limited = t.mock.method(global, "fetch", async () => new Response("", {status: 429}));
   await queueModule.processTimerQueue(uid, stop.operationId, {item: claimed, token: "toggl-token"});
@@ -309,7 +309,7 @@ test("a redelivered stop_now from a client clock running ahead never stops in th
   const running = runningTimer();
   const stop: TimerIntent = {...running.stop, end: new Date(Date.now() + 600000).toISOString()};
   const store = installStore(t, running.docs);
-  assert.ok(await queueModule.acceptTimerIntent(uid, stop, null));
+  assert.ok(await queueModule.acceptTimerIntent(uid, stop, null, null));
   // Its inline delivery was lost: the row waits for a redelivery.
   const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
   store.docs[queuePath] = {...store.docs[queuePath], status: "pending", claimedAt: Date.now() - 600000};
@@ -329,7 +329,7 @@ test("a redelivered stop_now keeps an entry Toggl already completed", async (t) 
   const running = runningTimer();
   const stop: TimerIntent = {...running.stop, end: new Date(Math.floor((Date.now() - 60000) / 1000) * 1000).toISOString()};
   const store = installStore(t, running.docs);
-  assert.ok(await queueModule.acceptTimerIntent(uid, stop, null));
+  assert.ok(await queueModule.acceptTimerIntent(uid, stop, null, null));
   // The inline PATCH stopped the entry but its answer was lost.
   const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
   store.docs[queuePath] = {...store.docs[queuePath], status: "pending", claimedAt: Date.now() - 600000};
@@ -355,7 +355,7 @@ test("an inline Toggl 429 on a start also becomes a queued retry and leaves the 
     [`users/${uid}/timerLifecycle/current`]: {version: 2, state: "idle", cleared: null},
   });
   const start = intent("start");
-  const claimed = await queueModule.acceptTimerIntent(uid, start, null);
+  const claimed = await queueModule.acceptTimerIntent(uid, start, null, null);
   assert.ok(claimed);
   const fetches = t.mock.method(global, "fetch", async () => new Response("", {status: 429}));
   await queueModule.processTimerQueue(uid, start.operationId, {item: claimed, token: "toggl-token"});
@@ -377,7 +377,7 @@ const replaced: Connection = {...connection, revision: "revision-b"};
 test("the queue claim refuses a row whose connection changed, leaving it unclaimed", async (t) => {
   const {docs, stop} = runningTimer();
   const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
-  const row = {...initialQueue(stop, Date.now()), rowCounted: true};
+  const row = {...initialQueue(stop, Date.now(), null), rowCounted: true};
   const store = installStore(t, {...docs, [`users/${uid}`]: {uid, timeTracking: replaced}, [queuePath]: row});
   const fetches = t.mock.method(global, "fetch", async () => json({}));
   await assert.rejects(queueModule.processTimerQueue(uid, stop.operationId), {code: "failed-precondition"});
@@ -392,7 +392,7 @@ test("the persist step refuses a claimed row whose connection changed before its
     [`users/${uid}/timerLifecycle/current`]: {version: 2, state: "idle", cleared: null},
   });
   const start = intent("start");
-  const claimed = await queueModule.acceptTimerIntent(uid, start, null);
+  const claimed = await queueModule.acceptTimerIntent(uid, start, null, null);
   assert.ok(claimed);
   // An inline Toggl start is ambiguous, so it still runs the persist step.
   store.docs[`users/${uid}`] = {uid, timeTracking: replaced};
@@ -517,7 +517,7 @@ test("the queue trigger keeps its 540 s timeout and Eventarc retry", () => {
 function leasedRow(t: TestContext, claimedAt: number) {
   const start = intent("start");
   const row = {
-    ...initialQueue(start, Date.now()),
+    ...initialQueue(start, Date.now(), null),
     status: "processing",
     attempts: 1,
     claimedAt,
@@ -667,4 +667,220 @@ test("a start refused with running_changed is not reported as an operation failu
   assert.equal(reportsFailure("start", {status: "paused", code: "unauthorized"}), true);
   assert.equal(reportsFailure("stop", {status: "outcome-unknown", code: null}), true);
   assert.equal(reportsFailure("start", {status: "synced", code: null}), false);
+});
+
+// --- Device clock skew ------------------------------------------------------
+// A device whose clock runs two hours behind the server's. Each delivery
+// that sends its device time (sentAt) is measured; the times the server
+// sends to a provider are the device's taps moved onto the server's clock.
+const BEHIND = 2 * 3_600_000;
+const threeggleConnection: Connection = {
+  provider: "threeggle", revision: "revision-t", serviceId: "service", accountId: "account", projectId: "reading",
+};
+function useThreeggle(t: TestContext) {
+  const saved = process.env.THREEGGLE_API_URL;
+  process.env.THREEGGLE_API_URL = "https://threeggle.example/api/time-tracking/v1";
+  t.after(() => {
+    if (saved === undefined) delete process.env.THREEGGLE_API_URL;
+    else process.env.THREEGGLE_API_URL = saved;
+  });
+}
+const unavailable = () => json({apiVersion: 1, ok: false, error: {code: "index_not_ready", message: "Try later."}}, 503);
+
+test("a redelivered stop_now from a device clock running behind stops at the tap on the server's clock", {timeout: 5000}, async (t) => {
+  const running = runningTimer();
+  // The remote entry started 30 minutes ago by the server's (and Toggl's) clock.
+  const remoteStart = new Date(Math.floor((Date.now() - 1_800_000) / 1000) * 1000).toISOString();
+  const timer = {...(running.docs[`users/${uid}/books/book`]?.activeTimer as TimerV2), start: remoteStart};
+  const docs = {
+    ...running.docs,
+    [`users/${uid}/books/book`]: {title: "The Book", activeTimer: timer},
+    [`users/${uid}/timerLifecycle/current`]: claimV2("book", timer),
+  };
+  // The tap, 5 s ago, by a clock two hours behind: before the entry began.
+  const tapped = Date.now() - 5000;
+  const stop: TimerIntent = {...running.stop, start: remoteStart, end: new Date(tapped - BEHIND).toISOString()};
+  const store = installStore(t, docs);
+  const limited = t.mock.method(global, "fetch", async () => new Response("", {status: 429}));
+  const answer = await deployed.timetracking.accept.run(
+    {intent: stop, expectedRunning: null, sentAt: Date.now() - BEHIND},
+    verified,
+  ) as {clockOffset: number};
+  limited.mock.restore();
+  assert.ok(answer.clockOffset >= BEHIND && answer.clockOffset < BEHIND + 1000, String(answer.clockOffset));
+  const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
+  const row = store.docs[queuePath] as Data & {intent: TimerIntent; prepared: {end: string}};
+  assert.equal(row.status, "pending");
+  assert.equal(row.clockOffset, answer.clockOffset);
+  assert.deepEqual(row.intent, stop, "the intent keeps the device's own times");
+  assert.deepEqual((store.docs[`users/${uid}/timerOperations/${stop.operationId}`] as Data).intent, stop);
+  assert.equal(row.prepared.end, new Date(Date.parse(stop.end as string) + answer.clockOffset).toISOString());
+  store.docs[queuePath] = {...row, retryAt: Date.now() - 1};
+  let sent = "";
+  t.mock.method(global, "fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "GET") return json({id: 77, start: remoteStart, duration: -1});
+    sent = (JSON.parse(String(init.body)) as {stop: string}).stop;
+    return json({id: 77, start: remoteStart, duration: Math.floor((Date.parse(sent) - Date.parse(remoteStart)) / 1000)});
+  });
+  await queueModule.processTimerQueue(uid, stop.operationId);
+  assert.equal(store.docs[queuePath]?.status, "synced", String(store.docs[queuePath]?.errorCode));
+  assert.ok(Date.parse(sent) >= tapped && Date.parse(sent) < tapped + 1000, `${sent} vs ${new Date(tapped).toISOString()}`);
+});
+
+test("an accept without sentAt keeps today's behavior and stores no offset", async (t) => {
+  const {docs, stop} = runningTimer();
+  const store = installStore(t, docs);
+  t.mock.method(global, "fetch", async () => new Response("", {status: 429}));
+  const answer = await deployed.timetracking.accept.run({intent: stop, expectedRunning: null}, verified);
+  assert.deepEqual(answer, {accepted: true, operationId: stop.operationId});
+  const row = store.docs[`users/${uid}/timeTrackingQueue/${stop.operationId}`] as Data & {prepared: {end: string}};
+  assert.equal(row.clockOffset, null);
+  assert.equal(row.prepared.end, stop.end);
+});
+
+test("an offset within the tolerance leaves the device's times as they are", async (t) => {
+  const {docs, stop} = runningTimer();
+  const store = installStore(t, docs);
+  t.mock.method(global, "fetch", async () => new Response("", {status: 429}));
+  await deployed.timetracking.accept.run({intent: stop, expectedRunning: null, sentAt: Date.now() - 10_000}, verified);
+  const row = store.docs[`users/${uid}/timeTrackingQueue/${stop.operationId}`] as Data & {prepared: {end: string}};
+  assert.ok((row.clockOffset as number) >= 10_000);
+  assert.equal(row.prepared.end, stop.end);
+});
+
+test("accept refuses a malformed sentAt, and its warm-up answers with the measured offset", async (t) => {
+  const {docs, stop} = runningTimer();
+  installStore(t, docs);
+  for (const sentAt of ["1700000000000", 1.5, 0, -1, null, Number.MAX_SAFE_INTEGER + 2])
+    await assert.rejects(
+      deployed.timetracking.accept.run({intent: stop, expectedRunning: null, sentAt}, verified),
+      {code: "invalid-argument"},
+      String(sentAt),
+    );
+  const warm = await deployed.timetracking.accept.run({warmup: true, sentAt: Date.now() - BEHIND}, verified) as {warm: true; clockOffset: number};
+  assert.equal(warm.warm, true);
+  assert.ok(warm.clockOffset >= BEHIND && warm.clockOffset < BEHIND + 1000);
+});
+
+test("an online Threeggle stop from a clock running behind sends the tap on the server's clock", {timeout: 5000}, async (t) => {
+  useThreeggle(t);
+  const remoteStart = Date.now() - 1_800_000;
+  const start = {...intent("start"), connection: threeggleConnection};
+  const timer: TimerV2 = {
+    version: 2, timerId: start.timerId, operationId: start.operationId, connection: threeggleConnection,
+    state: "remote", start: new Date(remoteStart).toISOString(), claimedAt: remoteStart,
+    remote: {provider: "threeggle", entryKey: "entry-1"}, queueId: null, errorCode: null,
+  };
+  const tapped = Date.now() - 5000;
+  const stop: TimerIntent = {
+    ...intent("stop", timer.remote), connection: threeggleConnection, timerId: timer.timerId,
+    start: timer.start, end: new Date(tapped - BEHIND).toISOString(),
+  };
+  const store = installStore(t, {
+    [`users/${uid}`]: {uid, timeTracking: threeggleConnection},
+    "configuration/timeTracking": {threeggleEnabled: true, timerWriteVersion: 2},
+    [`secrets:timeTrackingTokens/${uid}/revisions/revision-t`]: {apiToken: "threeggle-token"},
+    [`users/${uid}/books/book`]: {title: "The Book", activeTimer: timer},
+    [`users/${uid}/timerLifecycle/current`]: claimV2("book", timer),
+  });
+  const sent: number[] = [];
+  t.mock.method(global, "fetch", async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as {action: string; endTime: number};
+    assert.equal(body.action, "stop");
+    sent.push(body.endTime);
+    return unavailable();
+  });
+  await deployed.timetracking.accept.run({intent: stop, expectedRunning: null, sentAt: Date.now() - BEHIND}, verified);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0] >= tapped && sent[0] < tapped + 1000, `${sent[0]} vs ${tapped}`);
+  assert.equal(store.docs[`users/${uid}/timeTrackingQueue/${stop.operationId}`]?.status, "pending");
+});
+
+// An offline stop reaches the server as a Firestore batch, which carries
+// the offset the server last measured for the device. The worker prepares
+// its request from that row on every delivery.
+function batchRow(stop: TimerIntent, clockOffset: number | null | undefined): Data {
+  const row: Data = {...initialQueue(stop, Date.parse(stop.end as string), clockOffset ?? null)};
+  if (clockOffset === undefined) delete row.clockOffset; // a row from before the field
+  return row;
+}
+
+test("a queued Toggl stop of a remote timer prepares its end on the server's clock", async (t) => {
+  const running = runningTimer();
+  const remoteStart = new Date(Math.floor((Date.now() - 1_800_000) / 1000) * 1000).toISOString();
+  const tapped = Date.now() - 60_000;
+  const stop: TimerIntent = {...running.stop, start: remoteStart, end: new Date(tapped - BEHIND).toISOString()};
+  const stopping: TimerV2 = {
+    ...(running.docs[`users/${uid}/books/book`]?.activeTimer as TimerV2),
+    start: remoteStart, state: "stopping", operationId: stop.operationId, queueId: stop.operationId,
+  };
+  const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
+  const store = installStore(t, {
+    ...running.docs,
+    [`users/${uid}/books/book`]: {title: "The Book", activeTimer: stopping},
+    [`users/${uid}/timerLifecycle/current`]: claimV2("book", stopping),
+    [queuePath]: batchRow(stop, BEHIND),
+  });
+  let sent = "";
+  t.mock.method(global, "fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "GET") return json({id: 77, start: remoteStart, duration: -1});
+    sent = (JSON.parse(String(init.body)) as {stop: string}).stop;
+    return json({id: 77, start: remoteStart, duration: Math.floor((Date.parse(sent) - Date.parse(remoteStart)) / 1000)});
+  });
+  await queueModule.processTimerQueue(uid, stop.operationId);
+  assert.equal(store.docs[queuePath]?.status, "synced", String(store.docs[queuePath]?.errorCode));
+  assert.equal(sent, new Date(tapped).toISOString());
+  assert.deepEqual((store.docs[queuePath] as Data).intent, stop);
+});
+
+test("a queued Threeggle stop of a remote timer prepares its end on the server's clock", async (t) => {
+  useThreeggle(t);
+  const remoteStart = Date.now() - 1_800_000;
+  const tapped = Date.now() - 60_000;
+  const stop: TimerIntent = {
+    ...intent("stop", {provider: "threeggle", entryKey: "entry-1"}), connection: threeggleConnection,
+    start: new Date(remoteStart).toISOString(), end: new Date(tapped - BEHIND).toISOString(),
+  };
+  const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
+  const store = installStore(t, {
+    [`users/${uid}`]: {uid, timeTracking: threeggleConnection},
+    [`secrets:timeTrackingTokens/${uid}/revisions/revision-t`]: {apiToken: "threeggle-token"},
+    [queuePath]: batchRow(stop, BEHIND),
+  });
+  const stops: number[] = [];
+  t.mock.method(global, "fetch", async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as {action: string; endTime: number};
+    if (body.action === "entry")
+      return json({apiVersion: 1, ok: true, result: {entry: {
+        key: "entry-1", version: "v1", description: "The Book", projectId: "reading", startTime: remoteStart, endTime: null,
+      }}});
+    stops.push(body.endTime);
+    return unavailable();
+  });
+  await queueModule.processTimerQueue(uid, stop.operationId);
+  assert.deepEqual(stops, [tapped], "not paused as end_before_start");
+  assert.equal(store.docs[queuePath]?.status, "pending");
+});
+
+test("a queued local interval moves whole onto the server's clock; an old row without an offset does not", async (t) => {
+  for (const [offset, shift] of [[BEHIND, BEHIND], [-BEHIND, -BEHIND], [5_000, 0], [null, 0], [undefined, 0]] as const) {
+    const tapped = Date.now() - 600_000;
+    const end = tapped - (offset ?? 0);
+    const stop: TimerIntent = {...intent("stop"), start: new Date(end - 1_800_000).toISOString(), end: new Date(end).toISOString()};
+    const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
+    const store = installStore(t, {...baseDocs(), [queuePath]: batchRow(stop, offset)});
+    let body: {start: string; stop: string} | undefined;
+    const fetches = t.mock.method(global, "fetch", async (_url: string, init: RequestInit) => {
+      body = JSON.parse(String(init.body)) as {start: string; stop: string};
+      return json({id: 91});
+    });
+    await queueModule.processTimerQueue(uid, stop.operationId);
+    fetches.mock.restore();
+    t.mock.reset();
+    assert.equal(store.docs[queuePath]?.status, "synced", `offset ${offset}`);
+    assert.deepEqual(body && [body.start, body.stop], [
+      new Date(Math.floor((Date.parse(stop.start) + shift) / 1000) * 1000).toISOString(),
+      new Date(Math.floor((end + shift) / 1000) * 1000).toISOString(),
+    ], `offset ${offset}`);
+  }
 });
