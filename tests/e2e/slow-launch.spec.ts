@@ -200,8 +200,12 @@ test('an anonymous public profile loads without Auth, App Check or Firestore', a
     await page.goto('/profiles/slow-launch-ada');
     await expect(page.getByRole('heading', { name: 'Ada Lovelace' })).toBeVisible();
     await page.waitForLoadState('networkidle');
+    // The emulators' hosts are this run's (emulator-exec.ts picks the ports).
+    const emulatorHosts = [process.env.FIREBASE_AUTH_EMULATOR_HOST, process.env.FIRESTORE_EMULATOR_HOST];
+    expect(emulatorHosts.every((host) => /^127\.0\.0\.1:\d+$/.test(host ?? ''))).toBe(true);
     const firebase = requests.filter((url) => (
-      /\/src\/lib\/firebase\/(?:auth|db|index)\.ts|\/src\/lib\/components\/AppShell\.svelte|127\.0\.0\.1:(?:9099|8080)|recaptcha|firebaseappcheck/.test(url)
+      /\/src\/lib\/firebase\/(?:auth|db|index)\.ts|\/src\/lib\/components\/AppShell\.svelte|recaptcha|firebaseappcheck/.test(url) ||
+      emulatorHosts.some((host) => url.includes(`//${host}/`))
     ));
     expect(firebase).toEqual([]);
   } finally {

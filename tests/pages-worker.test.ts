@@ -8,10 +8,13 @@ import worker, {
   IMMUTABLE_CACHE_CONTROL,
   ORIGIN,
   PROFILE_CACHE_CONTROL,
+  RELEASE,
+  RELEASE_HEADER,
   SITEMAP_CACHE_CONTROL,
   cacheControlFor,
   isAuthActionPath,
   isRenderedPath,
+  upstreamUrl,
 } from '../cloudflare/worker.ts';
 
 const SITE = 'https://book.ankile.com';
@@ -90,6 +93,7 @@ test('static paths come from the Pages bundle with the full header policy', asyn
   assert.equal(response.status, 200);
   assert.equal(await response.text(), '<html>shell</html>');
   assertPolicy(response, 'no-cache');
+  assert.equal(response.headers.get(RELEASE_HEADER), null);
   assert.equal(assetCalls.length, 1);
   assert.equal(originCalls.length, 0);
 });
@@ -112,8 +116,8 @@ test('a stale immutable URL that falls back to the shell is not cached as immuta
   assertPolicy(stale, 'no-cache');
 });
 
-test('a profile page is proxied to the renderer origin without the query string and with only safe request headers', async () => {
-  const response = await run('/profiles/lars?x=1', {
+test('a profile page is proxied to the renderer origin with the worker\'s release instead of the query string and with only safe request headers', async () => {
+  const response = await run('/profiles/lars?x=1&release=chosen-by-visitor', {
     headers: {
       'Accept': 'text/html',
       'Accept-Encoding': 'br, gzip',
@@ -132,9 +136,13 @@ test('a profile page is proxied to the renderer origin without the query string 
 
   assert.equal(originCalls.length, 1);
   const [call] = originCalls;
-  // The renderer ignores the query string; dropping it makes every ?cb=
-  // variant one edge cache entry instead of a billed renderer miss.
-  assert.equal(call.url, `${ORIGIN}/profiles/lars`);
+  // The renderer ignores the query string; dropping the visitor's makes
+  // every ?cb= variant one edge cache entry instead of a billed renderer
+  // miss. The worker's own release key is the only parameter: the visitor
+  // cannot choose it either.
+  assert.equal(RELEASE, 'unreleased');
+  assert.equal(call.url, `${ORIGIN}/profiles/lars?release=unreleased`);
+  assert.equal(response.headers.get(RELEASE_HEADER), RELEASE);
   assert.equal(call.init?.method, 'GET');
   assert.equal(call.init?.redirect, 'manual');
   assert.deepEqual((call.init as {cf?: unknown}).cf, RENDERED_EDGE_CACHE);
@@ -150,11 +158,15 @@ test('a profile page is proxied to the renderer origin without the query string 
 test('profile JSON and the sitemap are proxied with their own cache lifetimes', async () => {
   const json = await run('/profiles/lars.json');
   assertPolicy(json, PROFILE_CACHE_CONTROL);
-  assert.equal(originCalls.at(-1)?.url, `${ORIGIN}/profiles/lars.json`);
+  assert.equal(originCalls.at(-1)?.url, `${ORIGIN}/profiles/lars.json?release=unreleased`);
+  assert.equal(json.headers.get(RELEASE_HEADER), RELEASE);
 
   const sitemap = await run('/sitemap.xml');
   assertPolicy(sitemap, SITEMAP_CACHE_CONTROL);
-  assert.equal(originCalls.at(-1)?.url, `${ORIGIN}/sitemap.xml`);
+  // The sitemap reads through the release key like a profile.
+  assert.equal((await run('/sitemap.xml?cb=1')).status, 200);
+  assert.equal(originCalls.at(-1)?.url, `${ORIGIN}/sitemap.xml?release=unreleased`);
+  assert.equal(sitemap.headers.get(RELEASE_HEADER), RELEASE);
   assert.equal(assetCalls.length, 0);
 });
 
@@ -236,6 +248,12 @@ test('Firebase email-action links on our domain hop to the Hosting domain with t
   const shell = await run('/__/authx');
   assert.equal(shell.status, 200);
   assert.equal(assetCalls.length, 1);
+});
+
+test('the upstream URL is the path plus the given release key, whatever the path looks like', () => {
+  assert.equal(upstreamUrl('/profiles/ada', 'abc-staged').toString(), `${ORIGIN}/profiles/ada?release=abc-staged`);
+  assert.equal(upstreamUrl('/sitemap.xml').toString(), `${ORIGIN}/sitemap.xml?release=unreleased`);
+  assert.equal(upstreamUrl('/profiles/a%3Frelease%3Dx', 'k').toString(), `${ORIGIN}/profiles/a%3Frelease%3Dx?release=k`);
 });
 
 test('rendered responses are edge-cached for the old CDN lifetimes and errors never are', () => {

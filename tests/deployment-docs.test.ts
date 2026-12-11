@@ -85,21 +85,30 @@ test('the README documents the current routine release without completed migrati
     'npm run validate',
     'artifact checks compare',
     'npm run release',
+    'npm run release:guard',
+    'release:appcheck',
     'npm run pages:deploy',
     'npm run deploy:backend',
     'firebase-tools@15.24.0',
-    'npm run pages:purge',
+    'npm run pages:activate',
     'npm run release:verify',
+    'None\n   of them asks a question',
     'npm run release:guard',
   ]);
   assert.match(deployment, /refuses a working tree with\s+staged, unstaged or untracked changes/i);
   assert.match(deployment, /carries the live release's bundle files into the upload/i);
-  // A purge-step failure leaves both sides live: the token is checked first,
-  // and the README says how to finish the release.
-  assert.match(deployment, /guard also refuses to start\s+without `CLOUDFLARE_API_TOKEN`/);
-  assert.ok(deployment.includes('npm run pages:purge && npm run release:verify'), 'the purge recovery command');
-  assert.match(deployment, /fails\s+only on the edge's copy of a profile[\s\S]*?wait up to five minutes[\s\S]*?rerun `npm run\s+release:verify`/);
-  assert.match(deployment, /first release after this change, confirm it[\s\S]*?before and just after\s+`pages:purge`/);
+  // No purge and no Cloudflare API token: the edge reads through a
+  // per-release key, and a release stopped before activation is finished
+  // from the same commit.
+  assert.doesNotMatch(readme, /pages:purge|CLOUDFLARE_API_TOKEN|purge-edge/);
+  assert.match(deployment, /every renderer request carries\s+the worker's release key as a fixed query parameter/);
+  assert.match(deployment, /cached under that staged key only/);
+  assert.ok(deployment.includes('npm run pages:activate && npm run release:verify'), 'the activation recovery command');
+  // deploy:backend runs unattended; README says why --force is safe and needed.
+  assert.ok(deployment.includes('npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force'));
+  assert.match(deployment, /required to deploy event triggers that declare\s+`retry: true`, and to delete a function that was removed from source/);
+  assert.match(deployment, /App Check token lifetime at 24 hours/);
+  assert.match(deployment, /ack\s+deadline is at least the trigger's 540-second timeout/);
   assert.match(deployment, /reads those too\s+and refuses one that sets `THREEGGLE_LOCAL_MODE`/);
   assert.match(deployment, /site and the public profile renderer are coupled/i);
   assert.match(deployment, /release both together,\s+never one\s+by\s+itself/i);
@@ -108,7 +117,7 @@ test('the README documents the current routine release without completed migrati
   assert.match(deployment, /retired Firebase Hosting\s+site, which only redirects/i);
   assert.doesNotMatch(deployment, /migrate-timer-claims|migrate-reading-progress-sources/i);
   assert.doesNotMatch(deployment, /7-day|old-bundle overlap|let old in-flight invocations drain/i);
-  assert.doesNotMatch(deployment, /functions:config:export|--force/i);
+  assert.doesNotMatch(deployment, /functions:config:export/i);
 });
 
 test('local setup is emulator-first and refuses repository reinitialization', async () => {
@@ -244,18 +253,28 @@ test('the progress migration traverses phantom users and logs its transaction pa
   assert.ok(appliedLog > transaction, 'apply mode must log the transaction-applied patch');
 });
 
-test('the release script guards, deploys both sides, purges the edge, then verifies', async () => {
+test('the release script guards, sets App Check, deploys both sides, activates the edge key, then verifies', async () => {
   const scripts = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
   assert.equal(
     scripts.release,
-    'npm run pages:deploy && npm run deploy:backend && npm run pages:purge && npm run release:verify',
+    'npm run release:guard && npm run release:appcheck && npm run pages:deploy && npm run deploy:backend && ' +
+      'npm run pages:activate && npm run release:verify',
   );
+  assert.equal(scripts['release:appcheck'], 'node release-appcheck.ts');
+  assert.equal(scripts['pages:deploy'], 'npm run release:guard && npm run test:artifacts && npm run pages:assemble && npm run pages:upload');
+  // Activation re-uploads the directory pages:deploy assembled; it never reassembles.
+  assert.equal(scripts['pages:activate'], 'npm run release:guard && node cloudflare/activate.ts && npm run pages:upload');
+  assert.match(scripts['pages:upload'], /^cd \.pages-dist && .*wrangler@4\.127\.1 -- wrangler pages deploy \. /);
+  // `firebase deploy` asks before deploying retry-enabled event triggers
+  // and before deleting a function removed from source; --force answers so
+  // an unattended release cannot stop at a prompt.
+  assert.equal(scripts['deploy:backend'], 'npm run release:guard && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force');
+  assert.equal(scripts['pages:purge'], undefined);
   // Each deploy refuses an uncommitted tree before it builds or uploads anything.
   assert.match(scripts['pages:deploy'], /^npm run release:guard && /);
   assert.match(scripts['deploy:backend'], /^npm run release:guard && /);
   assert.doesNotMatch(scripts['pages:deploy'], /--commit-dirty/);
   assert.equal(scripts['release:guard'], 'node release-guard.ts');
-  assert.equal(scripts['pages:purge'], 'node purge-edge.ts');
 });
 
 test('one-off migrations live under scripts/migrations, not the repository root', async () => {

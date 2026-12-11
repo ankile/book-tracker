@@ -8,6 +8,20 @@
 
 export const ORIGIN = 'https://publicweb-juiumzbyrq-ew.a.run.app';
 
+// The release this worker belongs to: the commit it was deployed from, with
+// a "-staged" suffix until the backend from the same commit is live. The
+// assembly writes it in (cloudflare/release-key.ts); the source keeps a
+// placeholder for the unit tests. Every renderer request carries it as a
+// fixed query parameter, so each release, and each phase of one, reads
+// through its own edge cache entries: entries cached under the previous
+// key are never read again, and no purge (or Cloudflare API token) is
+// needed. See `npm run release` in package.json for the order.
+export const RELEASE: string = 'unreleased';
+export const RELEASE_PARAMETER = 'release';
+// Stamped on every rendered response so `npm run release:verify` can see
+// which release key the live worker reads through.
+export const RELEASE_HEADER = 'X-Release';
+
 export interface PagesEnv {
   ASSETS: {fetch(request: Request): Promise<Response>};
 }
@@ -114,17 +128,24 @@ interface EdgeCachedRequestInit extends RequestInit {
   cf: typeof RENDERED_EDGE_CACHE;
 }
 
+// The renderer routes on the path alone and ignores the query string, so
+// the client's query is dropped here: every ?cb=… variant of a profile URL
+// shares one edge cache entry, and cache-busting cannot force renderer work
+// (SEC-067's remaining billed-miss vector). The one parameter sent is the
+// worker's own release, fixed per deployment, so a visitor cannot choose it.
+export function upstreamUrl(pathname: string, release: string = RELEASE): URL {
+  const upstream = new URL(pathname, ORIGIN);
+  upstream.searchParams.set(RELEASE_PARAMETER, release);
+  return upstream;
+}
+
 // Fail closed: a renderer outage is a 503 with no caching, never the SPA
 // shell (a crawler must not index the shell under a profile URL).
 async function renderedResponse(request: Request, url: URL): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return textResponse(405, 'Method not allowed.\n', {Allow: 'GET, HEAD'});
   }
-  // The renderer routes on the path alone and ignores the query string, so
-  // it is dropped here: every ?cb=… variant of a profile URL shares one
-  // edge cache entry, and cache-busting cannot force renderer work
-  // (SEC-067's remaining billed-miss vector).
-  const upstream = new URL(url.pathname, ORIGIN);
+  const upstream = upstreamUrl(url.pathname);
   const headers = new Headers();
   for (const name of FORWARDED_REQUEST_HEADERS) {
     const value = request.headers.get(name);
@@ -157,10 +178,12 @@ const worker = {
       const target = new URL(`/profiles/${trailing[1]}${url.search}`, url);
       return withPolicy(Response.redirect(target.toString(), 301), url.pathname);
     }
-    const response = isRenderedPath(url.pathname)
-      ? await renderedResponse(request, url)
-      : await env.ASSETS.fetch(request);
-    return withPolicy(response, url.pathname);
+    if (isRenderedPath(url.pathname)) {
+      const rendered = withPolicy(await renderedResponse(request, url), url.pathname);
+      rendered.headers.set(RELEASE_HEADER, RELEASE);
+      return rendered;
+    }
+    return withPolicy(await env.ASSETS.fetch(request), url.pathname);
   },
 };
 

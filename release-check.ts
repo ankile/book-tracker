@@ -8,16 +8,18 @@
 // refused it as a module script, and every direct load of a profile URL
 // was blank for three days. verifyRelease() reports that state as a
 // failure. It reads the renderer through its own origin, which shows what
-// the backend deploy shipped, and then the same profile through the edge,
-// which shows what visitors get: the edge keeps a rendered profile for five
-// minutes, so after a release it must have been purged (purgeEdgeCache) for
-// that read to match.
+// the backend deploy shipped, and then the same profile and the sitemap
+// through the edge, which shows what visitors get: the edge keeps a
+// rendered response for five minutes, under a key that names the worker's
+// release (cloudflare/release-key.ts). So the live worker must carry this
+// commit's final key (`pages:activate` ran), and the profile it serves must
+// reference this commit's bundle: a render cached before the backend
+// deploy finished would not.
 //
-// releaseTreeProblems(), threeggleEnvProblems() and edgePurgeTokenProblems()
-// run before anything is deployed (release-guard.ts): a release ships the
-// committed tree only, any Functions dotenv file it ships must not misdirect
-// Threeggle, and the purge after the deploys must be able to run.
-import {ORIGIN} from './cloudflare/worker.ts';
+// releaseTreeProblems() and threeggleEnvProblems() run before anything is
+// deployed (release-guard.ts): a release ships the committed tree only, and
+// any Functions dotenv file it ships must not misdirect Threeggle.
+import {ORIGIN, RELEASE_HEADER} from './cloudflare/worker.ts';
 
 export const SITE = 'https://book.ankile.com';
 
@@ -42,9 +44,11 @@ export interface ReleaseEndpoints {
 const LIVE: ReleaseEndpoints = {site: SITE, origin: ORIGIN};
 
 // Returns the problems found; an empty list means the release is consistent.
+// release is the worker release key HEAD activates (its commit hash).
 export async function verifyRelease(
   fetchImpl: typeof fetch,
   localShell: string,
+  release: string,
   endpoints: ReleaseEndpoints = LIVE,
 ): Promise<string[]> {
   const problems: string[] = [];
@@ -71,18 +75,34 @@ export async function verifyRelease(
     );
   }
 
-  // What a visitor's direct load gets: the worker's edge-cached copy.
+  // What a visitor's direct load gets: the worker's edge-cached copy, read
+  // through the live worker's release key.
+  const releaseProblem = (response: Response, path: string): string[] => {
+    const served = response.headers.get(RELEASE_HEADER);
+    return served === release ? [] : [
+      `the edge serves ${path} through worker release ${served ?? '(none)'}, not HEAD's ${release} — ` +
+        (served === `${release}-staged` ? 'the release stopped before `npm run pages:activate`' : 'the site was not deployed from this commit'),
+    ];
+  };
   const edge = await fetchImpl(`${endpoints.site}${profilePath}`);
   if (edge.status !== 200) {
     problems.push(`site answered ${edge.status} for ${profilePath}`);
   } else {
+    problems.push(...releaseProblem(edge, profilePath));
     const edgePaths = immutableAssetPaths(await edge.text());
     if (edgePaths.join('\n') !== localPaths.join('\n')) {
       problems.push(
         `the edge serves a cached ${profilePath} whose shell differs from HEAD ` +
-          `(edge: ${edgePaths.join(', ')}; HEAD: ${localPaths.join(', ')}) — purge the edge cache (npm run pages:purge)`,
+          `(edge: ${edgePaths.join(', ')}; HEAD: ${localPaths.join(', ')}) — ` +
+          'a render cached before the backend deploy outlived it under this release\'s key',
       );
     }
+  }
+  const edgeSitemap = await fetchImpl(`${endpoints.site}/sitemap.xml`);
+  if (edgeSitemap.status !== 200) {
+    problems.push(`site answered ${edgeSitemap.status} for /sitemap.xml`);
+  } else {
+    problems.push(...releaseProblem(edgeSitemap, '/sitemap.xml'));
   }
 
   const index = await fetchImpl(`${endpoints.site}/`);
@@ -112,30 +132,6 @@ export async function verifyRelease(
     }
   }
   return problems;
-}
-
-// The Cloudflare zone of book.ankile.com.
-export const ZONE_ID = 'b09d8f9b48b4e7e05387c439c8bf4c53';
-
-// Purge the zone's edge cache. Everything, not a /profiles/ prefix: the
-// worker caches a rendered profile under its renderer subrequest URL (the
-// run.app host, see RENDERED_EDGE_CACHE in cloudflare/worker.ts), not under
-// book.ankile.com, so a prefix or URL purge on the site host would miss it.
-// The rest of the cache is immutable assets and costs one refetch each.
-// Any non-success answer throws: a release whose purge failed still serves
-// the previous release's profile pages for up to five minutes.
-export async function purgeEdgeCache(fetchImpl: typeof fetch, token: string, zoneId: string = ZONE_ID): Promise<void> {
-  const response = await fetchImpl(`https://api.cloudflare.com/client/v4/zones/${zoneId}/purge_cache`, {
-    method: 'POST',
-    headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
-    body: JSON.stringify({purge_everything: true}),
-  });
-  const body = await response.text();
-  const parsed: unknown = response.headers.get('content-type')?.includes('json') ? JSON.parse(body) : null;
-  const success = typeof parsed === 'object' && parsed !== null && 'success' in parsed && parsed.success === true;
-  if (response.status !== 200 || !success) {
-    throw new Error(`edge cache purge failed: ${response.status} ${body.slice(0, 500)}`);
-  }
 }
 
 // `git status --porcelain` of a tree a release may ship from: empty.
@@ -176,13 +172,4 @@ export function threeggleEnvProblems(envSource: string | null, name: string): st
     problems.push(`${name} sets THREEGGLE_API_URL; production uses THREEGGLE_PRODUCTION_URL in functions/src/threeggleTransport.ts, changed only in a commit`);
   }
   return problems;
-}
-
-// `npm run release` purges the edge (purge-edge.ts) only after both
-// deploys; a missing token found there leaves both sides live and the edge
-// serving the previous release's profiles. release-guard.ts checks it first.
-export function edgePurgeTokenProblems(token: string | undefined): string[] {
-  return token === undefined || token === ''
-    ? ['CLOUDFLARE_API_TOKEN is not set; the release cannot purge the edge cache after deploying']
-    : [];
 }

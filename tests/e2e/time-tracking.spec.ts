@@ -46,8 +46,8 @@ async function deviceRows(page: Page): Promise<unknown[]> {
 }
 async function fixture(provider: "none" | "toggl") {
   if (
-    process.env.FIRESTORE_EMULATOR_HOST !== "127.0.0.1:8080" ||
-    process.env.FIREBASE_AUTH_EMULATOR_HOST !== "127.0.0.1:9099"
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "") ||
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? "")
   )
     throw new Error("Local emulators required.");
   const uid = `timer-browser-${randomUUID()}`,

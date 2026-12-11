@@ -118,6 +118,7 @@ import {
 } from './wordEstimateReads.ts';
 import { reloadOnFirestoreAssertion } from './firestoreRecovery.ts';
 import { ownsCacheOutright } from './cacheOwnership.ts';
+import { emulatorPorts } from './emulatorPorts.ts';
 
 // Persistent local cache makes the app work offline: snapshots serve from
 // IndexedDB and writes queue locally, syncing when connectivity returns.
@@ -139,7 +140,7 @@ const readingSessionWriteStore = createReadingSessionWriteStore(db);
 // points the dev client at the local emulators to exercise real client
 // code against migrated snapshot data. DEV-gated so it cannot ship.
 if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
-  connectFirestoreEmulator(db, '127.0.0.1', 8080);
+  connectFirestoreEmulator(db, '127.0.0.1', emulatorPorts(import.meta.env).firestore);
 }
 
 // Sign-out tail (SEC-004): terminate the client, drop the IndexedDB

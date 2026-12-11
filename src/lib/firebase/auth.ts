@@ -17,6 +17,7 @@ import { clearErrors } from '../stores/errors.ts';
 import { refreshVerification, sendVerificationEmail, syncVerifiedClaim } from './emailVerification.ts';
 import { markLaunch } from '../launch-timing.ts';
 import { hasPersistedUser } from './persistedSession.ts';
+import { emulatorPorts } from './emulatorPorts.ts';
 
 // Pin the browser to the existing localStorage backend at initialization. Do
 // not call setPersistence during module startup: that operation temporarily
@@ -32,7 +33,7 @@ export const auth = browser
 
 // Migration-rehearsal hook, paired with the one in db.ts.
 if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
-  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+  connectAuthEmulator(auth, `http://127.0.0.1:${emulatorPorts(import.meta.env).auth}`, { disableWarnings: true });
 }
 
 // True when this device holds a signed-in session that Auth is restoring.

@@ -2,9 +2,11 @@ import { readFile } from "node:fs/promises";
 import { initializeTestEnvironment } from "@firebase/rules-unit-testing";
 
 export default async function setup(): Promise<void> {
+  // Loopback only, on whatever ports the run chose (emulator-exec.ts).
+  const firestoreHost = /^127\.0\.0\.1:(\d+)$/.exec(process.env.FIRESTORE_EMULATOR_HOST ?? "");
   if (
-    process.env.FIRESTORE_EMULATOR_HOST !== "127.0.0.1:8080" ||
-    process.env.FIREBASE_AUTH_EMULATOR_HOST !== "127.0.0.1:9099"
+    firestoreHost === null ||
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? "")
   )
     throw new Error(
       "Browser tests require the local Auth and Firestore emulators.",
@@ -16,7 +18,7 @@ export default async function setup(): Promise<void> {
     projectId: "book-tracker-d8f24",
     firestore: {
       host: "127.0.0.1",
-      port: 8080,
+      port: Number(firestoreHost[1]),
       rules: await readFile(
         new URL("../../firestore.rules", import.meta.url),
         "utf8",

@@ -231,12 +231,14 @@ Root package commands:
 | `npm run test:e2e` | Browser tests against local emulators |
 | `npm run test:e2e:browser` | Run Playwright against an already running test environment |
 | `npm run pages:assemble` | Assemble the Cloudflare Pages upload directory (`.pages-dist/`: the build, the live release's bundle files the build lacks, and the worker) |
-| `npm run pages:deploy` | Check the tree, then assemble and deploy the site to Cloudflare Pages with the pinned wrangler |
-| `npm run pages:purge` | Purge the Cloudflare edge cache so a release is visible before the TTL expires; fails on any non-success answer |
-| `npm run deploy:backend` | Check the tree, then deploy the backend (functions, rules, indexes) with the pinned Firebase CLI |
-| `npm run release` | Routine release: `pages:deploy`, then `deploy:backend`, then `pages:purge`, then `release:verify` |
-| `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes, with a Functions dotenv file that misdirects the time-tracking endpoint, or without `CLOUDFLARE_API_TOKEN` |
-| `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle |
+| `npm run pages:deploy` | Check the tree, then assemble and deploy the site to Cloudflare Pages with the pinned wrangler; the worker carries `HEAD`'s staged release key |
+| `npm run pages:upload` | Upload `.pages-dist/` as it stands with the pinned wrangler (a step of `pages:deploy` and `pages:activate`) |
+| `npm run pages:activate` | Switch the assembled worker to `HEAD`'s final release key and upload it again; run after the backend deploy |
+| `npm run deploy:backend` | Check the tree, then deploy the backend (functions, rules, indexes) with the pinned Firebase CLI, non-interactively |
+| `npm run release` | Routine release: `release:guard`, `release:appcheck`, `pages:deploy`, `deploy:backend`, `pages:activate`, then `release:verify` |
+| `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes or with a Functions dotenv file that misdirects the time-tracking endpoint |
+| `npm run release:appcheck` | Set the web app's App Check token lifetime to the value in code if it differs; prints what it did |
+| `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle, that the edge reads through `HEAD`'s release key, and that the time-tracking queue's delivery deadline covers its trigger's timeout |
 | `node docs/architecture/verify.ts` | Route coverage, image freshness, and map sanitization |
 
 Functions package commands:
@@ -255,6 +257,12 @@ Functions package commands:
 | `npm --prefix functions start` | Alias for the emulator workflow |
 | `npm --prefix functions run deploy` | Deploy backend services with the pinned CLI |
 | `npm --prefix functions run logs` | Read backend logs with the pinned CLI |
+
+`test:rules`, `test:catalog-emulator` and `test:e2e` start their emulators
+through `emulator-exec.ts`, which picks free ports for the emulators and the
+browser tests' dev server and passes them to the tests, so these suites can
+run in several checkouts on one machine at once. `firebase.json`'s fixed ports
+stay the default for the development loop above.
 
 `npm test` intentionally omits the browser end-to-end suite, artifact checks,
 and bundle budgets. `npm run validate` adds artifact and bundle checks. Run
@@ -279,21 +287,23 @@ For a routine release:
    the generated files with `HEAD`, so this step belongs after the artifact
    commit and before deployment. Confirm the working tree remains clean.
 7. Release with `npm run release`, then follow the private verification and
-   rollback runbooks. It runs `npm run pages:deploy` (the site, to Cloudflare
+   rollback runbooks. It runs `npm run release:guard`, then `npm run
+   release:appcheck`, then `npm run pages:deploy` (the site, to Cloudflare
    Pages), then `npm run deploy:backend` (the pinned firebase-tools@15.24.0
-   CLI), then `npm run pages:purge`, then `npm run release:verify`.
+   CLI), then `npm run pages:activate`, then `npm run release:verify`. None
+   of them asks a question; a failed step stops the release.
 
-A release ships only what is committed. `pages:deploy` and `deploy:backend`
-each start with `npm run release:guard`, which refuses a working tree with
+A release ships only what is committed. `pages:deploy`, `deploy:backend` and
+`pages:activate` each start with `npm run release:guard`, which refuses a working tree with
 staged, unstaged or untracked changes (ignored files aside), so commit the
 source and the generated artifacts first, as above. `firebase deploy` also
 uploads the gitignored Functions dotenv files in the checkout
 (`functions/.env`, `functions/.env.<project>`), so the guard reads those too
 and refuses one that sets `THREEGGLE_LOCAL_MODE` or any `THREEGGLE_API_URL`.
 None is needed: the production time-tracking endpoint is a public URL and a
-code default, changed only in a commit. The guard also refuses to start
-without `CLOUDFLARE_API_TOKEN` (a Cloudflare API token with cache-purge
-permission), which `pages:purge` needs once both sides are already live.
+code default, changed only in a commit. `release:appcheck`, `deploy:backend`
+and `release:verify` use the operator's own Google Cloud CLI login and
+Firebase CLI login; no Cloudflare API token is involved.
 
 ```bash
 npm run release
@@ -302,8 +312,14 @@ npm run release
 `deploy:backend` is the pinned CLI:
 
 ```bash
-npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy
+npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force
 ```
+
+`--force` answers the CLI's confirmation prompts, which would otherwise stop
+an unattended release: it is required to deploy event triggers that declare
+`retry: true`, and to delete a function that was removed from source (the
+release deletes it instead of waiting for an answer). Removing a function
+from source therefore removes it from production on the next release.
 
 The site and the public profile renderer are coupled: the renderer serves a
 shell synchronized from the site build, and Pages keeps only the bundle it was
@@ -326,34 +342,40 @@ site keeps serving them until the next release replaces them. Only the
 immediately previous release is carried. If an earlier mistake already left
 the renderer referencing files the site no longer has, the assembly fails;
 `CARRY_OVER_SKIP_RENDERER=1 npm run release` then carries the site's own
-release only. `pages:purge` runs after the backend deploy so the edge
-drops the previous rendered profiles at once; it purges the whole zone,
-because the worker caches a rendered profile under the renderer's own URL
-rather than under book.ankile.com. `deploy:backend` also republishes the
-retired Firebase Hosting site, which only redirects to the canonical domain. A
-routine release must not rerun database migrations, legacy configuration
-exports, or completed rollout steps.
+release only.
 
-If `npm run release` stops at `pages:purge` (both deploys have succeeded),
-fix the token and finish the release with:
+The worker keeps a rendered profile and the sitemap at the edge for five
+minutes, under a key that names its release: every renderer request carries
+the worker's release key as a fixed query parameter (the visitor's own query
+string is dropped). `pages:deploy` ships the worker with `HEAD`'s staged key;
+a profile requested while the backend deploy runs may come from the previous
+renderer and is cached under that staged key only. `pages:activate`, after
+the backend deploy, uploads the same assembled directory with `HEAD`'s final
+key, so the edge reads fresh entries from then on and nothing has to be
+purged. The key is the commit, so a release that changes only the renderer
+also reads fresh entries. `release:verify` requires the edge's profile and
+sitemap to come through the final key, and the profile to reference `HEAD`'s
+bundle.
+
+`deploy:backend` also republishes the retired Firebase Hosting
+site, which only redirects to the canonical domain. A routine release must
+not rerun database migrations, legacy configuration exports, or completed
+rollout steps.
+
+If `npm run release` stops after `deploy:backend` (both sides are live and
+the edge still reads through the staged key), finish it from the same commit
+without reassembling:
 
 ```bash
-npm run pages:purge && npm run release:verify
+npm run pages:activate && npm run release:verify
 ```
 
-That a zone purge clears the worker's cached renderer responses has not yet
-been confirmed in production. If `release:verify` right after a release fails
-only on the edge's copy of a profile (the renderer and the site both match
-`HEAD`), wait up to five minutes for the edge TTL and rerun `npm run
-release:verify`. On the first release after this change, confirm it with
-`curl -sI https://book.ankile.com/profiles/<name>` just before and just after
-`pages:purge`. The visitor-facing `cf-cache-status` is the worker's own
-(`DYNAMIC`); the worker's cached renderer response shows through instead:
-before the purge a repeat request answers with a growing `age` and the same
-`last-modified` and `x-cloud-trace-context`, and right after it the first
-request answers with no `age` (or `age: 0`) and a new `last-modified`. If
-the cached copy survives the purge, the edge-only failure above is expected
-on every release until the purge is narrowed to the renderer URL.
+`release:appcheck` keeps the web app's App Check token lifetime at 24 hours:
+it reads the reCAPTCHA Enterprise configuration and changes only that field,
+only when it differs. `release:verify` also reads the Pub/Sub subscription
+that delivers to the time-tracking queue trigger and fails unless its ack
+deadline is at least the trigger's 540-second timeout; a shorter deadline
+makes Pub/Sub redeliver while a delivery still waits on a lease.
 
 For any data-shape change, use [MIGRATIONS.md](MIGRATIONS.md) and the migration
 script's own header. Production migration timing and emergency procedures stay

@@ -23,7 +23,7 @@ gcloud run services add-iam-policy-binding timetracking-syncqueue --project=book
 gcloud run services get-iam-policy timetracking-syncqueue --project=book-tracker-d8f24 --region=europe-west1
 ```
 
-Confirm that the policy includes the stated identity and role. With a dedicated test account, submit a completed interval, confirm its queue acceptance, close all browser clients, and verify that the queued operation reaches `synced` through Eventarc. Use a deferred retry to verify delivery after the browser closes. A browser sweep succeeding does not prove trigger delivery works.
+Confirm that the policy includes the stated identity and role. `npm run release:verify` checks on every release that the Eventarc Pub/Sub subscription pushing to `timetracking-syncqueue` has an ack deadline of at least the trigger's 540 s timeout (it was 600 s on 2026-12-10); a shorter deadline makes Pub/Sub redeliver while the trigger still waits on a lease. With a dedicated test account, submit a completed interval, confirm its queue acceptance, close all browser clients, and verify that the queued operation reaches `synced` through Eventarc. Use a deferred retry to verify delivery after the browser closes. A browser sweep succeeding does not prove trigger delivery works.
 
 Toggl provider smoke checks use dedicated disposable entries after release approval. The automated suite uses mocks and does not establish these external API behaviours:
 

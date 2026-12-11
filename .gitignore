@@ -164,3 +164,6 @@ firestore-debug.log
 
 # wrangler state from npm run pages:deploy
 .wrangler/
+
+# Per-run emulator configs (emulator-exec.ts); deleted when the run ends
+/.firebase-exec-*.json

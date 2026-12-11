@@ -1,12 +1,11 @@
-// `npm run release:guard`, the first step of `pages:deploy` and of
-// `deploy:backend`: refuse to deploy anything but the committed tree, refuse
-// a Functions dotenv file that would misdirect Threeggle in production, and
-// refuse a release that could not purge the edge after deploying. See
-// release-check.ts for the rules.
+// `npm run release:guard`, the first step of `pages:deploy`,
+// `deploy:backend` and `pages:activate`: refuse to deploy anything but the
+// committed tree, and refuse a Functions dotenv file that would misdirect
+// Threeggle in production. See release-check.ts for the rules.
 import {execFileSync} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
-import {edgePurgeTokenProblems, releaseTreeProblems, threeggleEnvProblems} from './release-check.ts';
+import {releaseTreeProblems, threeggleEnvProblems} from './release-check.ts';
 
 const root = new URL('./', import.meta.url);
 const git = (...args: string[]) => execFileSync('git', args, {cwd: root, encoding: 'utf8'});
@@ -28,7 +27,6 @@ for (const name of envNames) {
 const problems = [
   ...releaseTreeProblems(git('status', '--porcelain=v1', '--untracked-files=all')),
   ...envProblems,
-  ...edgePurgeTokenProblems(process.env.CLOUDFLARE_API_TOKEN),
 ];
 if (problems.length > 0) {
   throw new Error(`release refused:\n- ${problems.join('\n- ')}`);
