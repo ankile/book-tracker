@@ -33,8 +33,10 @@ trap 'rm -rf "${OUT}"' EXIT
 
 # mermaid is pinned beside mermaid-cli, which accepts any mermaid ^11.14;
 # a pin outside that range would install a second copy that mmdc loads
-# instead, so the copy mmdc resolves is checked.
-mermaid_in_use="$(npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" --package "mermaid@${MERMAID_VERSION}" -- \
+# instead, so the copy mmdc resolves is checked. Every mmdc run goes
+# through the same pinned install.
+mmdc_exec=(npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" --package "mermaid@${MERMAID_VERSION}" --)
+mermaid_in_use="$("${mmdc_exec[@]}" \
   bash -c 'node -p "require(require.resolve(\"mermaid/package.json\", {paths: [process.argv[1]]})).version" "$(dirname "$(command -v mmdc)")/../@mermaid-js/mermaid-cli"')"
 if [[ "${mermaid_in_use}" != "${MERMAID_VERSION}" ]]; then
   echo "mmdc loads mermaid ${mermaid_in_use}, not the pinned ${MERMAID_VERSION}." >&2
@@ -44,14 +46,12 @@ fi
 render_diagram() {
   local stem="$1"
   local width="$2"
-  npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" --package "mermaid@${MERMAID_VERSION}" -- \
-    mmdc -i "docs/architecture/${stem}.mmd" \
+  "${mmdc_exec[@]}" mmdc -i "docs/architecture/${stem}.mmd" \
     -o "${OUT}/${stem}.svg" \
     -c "docs/architecture/mermaid-config.json" \
     -C "docs/architecture/mermaid.css" \
     -b "${SVG_BACKGROUND}" -w "${width}"
-  npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" --package "mermaid@${MERMAID_VERSION}" -- \
-    mmdc -i "docs/architecture/${stem}.mmd" \
+  "${mmdc_exec[@]}" mmdc -i "docs/architecture/${stem}.mmd" \
     -o "${OUT}/${stem}.png" \
     -c "docs/architecture/mermaid-config.json" \
     -C "docs/architecture/mermaid.css" \
@@ -84,21 +84,9 @@ if [[ ${chrome_status} -ne 0 || ! -s "${OUT}/site-access.png" ]]; then
   exit 1
 fi
 
-images=({system-context,app-architecture,backend-runtime,site-functionality,site-access}.{svg,png})
-for image in "${images[@]}"; do
-  if [[ ! -s "${OUT}/${image}" ]]; then
-    echo "The render wrote no ${image}; the committed images are unchanged." >&2
-    exit 1
-  fi
-done
-# An image whose inputs are unchanged since its committed render keeps
-# that render: a re-render differs only by rasterizer jitter.
-fresh=" $(node docs/architecture/rendered.ts fresh | tr '\n' ' ') "
-for image in "${images[@]}"; do
-  if [[ "${fresh}" != *" ${image} "* ]]; then
-    mv "${OUT}/${image}" "docs/architecture/${image}"
-  fi
-done
-
+# Moves the renders into place only if every image rendered, keeping each
+# image whose inputs are unchanged since its committed render (a re-render
+# differs only by rasterizer jitter), and lists what it replaced and kept.
+node docs/architecture/rendered.ts place "${OUT}"
 node docs/architecture/rendered.ts
 node docs/architecture/verify.ts

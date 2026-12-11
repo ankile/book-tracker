@@ -170,8 +170,11 @@ The renderer writes SVG and PNG versions, then verifies that:
   replaces the committed images only once every render has succeeded. It
   keeps an image whose inputs are unchanged since its committed render, since
   Chrome's rasterizer can differ by a few anti-aliased pixels between
-  identical runs, and it stops if `mmdc` would load another mermaid than the
-  pinned one. Chrome and the browser driver mermaid-cli uses are not pinned;
+  identical runs, judging `site-access.png` by the new `site-access.svg`, and
+  prints which images it replaced and which it kept. It stops if `mmdc` would
+  load another mermaid than the pinned one. Chrome and the browser driver
+  mermaid-cli uses are not pinned, so to re-render every image after
+  upgrading Chrome, delete `rendered-from.json` and run `render.sh`;
 - the public sources do not contain common forms of infrastructure identifiers.
 
 Run the verifier directly when checking an existing render:

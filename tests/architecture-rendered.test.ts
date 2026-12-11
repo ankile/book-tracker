@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  DIAGRAM_STEMS, MANIFEST, RENDERER, SHARED_STYLES, recordRenders, renderProblems, renderedImages, type RenderedImage,
+  DIAGRAM_STEMS, MANIFEST, RENDERER, SHARED_STYLES, placeRenders, recordRenders, renderProblems, renderedImages, type RenderedImage,
 } from '../docs/architecture/rendered.ts';
 
 const repositoryRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -93,6 +93,91 @@ test('an unrecorded image, a record of no image, and a missing file are errors',
   }
 });
 
+// A render directory beside a scratch directory whose PNG is rendered
+// from its SVG, as site-access.png is, both recorded as current.
+function placing() {
+  const repo = scratch();
+  const images: RenderedImage[] = [...repo.images, { output: 'diagram.png', inputs: ['diagram.svg'] }];
+  repo.write('diagram.png', 'png a');
+  recordRenders(repo.directory, images);
+  const rendered = join(repo.directory, 'out');
+  mkdirSync(rendered);
+  const render = (path: string, text: string) => writeFileSync(join(rendered, path), text);
+  const read = (path: string) => readFileSync(join(repo.directory, path), 'utf8');
+  return { ...repo, images, rendered, render, read, place: () => placeRenders(repo.directory, rendered, images) };
+}
+
+test('placing keeps current renders and judges an image by the new render of an image it is rendered from', () => {
+  const repo = placing();
+  try {
+    repo.render('diagram.svg', '<svg>a</svg>');
+    repo.render('diagram.png', 'png jitter');
+    assert.deepEqual(repo.place(), ['kept diagram.svg', 'kept diagram.png']);
+    assert.equal(repo.read('diagram.png'), 'png a');
+    // The source changed and with it the SVG: the PNG, though its record
+    // matches the committed SVG, is not the render of the new one.
+    repo.write('diagram.mmd', 'graph b');
+    repo.render('diagram.svg', '<svg>b</svg>');
+    repo.render('diagram.png', 'png b');
+    assert.deepEqual(repo.place(), ['replaced diagram.svg', 'replaced diagram.png']);
+    assert.deepEqual([repo.read('diagram.svg'), repo.read('diagram.png')], ['<svg>b</svg>', 'png b']);
+    recordRenders(repo.directory, repo.images);
+    // The source changed but the SVG did not: the PNG is still current.
+    repo.write('diagram.mmd', 'graph b %% a comment');
+    repo.render('diagram.svg', '<svg>b</svg>');
+    repo.render('diagram.png', 'png jitter');
+    assert.deepEqual(repo.place(), ['replaced diagram.svg', 'kept diagram.png']);
+    assert.equal(repo.read('diagram.png'), 'png b');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('placing replaces a missing image, and every image when there is no record', () => {
+  const repo = placing();
+  try {
+    repo.render('diagram.svg', '<svg>a</svg>');
+    repo.render('diagram.png', 'png new');
+    rmSync(join(repo.directory, 'diagram.png'));
+    assert.deepEqual(repo.place(), ['kept diagram.svg', 'replaced diagram.png']);
+    rmSync(join(repo.directory, MANIFEST));
+    repo.render('diagram.png', 'png newer');
+    assert.deepEqual(repo.place(), ['replaced diagram.svg', 'replaced diagram.png']);
+    assert.equal(repo.read('diagram.png'), 'png newer');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('placing moves nothing when a render is missing or empty, unlisted, or the record is unreadable', () => {
+  const repo = placing();
+  try {
+    const committed = () => [repo.read('diagram.svg'), repo.read('diagram.png')];
+    const before = committed();
+    repo.render('diagram.svg', '<svg>b</svg>');
+    assert.throws(() => repo.place(), /^Error: The render wrote no diagram\.png; the committed images are unchanged\.$/);
+    repo.render('diagram.png', '');
+    assert.throws(() => repo.place(), /^Error: The render wrote no diagram\.png; the committed images are unchanged\.$/);
+    repo.render('diagram.png', 'png b');
+    repo.render('other.svg', '<svg/>');
+    assert.throws(() => repo.place(), /^Error: The render wrote other\.svg, which renderedImages\(\) does not list; the committed images are unchanged\.$/);
+    rmSync(join(repo.rendered, 'other.svg'));
+    repo.write(MANIFEST, '<<<<<<< ours\n');
+    assert.throws(() => repo.place(), SyntaxError);
+    // An image listed before an image it is rendered from.
+    recordRenders(repo.directory, repo.images);
+    assert.throws(() => placeRenders(repo.directory, repo.rendered, [...repo.images].reverse()), /An image is rendered from diagram\.svg, which renderedImages\(\) lists after it/);
+    // A failure deciding a later image, after an earlier one was found to
+    // need replacing, still moves nothing.
+    repo.write('diagram.mmd', 'graph b');
+    const missingInput: RenderedImage[] = [repo.images[0], { output: 'diagram.png', inputs: ['diagram.svg', 'gone.cfg'] }];
+    assert.throws(() => placeRenders(repo.directory, repo.rendered, missingInput), { code: 'ENOENT' });
+    assert.deepEqual(committed(), before);
+  } finally {
+    repo.cleanup();
+  }
+});
+
 // What each image is rendered from: a dropped input would let its edits
 // go unnoticed.
 test('every rendered image in the architecture docs is recorded with all its inputs', () => {
@@ -115,7 +200,7 @@ test('every rendered image in the architecture docs is recorded with all its inp
   // run for real in architecture-render-script.test.ts.
   const render = readFileSync(join(architectureDir, 'render.sh'), 'utf8');
   assert.match(render, /\nsource "\$\{SCRIPT_DIR\}\/render-settings\.sh"\n/);
-  assert.match(render, /\nnode docs\/architecture\/rendered\.ts\nnode docs\/architecture\/verify\.ts\n$/);
+  assert.match(render, /\nnode docs\/architecture\/rendered\.ts place "\$\{OUT\}"\nnode docs\/architecture\/rendered\.ts\nnode docs\/architecture\/verify\.ts\n$/);
   const settings = readFileSync(join(architectureDir, RENDERER), 'utf8');
   assert.match(settings, /\nMERMAID_CLI_VERSION="\d+\.\d+\.\d+"\nMERMAID_VERSION="\d+\.\d+\.\d+"\n/);
   const verify = readFileSync(join(architectureDir, 'verify.ts'), 'utf8');
@@ -141,13 +226,23 @@ test('running the recorder records, through a symlinked path too, and importing 
     const recorded = readFileSync(join(directory, MANIFEST));
     execFileSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(directory, 'rendered.ts')).href)});`]);
     assert.deepEqual(readFileSync(join(directory, MANIFEST)), recorded);
-    // A mistyped command is an error, not a silent record or no-op.
-    assert.throws(() => execFileSync(process.execPath, [join(directory, 'rendered.ts'), 'frsh'], { stdio: 'pipe' }), /Usage: node rendered\.ts \[fresh\]; got frsh/);
+    // A mistyped command, or place without its directory, is an error, not
+    // a silent record or no-op.
+    for (const args of [['plac', 'out'], ['place']]) {
+      assert.throws(
+        () => execFileSync(process.execPath, [join(directory, 'rendered.ts'), ...args], { stdio: 'pipe' }),
+        new RegExp(`Usage: node rendered\\.ts \\[place <render directory>\\]; got ${args.join(' ')}\\n`),
+      );
+    }
     assert.deepEqual(readFileSync(join(directory, MANIFEST)), recorded);
-    // `fresh` lists the images whose committed render is current: here all
-    // but the two of the source edited since.
-    const fresh = execFileSync(process.execPath, [join(directory, 'rendered.ts'), 'fresh'], { encoding: 'utf8' }).trim().split('\n');
-    assert.deepEqual(fresh, renderedImages().map(({ output }) => output).filter((output) => !output.startsWith('system-context.')));
+    // `place` moves a render directory's images in, keeping those whose
+    // committed render is current: here all but the two of the source
+    // edited since. The directory is resolved from the working directory.
+    mkdirSync(join(scratchRoot, 'out'));
+    for (const { output } of renderedImages()) writeFileSync(join(scratchRoot, 'out', output), `new ${output}`);
+    const placed = execFileSync(process.execPath, [join(directory, 'rendered.ts'), 'place', 'out'], { cwd: scratchRoot, encoding: 'utf8' });
+    assert.equal(placed, renderedImages().map(({ output }) => `${output.startsWith('system-context.') ? 'replaced' : 'kept'} ${output}\n`).join(''));
+    assert.equal(readFileSync(join(directory, 'system-context.svg'), 'utf8'), 'new system-context.svg');
   } finally {
     rmSync(scratchRoot, { recursive: true, force: true });
   }

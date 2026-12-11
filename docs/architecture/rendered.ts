@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 // Whether each rendered image is the render of its current inputs, judged
 // by content: render.sh records, for every image, a hash of the files it
@@ -37,21 +37,22 @@ export function renderedImages(): RenderedImage[] {
 export type RenderManifest = Record<string, { inputs: string; output: string }>;
 
 // A missing file throws: an image or input that is gone is an error, not
-// a stale render.
-function digest(directory: string, paths: string[]): string {
+// a stale render. `locate` gives each path's file.
+function digest(paths: string[], locate: (path: string) => string): string {
   const hash = createHash('sha256');
   for (const path of paths) {
     hash.update(path);
     hash.update('\0');
-    hash.update(readFileSync(join(directory, path)));
+    hash.update(readFileSync(locate(path)));
     hash.update('\0');
   }
   return hash.digest('hex');
 }
 
 export function renderManifest(directory: string, images: RenderedImage[] = renderedImages()): RenderManifest {
+  const locate = (path: string) => join(directory, path);
   return Object.fromEntries(
-    images.map(({ output, inputs }) => [output, { inputs: digest(directory, inputs), output: digest(directory, [output]) }]),
+    images.map(({ output, inputs }) => [output, { inputs: digest(inputs, locate), output: digest([output], locate) }]),
   );
 }
 
@@ -84,24 +85,61 @@ export function renderProblems(directory: string, images: RenderedImage[] = rend
   return problems;
 }
 
-// The images whose committed render is still the render of their current
-// inputs. Chrome's rasterizer is not deterministic to the byte (a PNG can
-// differ in a few thousand anti-aliased pixels between identical runs), so
-// render.sh keeps these instead of committing that jitter.
-export function freshImages(directory: string, images: RenderedImage[] = renderedImages()): string[] {
-  const recorded = JSON.parse(readFileSync(join(directory, MANIFEST), 'utf8')) as RenderManifest;
-  const current = renderManifest(directory, images);
-  return images
-    .map(({ output }) => output)
-    .filter((output) => recorded[output]?.inputs === current[output].inputs && recorded[output].output === current[output].output);
+// Moves render.sh's new renders from `rendered` into `directory`, all or
+// none, and says which it replaced and which it kept. It keeps an image
+// whose committed render is still the render of its inputs as they will
+// be once the renders are in place: an input that is itself an image
+// (site-access.svg, for site-access.png) is judged by the file that will
+// be there, the new render when that image is replaced. Chrome's
+// rasterizer is not deterministic to the byte (a PNG can differ in a few
+// thousand anti-aliased pixels between identical runs), so a re-render of
+// unchanged inputs would commit only that jitter. An image that is not
+// committed, or a missing record, is replaced; a record that does not
+// parse is an error.
+export function placeRenders(directory: string, rendered: string, images: RenderedImage[] = renderedImages()): string[] {
+  const outputs = images.map(({ output }) => output);
+  for (const output of outputs) {
+    const file = join(rendered, output);
+    if (!existsSync(file) || statSync(file).size === 0) {
+      throw new Error(`The render wrote no ${output}; the committed images are unchanged.`);
+    }
+  }
+  for (const name of readdirSync(rendered).filter((name) => /\.(svg|png)$/.test(name))) {
+    if (!outputs.includes(name)) {
+      throw new Error(`The render wrote ${name}, which renderedImages() does not list; the committed images are unchanged.`);
+    }
+  }
+  const manifest = join(directory, MANIFEST);
+  const recorded = (existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) : {}) as RenderManifest;
+  const decided = new Set<string>();
+  const replaced = new Set<string>();
+  const locate = (path: string) => {
+    if (outputs.includes(path) && !decided.has(path)) {
+      throw new Error(`An image is rendered from ${path}, which renderedImages() lists after it`);
+    }
+    return join(replaced.has(path) ? rendered : directory, path);
+  };
+  for (const { output, inputs } of images) {
+    const record = recorded[output];
+    const inputsDigest = digest(inputs, locate);
+    const kept = record !== undefined
+      && record.inputs === inputsDigest
+      && existsSync(join(directory, output))
+      && record.output === digest([output], (path) => join(directory, path));
+    decided.add(output);
+    if (!kept) replaced.add(output);
+  }
+  for (const output of replaced) renameSync(join(rendered, output), join(directory, output));
+  return outputs.map((output) => `${replaced.has(output) ? 'replaced' : 'kept'} ${output}`);
 }
 
-// render.sh runs this: `fresh` before moving its renders into place, then
-// with no argument after, to record. Recording takes whatever is on disk,
-// so it is run only after a render; importing the module does nothing.
+// render.sh runs this: `place` to move its renders into place, then with
+// no argument, to record. Recording takes whatever is on disk, so it is
+// run only after a render; importing the module does nothing.
 if (import.meta.main) {
-  const [command] = process.argv.slice(2);
-  if (command === 'fresh') process.stdout.write(freshImages(import.meta.dirname).map((output) => `${output}\n`).join(''));
-  else if (command === undefined) recordRenders(import.meta.dirname);
-  else throw new Error(`Usage: node rendered.ts [fresh]; got ${command}`);
+  const [command, ...rest] = process.argv.slice(2);
+  if (command === 'place' && rest.length === 1) {
+    process.stdout.write(placeRenders(import.meta.dirname, resolve(rest[0])).map((line) => `${line}\n`).join(''));
+  } else if (command === undefined) recordRenders(import.meta.dirname);
+  else throw new Error(`Usage: node rendered.ts [place <render directory>]; got ${process.argv.slice(2).join(' ')}`);
 }
