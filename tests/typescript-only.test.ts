@@ -163,3 +163,17 @@ test('TypeScript source has no unchecked escape hatches', async () => {
   }
   assert.deepEqual(failures, []);
 });
+
+// A NUL byte makes git treat the whole file as binary: diffs, blame and
+// review go dark for it (planView.ts carried one as a join separator).
+// Write the escape ('\0') instead. Images and icons are the only binary
+// files kept in the repository.
+const binaryExtensions = /\.(?:png|jpg|jpeg|ico|gif|webp|woff2?|pdf)$/;
+
+test('no maintained text file contains a NUL byte', async () => {
+  const offenders: string[] = [];
+  for (const path of maintainedFiles().filter((file) => !binaryExtensions.test(file))) {
+    if ((await readFile(resolve(repository, path))).includes(0)) offenders.push(path);
+  }
+  assert.deepEqual(offenders, []);
+});

@@ -41,6 +41,7 @@
   import { wordEstimatesFor } from '$lib/firebase/wordEstimates.svelte.ts';
   import { LINK_TYPES, MAX_PROFILE_LINKS } from '$lib/utils/links.ts';
   import { acceptReportedWrite } from '$lib/utils/offlineWrite.ts';
+  import { changedNames, type ProfileEdits } from '$lib/firebase/profileWrites.ts';
   import { FirebaseError } from 'firebase/app';
   import type { Author } from '$lib/interfaces/author.ts';
   import type { Book } from '$lib/interfaces/book.ts';
@@ -261,10 +262,15 @@
   let profileFamilyName = $state('');
   let profileSlug = $state('');
   let profileFormSeeded = $state(false);
+  // The names the form showed before the user typed: a save writes a name
+  // only when it differs from these, so saving one field (or the slug)
+  // cannot write back a name another device changed meanwhile.
+  let profileNamesShown = { givenName: '', familyName: '' };
   $effect(() => {
     if (!profileFormSeeded && myProfile !== undefined && $user) {
       profileGivenName = myProfile?.givenName ?? '';
       profileFamilyName = myProfile?.familyName ?? '';
+      profileNamesShown = { givenName: profileGivenName, familyName: profileFamilyName };
       profileSlug = myProfile?.username
         ?? username.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 30);
       profileFormSeeded = true;
@@ -308,6 +314,7 @@
     profileError = '';
     profileSaved = false;
     const names = { givenName: chosenGiven, familyName: chosenFamily };
+    const editedNames = changedNames(profileNamesShown, names);
     try {
       if (!myProfile) {
         // Born private: the page is only ever opened to the world by the
@@ -318,21 +325,20 @@
         });
       } else if (chosenSlug === myProfile.username) {
         await Database.updateProfile({
-          userId: currentUser.uid, username: chosenSlug, ...names,
-          links: myProfile.links ?? [], isPublic: myProfile.public,
+          userId: currentUser.uid, username: chosenSlug, edits: editedNames,
           payload: editPayload(books),
         });
       } else {
         await Database.renameProfile({
           userId: currentUser.uid, oldUsername: myProfile.username, newUsername: chosenSlug,
-          ...names, links: myProfile.links ?? [], isPublic: myProfile.public,
-          isDiscoverable: profileDiscoverable,
+          edits: editedNames,
           payload: editPayload(books),
         });
       }
       profileGivenName = chosenGiven;
       profileFamilyName = chosenFamily;
       profileSlug = chosenSlug;
+      profileNamesShown = names;
       profileSaved = true;
       setTimeout(() => (profileSaved = false), 2000);
     } catch (error) {
@@ -378,16 +384,11 @@
     return profileEditPayload(syncInputsConfirmed, () => buildProfilePayload(books, sessionDays, profileRecords));
   }
 
-  // Rewrite of the current profile's fields, plus its stats when the inputs
-  // are confirmed (editPayload); overrides carry the one field an immediate-write control (visibility
-  // checkbox, handle add/remove) is changing.
-  interface ProfileOverrides {
-    isPublic?: boolean;
-    links?: ProfileLink[];
-    removeDiscovery?: boolean;
-  }
-
-  function persistProfile(overrides: ProfileOverrides = {}) {
+  // An update of the current profile writing only what an immediate-write
+  // control (visibility checkbox, handle removal) changes, plus its stats
+  // when the inputs are confirmed (editPayload); with no edits, the stats
+  // sync alone.
+  function persistProfile(edits: ProfileEdits = {}, removeDiscovery = false) {
     const currentUser = $user;
     const books = analyticsBooks;
     if (
@@ -399,21 +400,19 @@
     return Database.updateProfile({
       userId: currentUser.uid,
       username: myProfile.username,
-      givenName: myProfile.givenName ?? '',
-      familyName: myProfile.familyName ?? '',
-      links: myProfile.links ?? [],
-      isPublic: myProfile.public,
+      edits,
+      removeDiscovery,
       payload: editPayload(books),
-      ...overrides,
     });
   }
 
   async function persistProfileWithFeedback(
-    overrides: ProfileOverrides = {},
+    edits: ProfileEdits = {},
+    removeDiscovery = false,
   ): Promise<boolean> {
     profileError = '';
     try {
-      await persistProfile(overrides);
+      await persistProfile(edits, removeDiscovery);
       return true;
     } catch (error) {
       profileError = errorMessage(error);
@@ -422,10 +421,7 @@
   }
 
   async function setProfileVisibility(input: HTMLInputElement) {
-    const saved = await persistProfileWithFeedback({
-      isPublic: input.checked,
-      removeDiscovery: !input.checked,
-    });
+    const saved = await persistProfileWithFeedback({ isPublic: input.checked }, !input.checked);
     if (!saved) input.checked = myProfile?.public ?? false;
   }
 
@@ -532,7 +528,7 @@
 
   async function removeLink(index: number) {
     if (!myProfile) throw new Error('A loaded profile is required to remove a link.');
-    await persistProfileWithFeedback({ links: myProfile.links.filter((_, i) => i !== index) });
+    await persistProfileWithFeedback({ removeLink: myProfile.links[index] });
   }
 
   async function copyProfileLink() {

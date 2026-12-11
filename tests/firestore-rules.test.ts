@@ -26,8 +26,16 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
 } from 'firebase/firestore';
 import { FirebaseError } from 'firebase/app';
+import {
+  renameProfile as renameProfileEdit,
+  updateProfile as updateProfileEdit,
+  type ProfileWriteStore,
+} from '../src/lib/firebase/profileWrites.ts';
+import { decodeProfile } from '../src/lib/firebase/decoders.ts';
+import type { ProfilePayload } from '../src/lib/interfaces/profile.ts';
 import { togglQueueId } from '../src/lib/utils/toggl.ts';
 import {
   bookShapeViolations,
@@ -557,66 +565,190 @@ test('profile links support targeted, deduplicated arrayUnion writes up to the c
   }));
 });
 
-// /me's explicit edits from inputs the server has not confirmed write no
-// stats (db.ts updateProfile/renameProfile): a field-level update that
-// keeps the server's stats, and a rename transaction that copies them from
-// the server's copy of the old doc. Another device's newer stats survive.
-test('an unconfirmed profile edit keeps the stats another device published', async () => {
-  const uid = 'two-device-owner';
-  await seedAccount(uid);
-  const db = verified(uid);
-  await assertSucceeds(createProfileBatch(db, uid, 'two-device'));
-  // Another device publishes newer stats.
-  const newer = { ...profile(uid).stats, totalBooks: 40, finishedBooks: 38 };
-  await assertSucceeds(updateDoc(doc(db, 'profiles', 'two-device'), { stats: newer, updatedAt: serverTimestamp() }));
-
-  // Visibility off, from this device: the profile's own fields only, with
-  // the ownership record and the marker removal of the same batch.
-  const edit = writeBatch(db);
-  edit.update(doc(db, 'profiles', 'two-device'), {
-    uid,
-    public: false,
-    givenName: 'Ada',
-    familyName: 'Byron',
-    links: [],
-    updatedAt: serverTimestamp(),
+// /me's edits of an existing profile (profileWrites.ts, run here as the
+// client runs them): an update writes only what the user changed, plus
+// fresh stats when its inputs are server-confirmed; a rename rebuilds the
+// new doc from the server's copy of the old one and its search marker. A
+// device whose cached copy is behind cannot write that copy back.
+const freshPayload = (uid: string): ProfilePayload => {
+  const { stats, records, years, days } = profile(uid);
+  return {
+    stats: { ...stats, totalBooks: 50, finishedBooks: 47 },
+    records: records as ProfilePayload['records'],
+    years: [...years, { year: 2027, count: 1, hours: 5, pages: 300 }],
+    days,
+  };
+};
+const profileStore = (firestore: ReturnType<RulesTestContext['firestore']>): ProfileWriteStore => ({
+  document: (path, ...pathSegments) => doc(firestore, path, ...pathSegments),
+  batch: () => writeBatch(firestore),
+  transaction: (update) => runTransaction(firestore, update),
+  ownerQuery: (userId) => query(collection(firestore, 'profiles'), where('uid', '==', userId)),
+});
+const unrestricted = async (path: string, ...segments: string[]): Promise<DocumentData | undefined> => {
+  let data: DocumentData | undefined;
+  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
+    data = (await getDoc(doc(context.firestore(), path, ...segments))).data();
   });
-  edit.set(doc(db, 'profileOwners', uid), { username: 'two-device' });
-  edit.delete(doc(db, 'profileDiscovery', 'two-device'));
-  await assertSucceeds(edit.commit());
-  const edited = (await getDoc(doc(db, 'profiles', 'two-device'))).data();
-  assert.deepEqual(edited?.stats, newer);
-  assert.equal(edited?.public, false);
-  assert.equal(edited?.familyName, 'Byron');
-  assert.deepEqual(edited?.links, []);
+  return data;
+};
 
-  // A rename copies the stats from the server's copy of the old doc.
-  await assertSucceeds(runTransaction(db, async (tx) => {
-    const published = await tx.get(doc(db, 'profiles', 'two-device'));
-    const data = published.data();
-    assert.ok(data);
-    tx.set(doc(db, 'profiles', 'two-device-renamed'), {
-      uid,
-      public: false,
-      givenName: 'Ada',
-      familyName: 'Byron',
-      links: [],
-      stats: data.stats,
-      records: data.records,
-      years: data.years,
-      days: data.days,
-      updatedAt: serverTimestamp(),
-    });
-    tx.delete(doc(db, 'profiles', 'two-device'));
-    tx.set(doc(db, 'profileOwners', uid), { username: 'two-device-renamed' });
-    tx.delete(doc(db, 'profileDiscovery', 'two-device'));
+test('profile edits from a device with a stale copy write only what they change', async () => {
+  const uid = 'stale-edit-owner';
+  await seedAccount(uid);
+  const phone = verified(uid);
+  await assertSucceeds(createProfileBatch(phone, uid, 'stale-edit'));
+  await assertSucceeds(setDoc(doc(phone, 'profileDiscovery', 'stale-edit'), marker(uid)));
+  // The laptop holds the public, one-handle copy and goes offline.
+  const laptop = verified(uid);
+  await getDoc(doc(laptop, 'profiles', 'stale-edit'));
+  await disableNetwork(laptop);
+
+  // The phone unpublishes (taking the search marker), adds a handle and
+  // publishes newer stats.
+  const phoneHandle = { type: 'homepage', value: 'https://ada.example' };
+  await updateProfileEdit(profileStore(phone), {
+    userId: uid, username: 'stale-edit', edits: { isPublic: false }, payload: null, removeDiscovery: true,
+  });
+  await assertSucceeds(updateDoc(doc(phone, 'profiles', 'stale-edit'), {
+    links: arrayUnion(phoneHandle), updatedAt: serverTimestamp(),
   }));
-  assert.deepEqual((await getDoc(doc(db, 'profiles', 'two-device-renamed'))).data()?.stats, newer);
+  await updateProfileEdit(profileStore(phone), {
+    userId: uid, username: 'stale-edit', edits: {}, payload: freshPayload(uid),
+  });
+
+  // The laptop, still on its old copy: a name save from unconfirmed inputs
+  // and the removal of the handle it shows, flushed on reconnect.
+  const nameSave = updateProfileEdit(profileStore(laptop), {
+    userId: uid, username: 'stale-edit', edits: { familyName: 'Byron' }, payload: null,
+  });
+  const removal = updateProfileEdit(profileStore(laptop), {
+    userId: uid, username: 'stale-edit', edits: { removeLink: { type: 'github', value: 'ada' } }, payload: null,
+  });
+  await enableNetwork(laptop);
+  await Promise.all([nameSave, removal]);
+  let edited = await unrestricted('profiles', 'stale-edit');
+  assert.equal(edited?.public, false);
+  assert.deepEqual(edited?.links, [phoneHandle]);
+  assert.equal(edited?.givenName, 'Ada');
+  assert.equal(edited?.familyName, 'Byron');
+  assert.deepEqual(edited?.stats, freshPayload(uid).stats);
+  assert.equal(await unrestricted('profileDiscovery', 'stale-edit'), undefined);
+
+  // From server-confirmed inputs the edit writes fresh stats too, and still
+  // nothing else.
+  const confirmed = { ...freshPayload(uid), stats: { ...freshPayload(uid).stats, totalBooks: 51 } };
+  await updateProfileEdit(profileStore(laptop), {
+    userId: uid, username: 'stale-edit', edits: { givenName: 'Augusta' }, payload: confirmed,
+  });
+  edited = await unrestricted('profiles', 'stale-edit');
+  assert.equal(edited?.public, false);
+  assert.deepEqual(edited?.links, [phoneHandle]);
+  assert.equal(edited?.givenName, 'Augusta');
+  assert.equal(edited?.familyName, 'Byron');
+  assert.deepEqual(edited?.stats, confirmed.stats);
+  assert.deepEqual(edited?.years, confirmed.years);
 
   // The field-level update still cannot smuggle in a field or break the
   // shape the rules validate on the merged document.
-  await assertFails(updateDoc(doc(db, 'profiles', 'two-device-renamed'), { note: 'x', updatedAt: serverTimestamp() }));
-  await assertFails(updateDoc(doc(db, 'profiles', 'two-device-renamed'), { public: false }));
+  await assertFails(updateDoc(doc(phone, 'profiles', 'stale-edit'), { note: 'x', updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(doc(phone, 'profiles', 'stale-edit'), { public: false }));
+});
+
+test('a rename carries every field over from the server copy, the search marker included', async () => {
+  const uid = 'stale-rename-owner';
+  await seedAccount(uid);
+  const phone = verified(uid);
+  await assertSucceeds(createProfileBatch(phone, uid, 'first-name'));
+  await assertSucceeds(setDoc(doc(phone, 'profileDiscovery', 'first-name'), marker(uid)));
+  const laptop = verified(uid);
+  await getDoc(doc(laptop, 'profiles', 'first-name'));
+
+  // The phone adds a handle, renames the reader and publishes newer stats.
+  const phoneHandle = { type: 'homepage', value: 'https://ada.example' };
+  await assertSucceeds(updateDoc(doc(phone, 'profiles', 'first-name'), {
+    links: arrayUnion(phoneHandle), updatedAt: serverTimestamp(),
+  }));
+  await updateProfileEdit(profileStore(phone), {
+    userId: uid, username: 'first-name', edits: { givenName: 'Augusta' }, payload: freshPayload(uid),
+  });
+
+  // The laptop renames from unconfirmed inputs, editing the family name in
+  // the same save: everything else comes from the server.
+  await renameProfileEdit(profileStore(laptop), decodeProfile, {
+    userId: uid, oldUsername: 'first-name', newUsername: 'second-name', edits: { familyName: 'Byron' }, payload: null,
+  });
+  const renamed = await unrestricted('profiles', 'second-name');
+  assert.equal(renamed?.public, true);
+  assert.deepEqual(renamed?.links, [{ type: 'github', value: 'ada' }, phoneHandle]);
+  assert.equal(renamed?.givenName, 'Augusta');
+  assert.equal(renamed?.familyName, 'Byron');
+  assert.deepEqual(renamed?.stats, freshPayload(uid).stats);
+  assert.deepEqual(renamed?.years, freshPayload(uid).years);
+  assert.equal(await unrestricted('profiles', 'first-name'), undefined);
+  assert.equal((await unrestricted('profileDiscovery', 'second-name'))?.uid, uid);
+  assert.equal(await unrestricted('profileDiscovery', 'first-name'), undefined);
+  assert.deepEqual(await unrestricted('profileOwners', uid), { username: 'second-name' });
+
+  // The phone unpublishes; the laptop renames again from confirmed inputs.
+  // The profile stays private and unlisted, with the fresh stats.
+  await updateProfileEdit(profileStore(phone), {
+    userId: uid, username: 'second-name', edits: { isPublic: false }, payload: null, removeDiscovery: true,
+  });
+  const confirmed = { ...freshPayload(uid), stats: { ...freshPayload(uid).stats, totalBooks: 60 } };
+  await renameProfileEdit(profileStore(laptop), decodeProfile, {
+    userId: uid, oldUsername: 'second-name', newUsername: 'third-name', edits: {}, payload: confirmed,
+  });
+  const private_ = await unrestricted('profiles', 'third-name');
+  assert.equal(private_?.public, false);
+  assert.equal(private_?.givenName, 'Augusta');
+  assert.equal(private_?.familyName, 'Byron');
+  assert.deepEqual(private_?.links, [{ type: 'github', value: 'ada' }, phoneHandle]);
+  assert.deepEqual(private_?.stats, confirmed.stats);
+  assert.equal(await unrestricted('profileDiscovery', 'third-name'), undefined);
+  assert.equal(await unrestricted('profiles', 'second-name'), undefined);
+});
+
+// An update of a missing profile is evaluated by the rules as a create,
+// which the partial data fails: permission-denied, the code /me would
+// report as a taken name. updateProfile asks the owner query instead and
+// says the profile is gone — and neither path recreates it.
+test('an edit of a profile deleted on another device is reported as gone and never recreates it', async () => {
+  const uid = 'deleted-edit-owner';
+  await seedAccount(uid);
+  const phone = verified(uid);
+  await assertSucceeds(createProfileBatch(phone, uid, 'deleted-edit'));
+  const laptop = verified(uid);
+  await getDoc(doc(laptop, 'profiles', 'deleted-edit'));
+  const gone = writeBatch(phone);
+  gone.delete(doc(phone, 'profiles', 'deleted-edit'));
+  gone.delete(doc(phone, 'profileDiscovery', 'deleted-edit'));
+  gone.delete(doc(phone, 'profileOwners', uid));
+  await assertSucceeds(gone.commit());
+
+  // The refusal the rules return for the batch updateProfile sends.
+  const raw = writeBatch(laptop);
+  raw.update(doc(laptop, 'profiles', 'deleted-edit'), { familyName: 'Byron', updatedAt: serverTimestamp() });
+  raw.set(doc(laptop, 'profileOwners', uid), { username: 'deleted-edit' });
+  const refusal = await raw.commit().then(() => null, (error: unknown) => error);
+  assert.ok(refusal instanceof FirebaseError);
+  assert.equal(refusal.code, 'permission-denied');
+
+  const goneMessage = { message: 'The profile "deleted-edit" no longer exists; reload the page before changing it.' };
+  await assert.rejects(updateProfileEdit(profileStore(laptop), {
+    userId: uid, username: 'deleted-edit', edits: { familyName: 'Byron' }, payload: null,
+  }), goneMessage);
+  // Fresh stats make a complete profile, which a create would accept: the
+  // update must still refuse.
+  await assert.rejects(updateProfileEdit(profileStore(laptop), {
+    userId: uid, username: 'deleted-edit', edits: { isPublic: true }, payload: freshPayload(uid),
+  }), goneMessage);
+  await assert.rejects(renameProfileEdit(profileStore(laptop), decodeProfile, {
+    userId: uid, oldUsername: 'deleted-edit', newUsername: 'revived-edit', edits: {}, payload: freshPayload(uid),
+  }), goneMessage);
+  assert.equal(await unrestricted('profiles', 'deleted-edit'), undefined);
+  assert.equal(await unrestricted('profiles', 'revived-edit'), undefined);
+  assert.equal(await unrestricted('profileOwners', uid), undefined);
 });
 
 // renameProfile checks the owner query before its transaction: the rules

@@ -240,12 +240,6 @@ export function profileEditPayload(
   return confirmed ? fresh() : null;
 }
 
-// The published statistics of a profile, without its other fields.
-export function publishedPayload(profile: ProfilePayload): ProfilePayload {
-  const { stats, records, years, days } = profile;
-  return { stats, records, years, days };
-}
-
 export function profilePayloadEqual(
   published: unknown,
   payload: ProfilePayload,
