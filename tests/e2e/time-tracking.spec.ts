@@ -693,6 +693,8 @@ test("completed recovered starts offer confirmed reading time and retain their r
     await page.getByLabel("Email address", { exact: true }).fill(f.email);
     await page.getByLabel("Password", { exact: true }).fill(f.password);
     await page.getByRole("button", { name: "Log in", exact: true }).click();
+    // Navigating before sign-in settles reloads into the login form.
+    await expect(page.getByLabel("Email address", { exact: true })).toBeHidden();
     await page.goto("/me#time-tracking");
     const recovered = page.getByRole("article", {
       name: "Completed reading: Offline reading book",
@@ -768,6 +770,8 @@ test.describe("mobile layout", () => {
       await page.getByLabel("Email address", { exact: true }).fill(f.email);
       await page.getByLabel("Password", { exact: true }).fill(f.password);
       await page.getByRole("button", { name: "Log in", exact: true }).click();
+      // Navigating before sign-in settles reloads into the login form.
+      await expect(page.getByLabel("Email address", { exact: true })).toBeHidden();
       await page.goto("/me#time-tracking");
       const tracking = page.locator("#time-tracking");
       await expect(tracking).toBeVisible();

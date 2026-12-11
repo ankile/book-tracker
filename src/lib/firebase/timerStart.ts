@@ -1,4 +1,3 @@
-import { FirebaseError } from "firebase/app";
 import type { Connection } from "../../../shared/timeTracking.ts";
 import { timerAcknowledge } from "./functions.ts";
 import {
@@ -9,25 +8,12 @@ import {
   startsInFlight,
   submitTimerOperation,
 } from "./timeTracking.ts";
-import { timerContextForStart } from "./timerWarmup.ts";
+import { timerContextForStart, unreachable } from "./timerWarmup.ts";
 import { addError } from "../stores/errors.ts";
 
-// Context failures that say nothing about the running activity: no route to
-// the server (the SDK reports a failed fetch as internal), the client
-// deadline, a server-side throw (Threeggle down or timing out), or the
-// platform's 429 when every one of the callable's instances is busy (the SDK
-// maps it to resource-exhausted; the context callable keeps no quota of its
-// own). The start then takes the path an offline tap takes: a local timer
-// whose interval is exported on stop.
-const UNREACHABLE = [
-  "functions/unavailable",
-  "functions/deadline-exceeded",
-  "functions/internal",
-  "functions/resource-exhausted",
-];
-function unreachable(error: unknown): boolean {
-  return error instanceof FirebaseError && UNREACHABLE.includes(error.code);
-}
+// Context failures that say nothing about the running activity
+// (timerWarmup.ts) take the path an offline tap takes: a local timer whose
+// interval is exported on stop.
 
 type Expected = { key: string; version: string } | null;
 

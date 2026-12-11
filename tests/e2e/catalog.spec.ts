@@ -255,6 +255,7 @@ test.describe.serial('shared catalog through Auth, Firestore, and Functions emul
       await page.getByLabel('ISBN number (optional)', {exact: true}).fill(isbn);
       await expect(page.getByText(/already have a reading record for this work/i)).toBeVisible();
       await page.getByRole('button', {name: 'Add book', exact: true}).click();
+      await expect(page.getByRole('dialog', {name: 'Add new book'})).toHaveCount(0);
       await page.goto('/');
       await expect(page.getByRole('link', {name: 'Linked work'})).toHaveCount(2);
 

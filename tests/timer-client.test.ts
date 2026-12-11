@@ -333,12 +333,28 @@ test('a prefetch that fails in flight is asked once more on the tap, which still
   assert.equal(state.batches.length, 0, 'no local timer');
 });
 
-test('a prefetch that already failed is fetched again on the next warm', async () => {
+test('an unreachable prefetch is fetched again on the next warm', async () => {
   state.handlers.set('context', () => { throw new FirebaseError('functions/internal', 'internal'); });
   warmTimerCallables(true);
   await settle();
   warmTimerCallables(true);
   assert.equal(callsNamed('context').length, 2);
+});
+
+test('a refused prefetch is held for the window, though a tap asks again', async () => {
+  // A Threeggle credential that needs repair: a list that keeps regaining
+  // focus must not ask the server on every visibilitychange.
+  state.handlers.set('context', () => { throw new FirebaseError('functions/failed-precondition', 'Repair your Threeggle credential in settings.'); });
+  const now = Date.now();
+  warmTimerCallables(true, now);
+  await settle();
+  warmTimerCallables(true, now + 1_000);
+  assert.equal(callsNamed('context').length, 1, 'no second prefetch inside the window');
+  warmTimerCallables(true, now + CONTEXT_FRESH_MS);
+  assert.equal(callsNamed('context').length, 2, 'the window ending sends a new one');
+  await settle();
+  await assert.rejects(start(threeggle).done, /Repair your Threeggle credential/);
+  assert.equal(callsNamed('context').length, 3, 'the tap asked the server itself');
 });
 
 test('one prefetched snapshot answers one start only', async () => {

@@ -1,3 +1,4 @@
+import { FirebaseError } from 'firebase/app';
 import { timerAccept, timerContext } from './functions.ts';
 import { clockProbe, clockRequest, knownClockOffset, rememberClockSample } from './timerClock.ts';
 
@@ -27,9 +28,30 @@ let acceptWarming: Promise<void> = Promise.resolve();
 // bound only limits how often a stale snapshot costs that extra round trip,
 // and how often a visible list asks Threeggle again.
 export const CONTEXT_FRESH_MS = 2 * 60 * 1000;
+
+// Context failures that say nothing about the running activity: no route to
+// the server (the SDK reports a failed fetch as internal), the client
+// deadline, a server-side throw (Threeggle down or timing out), or the
+// platform's 429 when every one of the callable's instances is busy (the SDK
+// maps it to resource-exhausted; the context callable keeps no quota of its
+// own).
+const UNREACHABLE = [
+  'functions/unavailable',
+  'functions/deadline-exceeded',
+  'functions/internal',
+  'functions/resource-exhausted',
+];
+export function unreachable(error: unknown): boolean {
+  return error instanceof FirebaseError && UNREACHABLE.includes(error.code);
+}
+
 type ContextFetch = {
   startedAt: number;
-  failed: boolean;
+  // An unreachable prefetch is sent again by the next warm; a refusal (a
+  // credential that needs repair) holds until the window ends, so a list
+  // that keeps regaining focus does not ask the server each time. A tap
+  // always asks again (timerContextForStart).
+  failure: null | 'unreachable' | 'refused';
   // The context callable's undecoded answer (inspectResult decodes it).
   request: Promise<unknown>;
 };
@@ -38,19 +60,23 @@ let context: ContextFetch | null = null;
 function fetchContext(now: number): ContextFetch {
   const entry: ContextFetch = {
     startedAt: now,
-    failed: false,
+    failure: null,
     request: timerContext({ includeProjects: false }).then((result) => result.data),
   };
   // Observed here so an unused prefetch never reports an unhandled
   // rejection; a start that uses it still receives the failure.
-  entry.request.catch(() => {
-    entry.failed = true;
+  entry.request.catch((error: unknown) => {
+    entry.failure = unreachable(error) ? 'unreachable' : 'refused';
   });
   return entry;
 }
 
 function usable(entry: ContextFetch | null, now: number): entry is ContextFetch {
-  return entry !== null && !entry.failed && now - entry.startedAt < CONTEXT_FRESH_MS;
+  return entry !== null && entry.failure === null && now - entry.startedAt < CONTEXT_FRESH_MS;
+}
+
+function prefetchDue(entry: ContextFetch | null, now: number): boolean {
+  return entry === null || entry.failure === 'unreachable' || now - entry.startedAt >= CONTEXT_FRESH_MS;
 }
 
 export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): void {
@@ -69,7 +95,7 @@ export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): 
     );
   }
   // The real context call also boots and warms its instance.
-  if (prefetchContext && !usable(context, now)) context = fetchContext(now);
+  if (prefetchContext && prefetchDue(context, now)) context = fetchContext(now);
 }
 
 // Settles when the latest accept warm-up has, or after WARMUP_WAIT_MS;
