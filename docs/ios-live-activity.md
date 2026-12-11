@@ -69,7 +69,7 @@ Every message carries `v: 1`. All times are integer epoch milliseconds.
 | `hello` | none | `{deviceId, registeredUid, environment, pendingStop}` | Sent once per page load. `registeredUid` is the uid the stored secret belongs to, or `null`. `environment` is `"development"` or `"production"`. `pendingStop` is `{timerId, atMs}` or `null`. |
 | `register` | `uid`, `secret` | `{}` | The shell stores the secret in the Keychain and reports its tokens. |
 | `timer` | `uid`, `timer` | `{}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. Sent on every change and whenever the page becomes visible. |
-| `stopHandled` | `timerId` | `{}` | The page consumed a stop request; the shell clears `pendingStop`. |
+| `stopHandled` | `timerId` | `{}` | The page consumed a stop request; the shell clears `pendingStop`. If the page's last `timer` message still shows that timer, the stop did not happen and the shell sets the frozen clock running again. |
 | `signedOut` | none | `{}` | The shell ends its activities, unregisters, and deletes the secret. |
 
 `deviceId` is a UUID the shell generates once and keeps in the Keychain.
@@ -78,6 +78,11 @@ The shell reconciles on each `timer` message: it starts an activity for a
 timer it does not show, ends activities for any other timer id, and leaves a
 matching one alone. It never shows two activities for one `timerId`; if a push
 starts a duplicate it ends the newer one.
+
+The page's word is only good while the page runs. When the app goes to the
+background the shell forgets the desired timer, and until the next `timer`
+message it only removes duplicates. Otherwise an activity started by a push
+while the app is suspended would be ended against a stale "no timer".
 
 ### Shell → web
 
@@ -195,7 +200,8 @@ Start, to a push-to-start token:
   "attributes": {"timerId", "bookId", "title", "currentPage", "pageCount", "startedAtMs"},
   "content-state": {"phase": "running", "stoppedAtMs": null},
   "stale-date": <start + 8 hours, epoch seconds>,
-  "alert": {"title": "<book title>", "body": "Reading timer started"}
+  "alert": {"title": "<book title>", "body": "Reading timer started"},
+  "input-push-token": 1
 }}
 ```
 
@@ -209,6 +215,9 @@ End, to an activity's update token:
   "dismissal-date": <now, epoch seconds>
 }}
 ```
+
+`input-push-token` makes iOS issue an update token for the activity the push
+starts; without it no later push could end that activity.
 
 `attributes` and `content-state` keys match the Swift property names exactly.
 Times inside them are integer milliseconds, never `Date`, so the default

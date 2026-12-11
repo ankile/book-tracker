@@ -55,6 +55,7 @@ final class BridgeHandler: NSObject, WKScriptMessageHandlerWithReply {
             services.activities.setDesired(timer)
         case .stopHandled(let timerId):
             services.inbox.handled(timerId: timerId)
+            services.activities.stopHandled(timerId: timerId)
         case .signedOut:
             if services.identity.registration != nil {
                 services.reporter.report(ReportChange(unregister: true))

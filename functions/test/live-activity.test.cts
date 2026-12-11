@@ -126,6 +126,7 @@ test("start and end payloads match the contract field for field", () => {
       "content-state": {phase: "running", stoppedAtMs: null},
       "stale-date": 1796922000,
       "alert": {title: "Middlemarch", body: "Reading timer started"},
+      "input-push-token": 1,
     },
   });
   const stoppedAtMs = Date.parse("2026-12-10T09:30:00.250Z");

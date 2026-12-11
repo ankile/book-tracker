@@ -117,6 +117,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.window = window
     }
 
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        if isUnitTestHost { return }
+        AppServices.shared.activities.forgetDesired()
+    }
+
     func sceneWillEnterForeground(_ scene: UIScene) {
         if isUnitTestHost { return }
         Task { @MainActor in await AppServices.shared.reporter.flush() }

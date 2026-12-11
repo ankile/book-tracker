@@ -283,6 +283,9 @@ export function startPayload(attributes: ActivityAttributes, nowMs: number) {
       "content-state": {phase: "running", stoppedAtMs: null},
       "stale-date": seconds(attributes.startedAtMs + STALE_AFTER_MS),
       "alert": {title: attributes.title, body: "Reading timer started"},
+      // Without this a push-started activity never gets an update token
+      // (iOS 18+), so no later push could end it.
+      "input-push-token": 1,
     },
   };
 }

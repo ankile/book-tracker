@@ -51,6 +51,25 @@ final class LiveActivityController {
         setDesired(nil)
     }
 
+    /// The page is no longer running, so what it last said may be out of
+    /// date by the time a push starts an activity. Until its next `timer`
+    /// message only duplicates are removed.
+    func forgetDesired() {
+        desired = .unknown
+    }
+
+    /// The page finished a stop request. If it still wants that timer shown,
+    /// the stop did not happen: set the frozen clock running again.
+    func stopHandled(timerId: String) {
+        guard case .known(let timer?) = desired, timer.timerId == timerId else { return }
+        for activity in live()
+        where activity.attributes.timerId == timerId && activity.content.state.phase == .stopped {
+            Task {
+                await activity.update(ActivityContent(state: .running, staleDate: activity.content.staleDate))
+            }
+        }
+    }
+
     /// Everything the backend should know, sent after a new registration.
     func snapshot() -> ReportChange {
         ReportChange(

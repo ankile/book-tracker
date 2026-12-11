@@ -11,7 +11,8 @@ final class ActivityPayloadTests: XCTestCase {
       "attributes": {"timerId": "t1", "bookId": "b1", "title": "Dune", "currentPage": 112, "pageCount": 412, "startedAtMs": 1765400000123},
       "content-state": {"phase": "running", "stoppedAtMs": null},
       "stale-date": 1765428800,
-      "alert": {"title": "Dune", "body": "Reading timer started"}
+      "alert": {"title": "Dune", "body": "Reading timer started"},
+      "input-push-token": 1
     }}
     """
 
