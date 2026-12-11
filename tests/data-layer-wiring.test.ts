@@ -160,3 +160,16 @@ test('/to-read keeps the loaded sessions while a re-anchored window loads', () =
   );
   assert.match(page, /const loading = \$derived\(planPageLoading\(\{\s*booksLoaded: allBooks !== undefined,\s*planLoaded: plan !== undefined,\s*sessionsLoaded: recentSessions !== undefined,\s*historyState,\s*\}\)\);/);
 });
+
+// The rules refuse a get of a missing profile, which /me reports as a taken
+// name; an unconfirmed rename checks the allowed owner query first, so a
+// profile deleted on another device is reported as gone.
+test('an unconfirmed rename checks the owner query before reading the old profile', () => {
+  const db = source('src/lib/firebase/db.ts');
+  const method = db.slice(db.indexOf('static async renameProfile('));
+  const body = method.slice(0, method.indexOf('\n  }\n'));
+  const check = body.indexOf("getDocsFromServer(query(collection(db, 'profiles'), where('uid', '==', userId)))");
+  assert.ok(check > 0, 'the owner query is read from the server');
+  assert.ok(check < body.indexOf('await runTransaction(db'), 'before the transaction reads the old profile');
+  assert.match(body.slice(check), /if \(!owned\.docs\.some\(\(profileDoc\) => profileDoc\.id === oldUsername\)\) \{\n\s*throw new Error\(`The profile "\$\{oldUsername\}" no longer exists/);
+});

@@ -907,6 +907,13 @@ class Database {
       await batch.commit();
       return;
     }
+    // The rules refuse a get of a missing profile (resource is null), which
+    // the page would report as a taken name. The owner query is allowed and
+    // answers "gone" honestly, so check it first.
+    const owned = await getDocsFromServer(query(collection(db, 'profiles'), where('uid', '==', userId)));
+    if (!owned.docs.some((profileDoc) => profileDoc.id === oldUsername)) {
+      throw new Error(`The profile "${oldUsername}" no longer exists; reload the page before renaming it.`);
+    }
     await runTransaction(db, async (tx) => {
       const published = await tx.get(oldRef);
       if (!published.exists()) {

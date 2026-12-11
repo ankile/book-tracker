@@ -619,6 +619,24 @@ test('an unconfirmed profile edit keeps the stats another device published', asy
   await assertFails(updateDoc(doc(db, 'profiles', 'two-device-renamed'), { public: false }));
 });
 
+// renameProfile checks the owner query before its transaction: the rules
+// refuse a get of a missing profile, which /me would report as a taken
+// name, while the owner query answers "gone" without an error.
+test('a profile deleted on another device reads as gone through the owner query, not as a refused get', async () => {
+  const uid = 'gone-owner';
+  await seedAccount(uid);
+  const db = verified(uid);
+  await assertSucceeds(createProfileBatch(db, uid, 'gone-profile'));
+  const gone = writeBatch(db);
+  gone.delete(doc(db, 'profiles', 'gone-profile'));
+  gone.delete(doc(db, 'profileDiscovery', 'gone-profile'));
+  gone.delete(doc(db, 'profileOwners', uid));
+  await assertSucceeds(gone.commit());
+  await assertFails(getDoc(doc(db, 'profiles', 'gone-profile')));
+  const owned = await assertSucceeds(getDocs(query(collection(db, 'profiles'), where('uid', '==', uid))));
+  assert.equal(owned.docs.length, 0);
+});
+
 test('profile documents are readable only by their owner, public or not', async () => {
   await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
     await setDoc(doc(context.firestore(), 'profiles', 'public-reader'), profile('owner'));
