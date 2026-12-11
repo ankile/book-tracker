@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {readFile} from 'node:fs/promises';
+import {copyFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 
 import {
+  edgePurgeTokenProblems,
   immutableAssetPaths,
   purgeEdgeCache,
   releaseTreeProblems,
@@ -211,14 +214,15 @@ test('a release ships only a clean tree: staged, unstaged and untracked changes 
   }
 });
 
-test('the backend deploy needs a production Threeggle endpoint in the committed Functions environment', () => {
+test('a shipped Functions dotenv file may omit Threeggle but never misdirect it in production', () => {
   const name = 'functions/.env.project';
   const good = 'THREEGGLE_API_URL=https://example-123.convex.site/api/time-tracking/v1\n';
+  // No file, or a file without Threeggle settings: the code default applies.
+  assert.deepEqual(threeggleEnvProblems(null, name), []);
+  assert.deepEqual(threeggleEnvProblems('OTHER=1\n', name), []);
   assert.deepEqual(threeggleEnvProblems(good, name), []);
   assert.deepEqual(threeggleEnvProblems(`# comment\n\nTHREEGGLE_API_URL="https://example-123.convex.site/api/time-tracking/v1"\n`, name), []);
-  assert.match(threeggleEnvProblems(null, name).join(), /functions\/\.env\.project is missing/);
-  assert.match(threeggleEnvProblems('OTHER=1\n', name).join(), /does not set THREEGGLE_API_URL/);
-  assert.match(threeggleEnvProblems('THREEGGLE_API_URL=\n', name).join(), /does not set THREEGGLE_API_URL/);
+  assert.match(threeggleEnvProblems('THREEGGLE_API_URL=\n', name).join(), /functions\/\.env\.project sets THREEGGLE_API_URL to a value that is not a URL/);
   assert.match(threeggleEnvProblems('THREEGGLE_API_URL=not a url\n', name).join(), /not a URL/);
   for (const url of [
     'http://example-123.convex.site/api/time-tracking/v1',
@@ -230,13 +234,76 @@ test('the backend deploy needs a production Threeggle endpoint in the committed 
   ]) {
     assert.match(threeggleEnvProblems(`THREEGGLE_API_URL=${url}\n`, name).join(), /public https endpoint/, url);
   }
-  assert.match(threeggleEnvProblems(`${good}THREEGGLE_LOCAL_MODE=isolated\n`, name).join(), /THREEGGLE_LOCAL_MODE/);
+  // THREEGGLE_LOCAL_MODE refuses with or without a URL beside it.
+  assert.match(threeggleEnvProblems(`${good}THREEGGLE_LOCAL_MODE=isolated\n`, name).join(), /sets THREEGGLE_LOCAL_MODE/);
+  assert.match(threeggleEnvProblems('THREEGGLE_LOCAL_MODE=isolated\n', name).join(), /sets THREEGGLE_LOCAL_MODE/);
   assert.match(threeggleEnvProblems('just text\n', name).join(), /not KEY=VALUE/);
 });
 
-test('the committed production Functions environment names the Threeggle endpoint', async () => {
+test('a release needs the edge purge token before it deploys anything', () => {
+  assert.match(edgePurgeTokenProblems(undefined).join(), /CLOUDFLARE_API_TOKEN is not set/);
+  assert.match(edgePurgeTokenProblems('').join(), /CLOUDFLARE_API_TOKEN is not set/);
+  assert.deepEqual(edgePurgeTokenProblems('token'), []);
+});
+
+// The guard as `npm run release` runs it, in a scratch repository holding
+// the committed guard: ignored Functions dotenv files still ship with
+// `firebase deploy`, so the guard reads them; a missing purge token refuses
+// before either deploy.
+test('the release guard reads ignored Functions dotenv files and requires the purge token', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'release-guard-'));
+  try {
+    await mkdir(join(dir, 'cloudflare'));
+    await mkdir(join(dir, 'functions'));
+    for (const file of ['release-guard.ts', 'release-check.ts', 'cloudflare/worker.ts', '.firebaserc', '.gitignore']) {
+      await copyFile(file, join(dir, file));
+    }
+    const git = (...args: string[]) => execFileSync('git', args, {cwd: dir, encoding: 'utf8'});
+    git('init', '-q');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'guard');
+    const guard = (token: string | undefined) => {
+      const env = {...process.env};
+      delete env.CLOUDFLARE_API_TOKEN;
+      if (token !== undefined) env.CLOUDFLARE_API_TOKEN = token;
+      try {
+        return {ok: true, out: execFileSync(process.execPath, ['release-guard.ts'], {cwd: dir, env, encoding: 'utf8', stdio: 'pipe'})};
+      } catch (error) {
+        return {ok: false, out: String((error as {stderr: string}).stderr)};
+      }
+    };
+    assert.equal(guard('token').ok, true);
+    const noToken = guard(undefined);
+    assert.equal(noToken.ok, false);
+    assert.match(noToken.out, /CLOUDFLARE_API_TOKEN is not set/);
+
+    const project = (JSON.parse(await readFile('.firebaserc', 'utf8')) as {projects: {default: string}}).projects.default;
+    // A developer's leftover project file naming the production endpoint keeps deploying.
+    await writeFile(join(dir, `functions/.env.${project}`), 'THREEGGLE_API_URL=https://example-123.convex.site/api/time-tracking/v1\n');
+    assert.equal(guard('token').ok, true);
+    for (const name of ['functions/.env', `functions/.env.${project}`, 'functions/.env.default']) {
+      await writeFile(join(dir, name), 'THREEGGLE_LOCAL_MODE=isolated\n');
+      const refused = guard('token');
+      assert.equal(refused.ok, false, name);
+      assert.ok(refused.out.includes(`${name} sets THREEGGLE_LOCAL_MODE`), refused.out);
+      await rm(join(dir, name));
+    }
+    await writeFile(join(dir, 'functions/.env'), 'THREEGGLE_API_URL=http://127.0.0.1:3321/api/time-tracking/v1\n');
+    assert.match(guard('token').out, /functions\/\.env sets THREEGGLE_API_URL .*public https endpoint/);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('Functions dotenv files stay out of git; Threeggle production is a code default', async () => {
   const project = (JSON.parse(await readFile('.firebaserc', 'utf8')) as {projects: {default: string}}).projects.default;
-  const name = `functions/.env.${project}`;
-  assert.equal(execFileSync('git', ['ls-files', '--', name], {encoding: 'utf8'}).trim(), name, `${name} must be committed`);
-  assert.deepEqual(threeggleEnvProblems(await readFile(name, 'utf8'), name), []);
+  const names = ['functions/.env', `functions/.env.${project}`, 'functions/.env.default', 'functions/.env.local', '.env', '.env.local'];
+  // --no-index: judge the ignore rules alone, whatever the index holds.
+  const ignored = execFileSync('git', ['check-ignore', '--no-index', ...names], {encoding: 'utf8'}).trim().split('\n');
+  assert.deepEqual(ignored, names);
+  assert.equal(execFileSync('git', ['ls-files', '--', 'functions/.env*', '.env*'], {encoding: 'utf8'}).trim(), '');
+  const transport = await readFile('functions/src/threeggleTransport.ts', 'utf8');
+  const url = /THREEGGLE_PRODUCTION_URL =\s*"([^"]+)"/.exec(transport)?.[1];
+  assert.ok(url !== undefined, 'threeggleTransport.ts names the production endpoint');
+  assert.deepEqual(threeggleEnvProblems(`THREEGGLE_API_URL=${url}\n`, 'default'), []);
 });

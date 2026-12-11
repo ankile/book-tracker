@@ -14,8 +14,8 @@ import {access, cp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {stripTypeScriptTypes} from 'node:module';
 import {join, relative, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {SITE, sitemapProfilePaths} from '../release-check.ts';
-import {crawlLiveRelease, IMMUTABLE_PREFIX, mergeCarriedFiles} from './carry-over.ts';
+import {SITE} from '../release-check.ts';
+import {crawlLiveRelease, IMMUTABLE_PREFIX, mergeCarriedFiles, rendererProfileUrl} from './carry-over.ts';
 import {ORIGIN} from './worker.ts';
 
 const root = new URL('../', import.meta.url);
@@ -40,11 +40,7 @@ const roots = [`${SITE}/`, `${SITE}/service-worker.js`];
 if (process.env.CARRY_OVER_SKIP_RENDERER === '1') {
   console.warn('carry-over: CARRY_OVER_SKIP_RENDERER=1, not carrying the renderer\'s shell');
 } else {
-  const sitemap = await fetch(`${ORIGIN}/sitemap.xml`);
-  if (sitemap.status !== 200) throw new Error(`carry-over: renderer sitemap answered ${sitemap.status}`);
-  const [profilePath] = sitemapProfilePaths(await sitemap.text());
-  if (profilePath === undefined) throw new Error('carry-over: renderer sitemap lists no public profile to read the shell from');
-  roots.push(`${ORIGIN}${profilePath}`);
+  roots.push(await rendererProfileUrl(fetch, ORIGIN));
 }
 
 const carried = await crawlLiveRelease({

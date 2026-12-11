@@ -85,6 +85,23 @@ test("lookupisbn rejects unverified accounts before any read, and a deleted acco
   assert.equal(store.userReads(), 1);
 });
 
+// Both settle as rejections: the account check (deleted) and the lookup
+// (a non-transient Google answer). The refusal is what the caller sees.
+test("a deleted account's refusal wins over a failed lookup", async (t) => {
+  installUserStore(t, {deletedAt: {seconds: 1}});
+  let fetchCalls = 0;
+  t.mock.method(global, "fetch", async () => {
+    fetchCalls += 1;
+    return new Response("forbidden", {status: 403});
+  });
+  await assert.rejects(
+    deployed.booksapi.lookupisbn.run({isbn: "9780316034418"}, authContext),
+    (error) => hasCode(error, "failed-precondition") &&
+      messageMatches(error, /account has been deleted/),
+  );
+  assert.equal(fetchCalls, 1, "the lookup ran and failed alongside the refusal");
+});
+
 test("lookupisbn asks Google Books while the account check is still in flight", async (t) => {
   let answerUserRead!: () => void;
   installUserStore(t, {}, (answer) => {answerUserRead = answer;});

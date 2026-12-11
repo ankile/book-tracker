@@ -235,7 +235,7 @@ Root package commands:
 | `npm run pages:purge` | Purge the Cloudflare edge cache so a release is visible before the TTL expires; fails on any non-success answer |
 | `npm run deploy:backend` | Check the tree, then deploy the backend (functions, rules, indexes) with the pinned Firebase CLI |
 | `npm run release` | Routine release: `pages:deploy`, then `deploy:backend`, then `pages:purge`, then `release:verify` |
-| `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes, or without the committed Functions environment naming the time-tracking endpoint |
+| `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes, with a Functions dotenv file that misdirects the time-tracking endpoint, or without `CLOUDFLARE_API_TOKEN` |
 | `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle |
 | `node docs/architecture/verify.ts` | Route coverage, image freshness, and map sanitization |
 
@@ -286,10 +286,14 @@ For a routine release:
 A release ships only what is committed. `pages:deploy` and `deploy:backend`
 each start with `npm run release:guard`, which refuses a working tree with
 staged, unstaged or untracked changes (ignored files aside), so commit the
-source and the generated artifacts first, as above. The guard also refuses a
-backend deploy unless the committed production Functions environment file
-names the time-tracking endpoint: that file holds only the public endpoint
-URL, and secrets never go there.
+source and the generated artifacts first, as above. `firebase deploy` also
+uploads the gitignored Functions dotenv files in the checkout
+(`functions/.env`, `functions/.env.<project>`), so the guard reads those too
+and refuses one that sets `THREEGGLE_LOCAL_MODE` or a time-tracking endpoint
+production would reject. None is needed: the production time-tracking
+endpoint is a public URL and a code default. The guard also refuses to start
+without `CLOUDFLARE_API_TOKEN` (a Cloudflare API token with cache-purge
+permission), which `pages:purge` needs once both sides are already live.
 
 ```bash
 npm run release
@@ -323,11 +327,33 @@ immediately previous release is carried. If an earlier mistake already left
 the renderer referencing files the site no longer has, the assembly fails;
 `CARRY_OVER_SKIP_RENDERER=1 npm run release` then carries the site's own
 release only. `pages:purge` runs after the backend deploy so the edge
-drops the previous rendered profiles at once; it needs a Cloudflare API
-token with cache-purge permission in `CLOUDFLARE_API_TOKEN`. `deploy:backend` also republishes the
+drops the previous rendered profiles at once; it purges the whole zone,
+because the worker caches a rendered profile under the renderer's own URL
+rather than under book.ankile.com. `deploy:backend` also republishes the
 retired Firebase Hosting site, which only redirects to the canonical domain. A
 routine release must not rerun database migrations, legacy configuration
 exports, or completed rollout steps.
+
+If `npm run release` stops at `pages:purge` (both deploys have succeeded),
+fix the token and finish the release with:
+
+```bash
+npm run pages:purge && npm run release:verify
+```
+
+That a zone purge clears the worker's cached renderer responses has not yet
+been confirmed in production. If `release:verify` right after a release fails
+only on the edge's copy of a profile (the renderer and the site both match
+`HEAD`), wait up to five minutes for the edge TTL and rerun `npm run
+release:verify`. On the first release after this change, confirm it with
+`curl -sI https://book.ankile.com/profiles/<name>` just before and just after
+`pages:purge`. The visitor-facing `cf-cache-status` is the worker's own
+(`DYNAMIC`); the worker's cached renderer response shows through instead:
+before the purge a repeat request answers with a growing `age` and the same
+`last-modified` and `x-cloud-trace-context`, and right after it the first
+request answers with no `age` (or `age: 0`) and a new `last-modified`. If
+the cached copy survives the purge, the edge-only failure above is expected
+on every release until the purge is narrowed to the renderer URL.
 
 For any data-shape change, use [MIGRATIONS.md](MIGRATIONS.md) and the migration
 script's own header. Production migration timing and emergency procedures stay

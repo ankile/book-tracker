@@ -94,6 +94,13 @@ test('the README documents the current routine release without completed migrati
   ]);
   assert.match(deployment, /refuses a working tree with\s+staged, unstaged or untracked changes/i);
   assert.match(deployment, /carries the live release's bundle files into the upload/i);
+  // A purge-step failure leaves both sides live: the token is checked first,
+  // and the README says how to finish the release.
+  assert.match(deployment, /guard also refuses to start\s+without `CLOUDFLARE_API_TOKEN`/);
+  assert.ok(deployment.includes('npm run pages:purge && npm run release:verify'), 'the purge recovery command');
+  assert.match(deployment, /fails\s+only on the edge's copy of a profile[\s\S]*?wait up to five minutes[\s\S]*?rerun `npm run\s+release:verify`/);
+  assert.match(deployment, /first release after this change, confirm it[\s\S]*?before and just after\s+`pages:purge`/);
+  assert.match(deployment, /reads those too\s+and refuses one that sets `THREEGGLE_LOCAL_MODE`/);
   assert.match(deployment, /site and the public profile renderer are coupled/i);
   assert.match(deployment, /release both together,\s+never one\s+by\s+itself/i);
   assert.match(deployment, /site-only release[\s\S]*blank/i);

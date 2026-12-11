@@ -2,6 +2,7 @@ require("./setup.cts");
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const { test, afterEach }: typeof import("node:test") = require("node:test");
 const {
+  THREEGGLE_PRODUCTION_URL,
   threeggleEndpoint,
   threeggleRequest,
 }: typeof import("../src/threeggleTransport") = require("../lib/threeggleTransport");
@@ -35,8 +36,17 @@ test("emulator defaults to a no-network stub and rejects accidental production c
     ).status,
     200,
   );
+  // As on master: a URL without isolated mode is refused, not stubbed, and
+  // that holds for the production URL a stray functions/.env.<project>
+  // would load into the emulator.
   process.env.THREEGGLE_API_URL = "https://example.com/api/time-tracking/v1";
-  assert.throws(threeggleEndpoint);
+  assert.throws(threeggleEndpoint, /requires explicit isolated mode/);
+  process.env.THREEGGLE_API_URL = THREEGGLE_PRODUCTION_URL;
+  assert.throws(threeggleEndpoint, /requires explicit isolated mode/);
+  // Isolated mode never falls back to the production default.
+  process.env.THREEGGLE_LOCAL_MODE = "isolated";
+  delete process.env.THREEGGLE_API_URL;
+  assert.throws(threeggleEndpoint, /has not been configured/);
   isolated();
   assert.equal(threeggleEndpoint()?.port, "3321");
   for (const url of [
@@ -63,9 +73,23 @@ test("production accepts only configured HTTPS and never local modes or IP endpo
     assert.throws(threeggleEndpoint);
   }
   process.env.THREEGGLE_API_URL = "https://example.com/api/time-tracking/v1";
-  assert.equal(threeggleEndpoint()?.protocol, "https:");
+  assert.equal(threeggleEndpoint()?.href, "https://example.com/api/time-tracking/v1");
   process.env.THREEGGLE_LOCAL_MODE = "isolated";
   assert.throws(threeggleEndpoint);
+  delete process.env.THREEGGLE_API_URL;
+  assert.throws(threeggleEndpoint);
+  delete process.env.THREEGGLE_LOCAL_MODE;
+  process.env.THREEGGLE_API_URL = "";
+  assert.throws(threeggleEndpoint, /has not been configured/);
+});
+test("production without THREEGGLE_API_URL uses Threeggle's public production endpoint", () => {
+  delete process.env.FUNCTIONS_EMULATOR;
+  delete process.env.THREEGGLE_LOCAL_MODE;
+  delete process.env.THREEGGLE_API_URL;
+  assert.equal(
+    threeggleEndpoint()?.href,
+    "https://flexible-lapwing-141.convex.site/api/time-tracking/v1",
+  );
 });
 test("transport freezes canonical bytes, refuses redirects and bounds response bodies", async (t) => {
   isolated();
