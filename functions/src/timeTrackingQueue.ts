@@ -228,10 +228,15 @@ export async function acceptTimerIntent(
         remote: null,
         queueId: local ? null : intent.operationId,
         errorCode: null,
+        // A local timer's start is this device's tap: whichever device
+        // stops it corrects that start by this device's offset.
+        ...(local && clockOffset !== null
+          ? { startClockOffset: clockOffset }
+          : {}),
       };
       if (!local) {
         // A remote start begins at the server's clock, never the device's.
-        queue = initialQueue(intent, now, clockOffset);
+        queue = initialQueue(intent, now, clockOffset, null);
         const start = new Date(now).toISOString();
         if (intent.connection.provider === "threeggle")
           queue.prepared = {
@@ -283,11 +288,22 @@ export async function acceptTimerIntent(
           "failed-precondition",
           "Resolve this timer before stopping it.",
         );
+      // The start may have been stamped by another device's clock: the row
+      // keeps that device's offset for it (startClockOffset).
       if (intent.connection.provider !== "none")
-        queue = initialQueue(intent, now, clockOffset);
+        queue = initialQueue(
+          intent,
+          now,
+          clockOffset,
+          current.startClockOffset ?? null,
+        );
       // The tap on the server's clock. Callable stops happen online. Offline
       // batches retain their recorded end, corrected the same way in prepare.
-      const stopped = correctedStop(intent, clockOffset);
+      const stopped = correctedStop(
+        intent,
+        clockOffset,
+        current.startClockOffset ?? null,
+      );
       if (
         queue &&
         intent.connection.provider === "toggl" &&
@@ -430,17 +446,13 @@ function writeOutcome(result: TimeTrackingHttpResult): Outcome {
         }),
   };
 }
-// A local timer's interval on the server's clock, then moved back whole if
-// it still ends in the future, so its duration is kept.
+// A local timer's interval on the server's clock (correctedStop), moved
+// back whole if it still ends in the future, so its duration is kept.
 function normalizedInterval(
-  intent: TimerIntent,
-  clockOffset: number | null,
+  stopped: { start: number; end: number },
   now: number,
 ): { start: string; end: string } {
-  const { start: originalStart, end: originalEnd } = correctedStop(
-    intent,
-    clockOffset,
-  );
+  const { start: originalStart, end: originalEnd } = stopped;
   const shift = Math.max(0, originalEnd - now);
   return {
     start: new Date(originalStart - shift).toISOString(),
@@ -461,9 +473,16 @@ async function prepare(
   )
     throw new Error("Invalid queued intent.");
   if (intent.remote === null) {
-    if (Date.parse(intent.end) <= Date.parse(intent.start))
+    // Started and stopped on different devices, the interval is only in
+    // order once each end is on the server's clock.
+    const stopped = correctedStop(
+      intent,
+      item.clockOffset,
+      item.startClockOffset,
+    );
+    if (stopped.end <= stopped.start)
       return { status: "terminal", code: "invalid_time" };
-    const interval = normalizedInterval(intent, item.clockOffset, Date.now());
+    const interval = normalizedInterval(stopped, Date.now());
     if (connection.provider === "threeggle")
       return {
         provider: "threeggle",
@@ -501,7 +520,7 @@ async function prepare(
     // A completed target is sent to stop as well: its immutable receipt then
     // records already_stopped without changing the user's remote edits.
     const cappedEnd = Math.min(
-      correctedStop(intent, item.clockOffset).end,
+      correctedStop(intent, item.clockOffset, item.startClockOffset).end,
       Date.now(),
     );
     if (entry.endTime === null && cappedEnd <= entry.startTime)
@@ -520,7 +539,7 @@ async function prepare(
   if (connection.provider !== "toggl" || intent.remote.provider !== "toggl")
     throw new Error("Timer provider mismatch.");
   const end = Math.min(
-    correctedStop(intent, item.clockOffset).end,
+    correctedStop(intent, item.clockOffset, item.startClockOffset).end,
     Date.now(),
   );
   if (end <= Date.parse(intent.start))

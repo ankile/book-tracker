@@ -37,6 +37,12 @@ export type TimerV2 = {
   remote: RemoteReference | null;
   queueId: string | null;
   errorCode: string | null;
+  // A local timer's start is stamped by the device that started it, which
+  // need not be the one that stops it. This is server clock minus that
+  // device's clock, as it last measured it when it started the timer
+  // (timerClock.ts). Absent when it had no measurement, on remote timers
+  // (their start is the provider's) and on timers from older clients.
+  startClockOffset?: number;
 };
 export type ClaimV2 =
   | {
@@ -92,6 +98,10 @@ export type QueueV2 = {
   // (correctedStop). Rows written before it existed have no such key and
   // decode as null, as does a row from a device the server never measured.
   clockOffset: number | null;
+  // The stopped timer's startClockOffset: the offset of the device that
+  // stamped the intent's start, which corrects that start in place of
+  // clockOffset. Null when unknown (and on rows from before it existed).
+  startClockOffset: number | null;
 };
 export type OperationAck = {
   version: 2;
@@ -121,20 +131,48 @@ export function decodeClockOffset(value: unknown): number | null {
     fail("clock offset");
   return value;
 }
+// A timer's start on the server's clock, in ms. A remote timer's start is
+// the provider's own and is never shifted. A local timer's start was stamped
+// by the device that started it, so it is corrected by that device's offset
+// (startOffset); when that is unknown, by `fallback`, the offset of the
+// device reading or stopping it now. The two are usually the same device,
+// and timers from before startOffset existed keep that behaviour.
+export function correctedStart(
+  timer: { start: string; remote: RemoteReference | null },
+  startOffset: number | null,
+  fallback: number | null,
+): number {
+  return (
+    Date.parse(timer.start) +
+    (timer.remote === null ? clockCorrection(startOffset ?? fallback) : 0)
+  );
+}
 // A stop's device-stamped times on the server's clock, in ms. Its end is
-// always the device's tap. Its start is the device's too only for a timer
-// that never reached the provider (remote null); a remote timer's start is
-// the provider's own and is never shifted.
+// the stopping device's tap, corrected by that device's offset (offset).
+// Its start is corrected by correctedStart.
 export function correctedStop(
   intent: TimerIntent,
   offset: number | null,
+  startOffset: number | null,
 ): { start: number; end: number } {
   if (intent.end === null) throw new Error("A stop requires an end.");
-  const shift = clockCorrection(offset);
   return {
-    start: Date.parse(intent.start) + (intent.remote === null ? shift : 0),
-    end: Date.parse(intent.end) + shift,
+    start: correctedStart(intent, startOffset, offset),
+    end: Date.parse(intent.end) + clockCorrection(offset),
   };
+}
+// How long a running timer has run, in ms, on the server's clock: `now` is
+// this device's clock and `offset` its measured offset (or null).
+export function runningElapsed(
+  timer: TimerV2,
+  now: number,
+  offset: number | null,
+): number {
+  return (
+    now +
+    clockCorrection(offset) -
+    correctedStart(timer, timer.startClockOffset ?? null, offset)
+  );
 }
 export function decodeTimerInterval(value: unknown): TimerInterval {
   const interval = record(value, ["start", "end"], "confirmed timer interval");
@@ -260,22 +298,22 @@ export function decodeRemote(value: unknown): RemoteReference | null {
   return fail("remote reference");
 }
 export function decodeTimerV2(value: unknown): TimerV2 {
-  const d = record(
-    value,
-    [
-      "version",
-      "timerId",
-      "operationId",
-      "connection",
-      "state",
-      "start",
-      "claimedAt",
-      "remote",
-      "queueId",
-      "errorCode",
-    ],
-    "v2 timer",
-  );
+  const keys = [
+    "version",
+    "timerId",
+    "operationId",
+    "connection",
+    "state",
+    "start",
+    "claimedAt",
+    "remote",
+    "queueId",
+    "errorCode",
+  ];
+  // Kept absent when absent: rules compare the stored timer map exactly.
+  const measured = wireRecord(value) && Object.hasOwn(value, "startClockOffset");
+  if (measured) keys.push("startClockOffset");
+  const d = record(value, keys, "v2 timer");
   if (
     d.version !== 2 ||
     (d.state !== "local" &&
@@ -294,6 +332,10 @@ export function decodeTimerV2(value: unknown): TimerV2 {
   if (d.state === "local" && remote !== null) fail("local timer");
   const queueId = d.queueId === null ? null : id(d.queueId);
   if (d.state === "stopping" && queueId === null) fail("stopping timer");
+  const startClockOffset = measured
+    ? decodeClockOffset(d.startClockOffset)
+    : null;
+  if (measured && startClockOffset === null) fail("timer start clock offset");
   return {
     version: 2,
     timerId: id(d.timerId),
@@ -306,6 +348,7 @@ export function decodeTimerV2(value: unknown): TimerV2 {
     queueId,
     errorCode:
       d.errorCode === null ? null : text(d.errorCode, "error code", 100),
+    ...(startClockOffset === null ? {} : { startClockOffset }),
   };
 }
 export function decodeClaimV2(value: unknown): ClaimV2 {
@@ -443,9 +486,10 @@ export function decodeQueueV2(value: unknown): QueueV2 {
     "resolution",
     "rowCounted",
   ];
-  // Rows written before clockOffset existed lack the key.
-  if (wireRecord(value) && Object.hasOwn(value, "clockOffset"))
-    keys.push("clockOffset");
+  // Rows written before clockOffset or startClockOffset existed lack them.
+  for (const optional of ["clockOffset", "startClockOffset"])
+    if (wireRecord(value) && Object.hasOwn(value, optional))
+      keys.push(optional);
   const d = record(value, keys, "v2 queue");
   if (
     d.version !== 2 ||
@@ -483,12 +527,16 @@ export function decodeQueueV2(value: unknown): QueueV2 {
     clockOffset: Object.hasOwn(d, "clockOffset")
       ? decodeClockOffset(d.clockOffset)
       : null,
+    startClockOffset: Object.hasOwn(d, "startClockOffset")
+      ? decodeClockOffset(d.startClockOffset)
+      : null,
   };
 }
 export function initialQueue(
   intent: TimerIntent,
   now: number,
   clockOffset: number | null,
+  startClockOffset: number | null,
 ): QueueV2 {
   return {
     version: 2,
@@ -504,6 +552,7 @@ export function initialQueue(
     resolution: null,
     rowCounted: false,
     clockOffset,
+    startClockOffset,
   };
 }
 export function operationAck(intent: TimerIntent, now: number): OperationAck {

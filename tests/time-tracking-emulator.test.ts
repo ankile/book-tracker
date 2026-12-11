@@ -472,7 +472,7 @@ for (const failure of ["unauthorized", "unavailable", "wrong_entry"] as const) {
 
 test("a lost response replays the identical frozen request without a new timer or interval", async (t) => {
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now(), null));
+  await queue(original.operationId).set(initialQueue(original, Date.now(), null, null));
   const sent: string[] = [];
   let first = true;
   t.mock.method(
@@ -519,7 +519,7 @@ test("a lost response replays the identical frozen request without a new timer o
 });
 test("missing credentials pause visibly and cannot redirect saved work to another connection", async () => {
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now(), null));
+  await queue(original.operationId).set(initialQueue(original, Date.now(), null, null));
   await secrets.doc(`timeTrackingTokens/${uid}/revisions/revision-a`).delete();
   await processTimerQueue(uid, original.operationId);
   const paused = decodeQueueV2(
@@ -561,7 +561,7 @@ test("connection changes and simultaneous starts serialize against the same clai
 test("a rejected export gets exactly one reviewed successor while preserving its connection", async (t) => {
   const original = intent("stop"),
     row = {
-      ...initialQueue(original, Date.now(), null),
+      ...initialQueue(original, Date.now(), null, null),
       status: "terminal",
       errorCode: "project_unavailable",
     };
@@ -695,7 +695,7 @@ test("an in-flight uncertain create cannot be acknowledged, but a settled one ca
   ) as { acknowledgeTimerFailure: (uid: string, id: string) => Promise<void> };
   const original = intent("stop");
   await queue(original.operationId).set({
-    ...initialQueue(original, Date.now(), null),
+    ...initialQueue(original, Date.now(), null, null),
     status: "outcome-unknown",
     attempts: 1,
     claimedAt: Date.now(),
@@ -720,7 +720,7 @@ test("fast device intervals retain duration, and invalid ordering is never silen
       start: new Date(now + 60000).toISOString(),
       end: new Date(now + 120000).toISOString(),
     };
-  await queue(original.operationId).set(initialQueue(original, now, null));
+  await queue(original.operationId).set(initialQueue(original, now, null, null));
   t.mock.method(
     globalThis,
     "fetch",
@@ -756,7 +756,7 @@ test("fast device intervals retain duration, and invalid ordering is never silen
     operationId: randomUUID(),
     end: original.start,
   };
-  await queue(invalid.operationId).set(initialQueue(invalid, now, null));
+  await queue(invalid.operationId).set(initialQueue(invalid, now, null, null));
   await processTimerQueue(uid, invalid.operationId);
   assert.equal(
     (await queue(invalid.operationId).get()).get("errorCode"),
@@ -793,7 +793,7 @@ test("a full legacy queue counter no longer defers work: the hourly quota layers
     "firebase-admin/firestore",
   ) as typeof import("firebase-admin/firestore");
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now(), null));
+  await queue(original.operationId).set(initialQueue(original, Date.now(), null, null));
   for (const name of ["timeTrackingQueueRows", "timeTrackingQueue"])
     await user
       .collection("functionQuotas")
@@ -817,7 +817,7 @@ test("background delivery remains retryable after a deferred operation, even wit
   const original = intent("stop"),
     ref = queue(original.operationId);
   await ref.set({
-    ...initialQueue(original, Date.now(), null),
+    ...initialQueue(original, Date.now(), null, null),
     retryAt: Date.now() + 60000,
   });
   const event = {
@@ -1003,7 +1003,7 @@ async function seedRemoteStop(provider: "toggl" | "threeggle", online = true) {
     };
     await book.update({ activeTimer: stopping });
     await claim.set(claimV2("book", stopping));
-    await queue(original.operationId).set(initialQueue(original, Date.now(), null));
+    await queue(original.operationId).set(initialQueue(original, Date.now(), null, null));
   }
   return { original, claimed };
 }

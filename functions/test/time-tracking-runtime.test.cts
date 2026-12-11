@@ -222,7 +222,7 @@ test("a queued stop claims, persists and records with one getAll each, recording
     ...docs,
     [`users/${uid}/books/book`]: {title: "The Book", activeTimer: stopping},
     [`users/${uid}/timerLifecycle/current`]: claimV2("book", stopping),
-    [queuePath]: {...initialQueue(stop, Date.now(), null), rowCounted: true},
+    [queuePath]: {...initialQueue(stop, Date.now(), null, null), rowCounted: true},
   });
   const requests: string[] = [];
   t.mock.method(global, "fetch", async (url: string, init: RequestInit) => {
@@ -377,7 +377,7 @@ const replaced: Connection = {...connection, revision: "revision-b"};
 test("the queue claim refuses a row whose connection changed, leaving it unclaimed", async (t) => {
   const {docs, stop} = runningTimer();
   const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
-  const row = {...initialQueue(stop, Date.now(), null), rowCounted: true};
+  const row = {...initialQueue(stop, Date.now(), null, null), rowCounted: true};
   const store = installStore(t, {...docs, [`users/${uid}`]: {uid, timeTracking: replaced}, [queuePath]: row});
   const fetches = t.mock.method(global, "fetch", async () => json({}));
   await assert.rejects(queueModule.processTimerQueue(uid, stop.operationId), {code: "failed-precondition"});
@@ -517,7 +517,7 @@ test("the queue trigger keeps its 540 s timeout and Eventarc retry", () => {
 function leasedRow(t: TestContext, claimedAt: number) {
   const start = intent("start");
   const row = {
-    ...initialQueue(start, Date.now(), null),
+    ...initialQueue(start, Date.now(), null, null),
     status: "processing",
     attempts: 1,
     claimedAt,
@@ -799,9 +799,15 @@ test("an online Threeggle stop from a clock running behind sends the tap on the 
 // An offline stop reaches the server as a Firestore batch, which carries
 // the offset the server last measured for the device. The worker prepares
 // its request from that row on every delivery.
-function batchRow(stop: TimerIntent, clockOffset: number | null | undefined): Data {
-  const row: Data = {...initialQueue(stop, Date.parse(stop.end as string), clockOffset ?? null)};
-  if (clockOffset === undefined) delete row.clockOffset; // a row from before the field
+function batchRow(
+  stop: TimerIntent,
+  clockOffset: number | null | undefined,
+  startClockOffset: number | null | undefined = undefined,
+): Data {
+  const row: Data = {...initialQueue(stop, Date.parse(stop.end as string), clockOffset ?? null, startClockOffset ?? null)};
+  // Rows from before each field lack its key.
+  if (clockOffset === undefined) delete row.clockOffset;
+  if (startClockOffset === undefined) delete row.startClockOffset;
   return row;
 }
 
@@ -883,4 +889,102 @@ test("a queued local interval moves whole onto the server's clock; an old row wi
       new Date(Math.floor((end + shift) / 1000) * 1000).toISOString(),
     ], `offset ${offset}`);
   }
+});
+
+// A local timer started on a device an hour ahead and stopped on one two
+// hours behind: by the stamps, it stopped before it started.
+const HOUR = 3_600_000;
+function crossDeviceInterval() {
+  const realStart = Date.now() - 2_400_000,
+    realEnd = Date.now() - 600_000;
+  return {
+    realStart,
+    realEnd,
+    start: new Date(realStart + HOUR).toISOString(),
+    end: new Date(realEnd - BEHIND).toISOString(),
+  };
+}
+const seconds = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
+
+test("a queued local interval corrects its start by the starting device's clock and its end by the stopping one's", async (t) => {
+  const times = crossDeviceInterval();
+  const stop: TimerIntent = {...intent("stop"), start: times.start, end: times.end};
+  const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
+  const store = installStore(t, {...baseDocs(), [queuePath]: batchRow(stop, BEHIND, -HOUR)});
+  let body: {start: string; stop: string} | undefined;
+  t.mock.method(global, "fetch", async (_url: string, init: RequestInit) => {
+    body = JSON.parse(String(init.body)) as {start: string; stop: string};
+    return json({id: 91});
+  });
+  await queueModule.processTimerQueue(uid, stop.operationId);
+  assert.equal(store.docs[queuePath]?.status, "synced", String(store.docs[queuePath]?.errorCode));
+  assert.deepEqual(body && [body.start, body.stop], [seconds(times.realStart), seconds(times.realEnd)]);
+});
+
+test("a queued local interval without a start offset corrects its start by the stopping device's clock, as before", async (t) => {
+  const times = crossDeviceInterval();
+  for (const startClockOffset of [null, undefined]) {
+    const stop: TimerIntent = {...intent("stop"), start: times.start, end: times.end};
+    const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
+    const store = installStore(t, {...baseDocs(), [queuePath]: batchRow(stop, BEHIND, startClockOffset)});
+    const fetches = t.mock.method(global, "fetch", async () => json({id: 91}));
+    await queueModule.processTimerQueue(uid, stop.operationId);
+    assert.equal(fetches.mock.callCount(), 0);
+    assert.equal(store.docs[queuePath]?.status, "terminal", String(startClockOffset));
+    assert.equal(store.docs[queuePath]?.errorCode, "invalid_time");
+    t.mock.reset();
+  }
+});
+
+test("an accepted local start keeps the measured offset of the device that stamped it", async (t) => {
+  const none: Connection = {provider: "none", revision: "none-revision"};
+  for (const sentAt of [Date.now() - BEHIND, undefined]) {
+    const start: TimerIntent = {...intent("start"), connection: none, start: new Date(Date.now() - BEHIND).toISOString()};
+    const store = installStore(t, {
+      [`users/${uid}`]: {uid, timeTracking: none},
+      "configuration/timeTracking": {threeggleEnabled: true, timerWriteVersion: 2},
+      [`users/${uid}/books/book`]: {title: "The Book", activeTimer: null},
+      [`users/${uid}/timerLifecycle/current`]: {version: 2, state: "idle", cleared: null},
+    });
+    await deployed.timetracking.accept.run(
+      {intent: start, expectedRunning: null, ...(sentAt === undefined ? {} : {sentAt})},
+      verified,
+    );
+    const timer = (store.docs[`users/${uid}/books/book`] as Data).activeTimer as TimerV2;
+    assert.equal(timer.state, "local");
+    assert.deepEqual((store.docs[`users/${uid}/timerLifecycle/current`] as Data).timer, timer);
+    if (sentAt === undefined) assert.equal(Object.hasOwn(timer, "startClockOffset"), false);
+    else assert.ok((timer.startClockOffset as number) >= BEHIND && (timer.startClockOffset as number) < BEHIND + 1000);
+    t.mock.reset();
+  }
+});
+
+test("an accepted stop of a local timer started elsewhere carries the start's offset to its export", async (t) => {
+  const times = crossDeviceInterval();
+  const started = intent("start");
+  const timer: TimerV2 = {
+    version: 2, timerId: started.timerId, operationId: started.operationId, connection,
+    state: "local", start: times.start, claimedAt: Date.parse(times.start), remote: null,
+    queueId: null, errorCode: null, startClockOffset: -HOUR,
+  };
+  const stop: TimerIntent = {...intent("stop"), timerId: timer.timerId, start: times.start, end: times.end};
+  const store = installStore(t, {
+    ...baseDocs(),
+    [`users/${uid}/books/book`]: {title: "The Book", activeTimer: timer},
+    [`users/${uid}/timerLifecycle/current`]: claimV2("book", timer),
+  });
+  let body: {start: string; stop: string} | undefined;
+  t.mock.method(global, "fetch", async (_url: string, init: RequestInit) => {
+    body = JSON.parse(String(init.body)) as {start: string; stop: string};
+    return json({id: 91});
+  });
+  // Sent now from the stopping device, two hours behind.
+  await deployed.timetracking.accept.run({intent: stop, expectedRunning: null, sentAt: Date.now() - BEHIND}, verified);
+  const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
+  assert.equal((store.docs[queuePath] as Data).startClockOffset, -HOUR);
+  assert.equal(store.docs[queuePath]?.status, "synced", String(store.docs[queuePath]?.errorCode));
+  assert.ok(body);
+  assert.equal(body.start, seconds(times.realStart));
+  // The measured offset includes the call's few ms of transit.
+  assert.ok(Math.abs(Date.parse(body.stop) - times.realEnd) < 2000, `${body.stop} vs ${new Date(times.realEnd).toISOString()}`);
 });

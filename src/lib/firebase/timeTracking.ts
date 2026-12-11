@@ -21,7 +21,11 @@ import {
   timerReplace,
 } from "./functions.ts";
 import { acceptWarmupSettled } from "./timerWarmup.ts";
-import { knownClockOffset, rememberClockOffset } from "./timerClock.ts";
+import {
+  knownClockOffset,
+  rememberClockOffset,
+  serverNow,
+} from "./timerClock.ts";
 import {
   listOutbox,
   putOutbox,
@@ -146,8 +150,14 @@ function commitLocal(row: OutboxRecord): Promise<void> {
     book = doc(db, "users", row.uid, "books", intent.bookId),
     claim = doc(db, "users", row.uid, "timerLifecycle", "current");
   const batch = writeBatch(db),
-    now = Date.now();
+    now = Date.now(),
+    // The batch may reach the server long after this commit, so the server
+    // cannot measure this device's clock from it; it carries the offset the
+    // server measured last (timerClock.ts), or none.
+    offset = knownClockOffset();
   if (intent.action === "start") {
+    // Another device may stop this timer: the start keeps the offset of the
+    // clock that stamped it.
     const timer: TimerV2 = {
       version: 2,
       timerId: intent.timerId,
@@ -159,6 +169,7 @@ function commitLocal(row: OutboxRecord): Promise<void> {
       remote: null,
       queueId: null,
       errorCode: null,
+      ...(offset === null ? {} : { startClockOffset: offset }),
     };
     batch.update(book, { activeTimer: timer });
     batch.set(claim, claimV2(intent.bookId, timer));
@@ -183,16 +194,14 @@ function commitLocal(row: OutboxRecord): Promise<void> {
         idleV2(intent.bookId, { ...timer, operationId: intent.operationId }),
       );
     }
-    // The batch may reach the server long after this commit, so the
-    // server cannot measure this device's clock from it; it carries the
-    // offset the server measured last (timerClock.ts), or none.
     if (intent.action === "stop" && intent.connection.provider !== "none")
       batch.set(
         doc(db, "users", row.uid, "timeTrackingQueue", intent.operationId),
         initialQueue(
           intent,
           Date.parse(intent.end ?? intent.start),
-          knownClockOffset(),
+          offset,
+          timer.startClockOffset ?? null,
         ),
       );
   }
@@ -535,12 +544,12 @@ export const startsInFlight = new Set<string>();
 // first pass after this shipped would otherwise find every historical one)
 // stay unacknowledged in the Settings recovery list, and cannot crowd a new
 // one out of the limit. A start row is only ever created by the accept
-// callable, so its createdAt is the server's clock at acceptance; the cutoff
-// is this device's clock, which a day's margin absorbs.
+// callable, so its createdAt is the server's clock at acceptance, and the
+// cutoff is put on the server's clock too (serverNow).
 export const REFUSAL_RECENT_MS = 24 * 60 * 60 * 1000;
 export async function surfaceRefusedStarts(
   uid: string,
-  now = Date.now(),
+  now = serverNow(),
 ): Promise<void> {
   belongs(uid);
   const since = now - REFUSAL_RECENT_MS;
@@ -574,6 +583,30 @@ export async function surfaceRefusedStarts(
       remoteChecked: true,
     });
   }
+}
+// Whether a legacy togglQueue row offers its acknowledge button: a create
+// the server's acknowledgeLegacyTogglFailure would accept, which enforces
+// it. Its claimedAt is the server's clock, so `now` is too (serverNow).
+export function legacyAcknowledgeable(
+  get: (field: string) => unknown,
+  now: number,
+): boolean {
+  const state = get("status"),
+    attempts = get("attempts"),
+    claimed = get("claimedAt");
+  const capped = typeof attempts === "number" && attempts >= 5;
+  const stale =
+    typeof claimed === "object" &&
+    claimed !== null &&
+    "toMillis" in claimed &&
+    typeof claimed.toMillis === "function" &&
+    claimed.toMillis() < now - 21600000;
+  return (
+    get("type") === "create" &&
+    (state === "outcome-unknown" ||
+      (state === "error" && capped) ||
+      (state === "processing" && capped && stale))
+  );
 }
 export function pendingOperation(
   uid: string,
