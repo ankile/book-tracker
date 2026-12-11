@@ -786,27 +786,26 @@ test("a retained acceptance remains replayable after an intentional connection r
   assert.equal((await user.collection("timerOperations").get()).size, 2);
 });
 
-test("a full row budget defers new work without falsely counting it or making a request", async (t) => {
+test("a full legacy queue counter no longer defers work: the hourly quota layers are gone", async (t) => {
   const { Timestamp } = requireFunctions(
     "firebase-admin/firestore",
   ) as typeof import("firebase-admin/firestore");
   const original = intent("stop");
   await queue(original.operationId).set(initialQueue(original, Date.now()));
-  await user
-    .collection("functionQuotas")
-    .doc("timeTrackingQueueRows")
-    .set({ count: 60, windowStartedAt: Timestamp.now() });
-  t.mock.method(globalThis, "fetch", async () => {
-    throw new Error(
-      "No provider request is allowed while the row budget is full.",
-    );
+  for (const name of ["timeTrackingQueueRows", "timeTrackingQueue"])
+    await user
+      .collection("functionQuotas")
+      .doc(name)
+      .set({ count: 61, windowStartedAt: Timestamp.now() });
+  const fetches = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("Threeggle is unreachable.");
   });
   await processTimerQueue(uid, original.operationId);
   const row = decodeQueueV2((await queue(original.operationId).get()).data());
-  assert.equal(row.status, "pending");
-  assert.equal(row.rowCounted, false);
-  assert.equal(row.attempts, 0);
-  assert.equal(row.errorCode, "row_limit");
+  assert.equal(fetches.mock.callCount(), 1);
+  assert.equal(row.attempts, 1);
+  assert.equal(row.rowCounted, true);
+  assert.equal(row.errorCode, "delivery_unconfirmed");
 });
 
 test("background delivery remains retryable after a deferred operation, even without an open client", async () => {
@@ -883,17 +882,17 @@ test("an accepted operation is claimed when created, so the queue trigger never 
   assert.equal(created.get("rowCounted"), true);
   assert.equal(created.get("claimedAt"), claimed.claimedAt);
   assert.equal(created.get("prepared.request.action"), "start");
-  // The create event arrives while the callable holds the lease. The trigger
-  // keeps its delivery retryable without a claim transaction or a request.
+  // The create event arrives while the callable holds the lease. The
+  // trigger watches the row without a claim transaction or a request, and
+  // acknowledges the delivery once the callable has finished it, instead of
+  // failing and being redelivered.
   const transactions = t.mock.method(db, "runTransaction");
   const event = {
     params: { uid, operationId: start.operationId },
     data: { after: created },
   };
-  await assert.rejects(
-    deployed.timetracking.syncqueue.run(event),
-    /leased by an active worker/,
-  );
+  const delivery = deployed.timetracking.syncqueue.run(event);
+  await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(transactions.mock.callCount(), 0);
   assert.deepEqual(actions, []);
   assert.deepEqual((await ref.get()).data(), created.data());
@@ -901,10 +900,11 @@ test("an accepted operation is claimed when created, so the queue trigger never 
     item: claimed,
     token: "isolated-test-token",
   });
+  await delivery;
   assert.equal((await ref.get()).get("status"), "synced");
-  // A retried delivery of the same stale event finds the finished row.
-  await deployed.timetracking.syncqueue.run(event);
   assert.deepEqual(actions, ["start"]);
+  // The callable's own record transaction ran; the trigger ran none.
+  assert.equal(transactions.mock.callCount(), 1);
 });
 test("an online start or stop commits two transactions around one Threeggle request", async (t) => {
   const remote = entry();

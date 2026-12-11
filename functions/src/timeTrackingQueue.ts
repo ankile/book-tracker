@@ -1,14 +1,17 @@
+import { clearTimeout, setTimeout } from "node:timers";
 import { logger } from "firebase-functions";
 import { logIssue } from "./logging";
 import { phaseTimer } from "./phaseTiming";
 import { wireRecord } from "./shared/time-tracking-api";
-import { getFirestore, Timestamp } from "firebase-admin/firestore";
-import type { DocumentData, Transaction } from "firebase-admin/firestore";
+import { getFirestore } from "firebase-admin/firestore";
+import type {
+  DocumentReference,
+  DocumentSnapshot,
+} from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v1/https";
 import { assertLiveAccount } from "./callerGuards";
-import { applyQuota } from "./quota";
 import {
-  assertCurrentConnection,
+  assertConnectionSnapshot,
   timerCredential,
 } from "./timeTrackingConnections";
 import { threeggleRequest } from "./threeggleTransport";
@@ -57,53 +60,16 @@ function paths(uid: string) {
     queues: db.collection(`users/${uid}/timeTrackingQueue`),
     acks: db.collection(`users/${uid}/timerOperations`),
     results: db.collection(`users/${uid}/timeTrackingResults`),
-    quota: db.doc(`users/${uid}/functionQuotas/timeTrackingQueue`),
-    rows: db.doc(`users/${uid}/functionQuotas/timeTrackingQueueRows`),
   };
 }
-// Claims one delivery attempt for a queue row inside the caller's
-// transaction, after it has read both quota documents. A refused claim
-// returns the deferred or paused row instead.
-function claimRow(
-  tx: Transaction,
-  uid: string,
-  row: QueueV2,
-  quota: DocumentData | undefined,
-  rows: DocumentData | undefined,
-): { next: QueueV2; claimed: boolean } {
-  const p = paths(uid);
-  if (!row.rowCounted) {
-    const rowQuota = applyQuota(tx, p.rows, rows, 60, 3600000, Timestamp.now());
-    if (!rowQuota.granted)
-      return {
-        claimed: false,
-        next: {
-          ...row,
-          status: "pending",
-          retryAt: Date.now() + 3600000,
-          errorCode: "row_limit",
-        },
-      };
-  }
-  const granted = applyQuota(
-    tx,
-    p.quota,
-    quota,
-    row.intent.remote !== null ? 60 : 30,
-    3600000,
-    Timestamp.now(),
-  );
-  if (!granted.granted)
-    return {
-      claimed: false,
-      next: {
-        ...row,
-        rowCounted: true,
-        status: "pending",
-        retryAt: Date.now() + 3600000,
-        errorCode: "rate_limited",
-      },
-    };
+// Claims one delivery attempt for a queue row; the caller writes `next` in
+// its transaction. A row out of attempts is paused instead. There is no
+// per-user hourly quota here any more: the callables require a verified
+// account and App Check, the owner is the only active user, and the
+// attempt cap plus maxInstances already bound what one row can cost.
+// rowCounted is kept true on every claim only because the stored row
+// shape (shared/timeTracking.ts, the rules) still carries it.
+function claimRow(row: QueueV2): { next: QueueV2; claimed: boolean } {
   if (row.attempts >= MAX_ATTEMPTS)
     return {
       claimed: false,
@@ -127,6 +93,36 @@ function claimRow(
     },
   };
 }
+// Resolves with the row once no live worker holds it: it is no longer
+// processing, or its lease has run out (then a claim transaction may take
+// it over). A snapshot listener, not polling, so the usual one-second wait
+// for an inline callable costs one read.
+export function leaseReleased(
+  ref: DocumentReference,
+): Promise<DocumentSnapshot> {
+  return new Promise((resolve, reject) => {
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    const release = (snap: DocumentSnapshot) => {
+      clearTimeout(expiry);
+      unsubscribe();
+      resolve(snap);
+    };
+    const unsubscribe = ref.onSnapshot((snap) => {
+      clearTimeout(expiry);
+      const claimedAt: unknown = snap.get("claimedAt");
+      const remaining =
+        snap.exists &&
+        snap.get("status") === "processing" &&
+        typeof claimedAt === "number"
+          ? claimedAt + LEASE_MS - Date.now()
+          : 0;
+      if (remaining <= 0) release(snap);
+      // One second past the lease, so the claim's strict expiry test passes.
+      else expiry = setTimeout(() => release(snap), remaining + 1000);
+    }, reject);
+  });
+}
+
 // Accepting a remote operation also claims its first delivery in the same
 // transaction. The callable then delivers it inline, and the queue trigger
 // sees a leased row instead of racing the callable for a pending one.
@@ -139,16 +135,16 @@ export async function acceptTimerIntent(
   const p = paths(uid),
     book = db.doc(`users/${uid}/books/${intent.bookId}`);
   return db.runTransaction(async (tx) => {
-    const [ack, bookSnap, claimSnap, controlsSnap, user, quota, rows] =
-      await Promise.all([
-        tx.get(p.acks.doc(intent.operationId)),
-        tx.get(book),
-        tx.get(p.claim),
-        tx.get(db.doc("configuration/timeTracking")),
-        tx.get(p.user),
-        tx.get(p.quota),
-        tx.get(p.rows),
-      ]);
+    // One getAll: a lazily started transaction sends its first read alone
+    // and queues the rest behind it, so parallel tx.get calls cost two
+    // read round trips before the commit.
+    const [ack, bookSnap, claimSnap, controlsSnap, user] = await tx.getAll(
+      p.acks.doc(intent.operationId),
+      book,
+      p.claim,
+      db.doc("configuration/timeTracking"),
+      p.user,
+    );
     assertLiveAccount(user.exists, user.get("deletedAt"));
     if (ack.exists) {
       if (
@@ -316,13 +312,7 @@ export async function acceptTimerIntent(
       intent,
     });
     if (queue === null) return null;
-    const { next, claimed } = claimRow(
-      tx,
-      uid,
-      queue,
-      quota.data(),
-      rows.data(),
-    );
+    const { next, claimed } = claimRow(queue);
     tx.create(p.queues.doc(intent.operationId), next);
     return claimed ? next : null;
   });
@@ -331,21 +321,31 @@ export async function acceptTimerIntent(
 // The accept callable's path: accept, then deliver the claimed row inline.
 // The credential read only names the submitted revision; acceptance verifies
 // that revision is the active connection before the token is used.
+// Logs `timetracking.accept_timing`: the accept transaction and credential
+// read run in parallel, so they are spans inside the `accept` phase, and
+// `deliver` is the inline delivery.
 export async function acceptAndDeliver(
   uid: string,
   intent: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
 ): Promise<void> {
+  const timing = phaseTimer("timetracking.accept_timing");
   const [claimed, token] = await Promise.all([
-    acceptTimerIntent(uid, intent, expectedRunning),
-    timerCredential(uid, intent.connection),
+    timing.span(
+      "transaction",
+      acceptTimerIntent(uid, intent, expectedRunning),
+    ),
+    timing.span("credential", timerCredential(uid, intent.connection)),
   ]);
+  timing.mark("accept");
   if (intent.connection.provider !== "none")
     await processTimerQueue(
       uid,
       intent.operationId,
       claimed === null ? undefined : { item: claimed, token },
     );
+  timing.mark("deliver");
+  timing.log({ operationId: intent.operationId, action: intent.action });
 }
 
 type Outcome = {
@@ -505,6 +505,7 @@ async function stopToggl(
   token: string,
   item: QueueV2,
   prepared: Extract<PreparedRequest, { provider: "toggl" }>,
+  waitOnRateLimit: boolean,
 ): Promise<Outcome> {
   const connection = item.intent.connection;
   if (
@@ -515,7 +516,13 @@ async function stopToggl(
     throw new Error("Invalid targeted Toggl stop.");
   const target = `/workspaces/${connection.workspaceId}/time_entries/${prepared.entryId}`;
   const lookup = () =>
-    togglFetch(token, "GET", `/me/time_entries/${prepared.entryId}`);
+    togglFetch(
+      token,
+      "GET",
+      `/me/time_entries/${prepared.entryId}`,
+      undefined,
+      { waitOnRateLimit },
+    );
   const completed = (value: unknown): Outcome => {
     const finalEntry = decodeTogglTimerEntry(value);
     if (finalEntry.id !== prepared.entryId || finalEntry.duration < 0)
@@ -533,7 +540,13 @@ async function stopToggl(
     };
   };
   if (prepared.action === "stop_now") {
-    let onlineReply = await togglFetch(token, "PATCH", `${target}/stop`);
+    let onlineReply = await togglFetch(
+      token,
+      "PATCH",
+      `${target}/stop`,
+      undefined,
+      { waitOnRateLimit },
+    );
     // Toggl's targeted stop refuses a completed entry. Read the existing
     // result instead of reopening or extending it after an external switch.
     if (onlineReply.status === 409) onlineReply = await lookup();
@@ -552,15 +565,24 @@ async function stopToggl(
   // description/project/start/duration fields. Toggl derives duration from
   // the current start. The provider offers no conditional update for this
   // offline timestamp; a concurrent external stop remains a provider limit.
-  const reply = await togglFetch(token, "PUT", target, { stop: prepared.end });
+  const reply = await togglFetch(
+    token,
+    "PUT",
+    target,
+    { stop: prepared.end },
+    { waitOnRateLimit },
+  );
   if (!reply.ok) return togglStopFailure(reply.status);
   return completed(await reply.json());
 }
+// `inline` is the accept callable's first delivery: its receipt is current,
+// and a Toggl 429 becomes a pending retry for the queue instead of a sleep
+// inside the reader's tap.
 async function send(
   token: string,
   item: QueueV2,
   prepared: PreparedRequest,
-  firstDelivery: boolean,
+  inline: boolean,
 ): Promise<Outcome> {
   if (prepared.provider === "threeggle") {
     const result = await threeggleRequest(token, prepared.request);
@@ -597,7 +619,7 @@ async function send(
       if (!valid || result.response.requestId !== prepared.request.requestId)
         throw new Error("Threeggle returned a mismatched write receipt.");
       // A first delivery executed just now, so its receipt is current.
-      if (prepared.request.action === "start" && !firstDelivery) {
+      if (prepared.request.action === "start" && !inline) {
         // Receipts retain execution-time state, even after an external stop or
         // deletion. Check every redelivered start, including retries whose
         // attempt counter was reset after credential repair.
@@ -640,7 +662,7 @@ async function send(
   if (connection.provider !== "toggl")
     throw new Error("Invalid Toggl connection.");
   if (prepared.action === "stop" || prepared.action === "stop_now")
-    return stopToggl(token, item, prepared);
+    return stopToggl(token, item, prepared, !inline);
   const start = Math.floor(Date.parse(prepared.start) / 1000);
   const end =
     prepared.end === null ? null : Math.floor(Date.parse(prepared.end) / 1000);
@@ -660,6 +682,7 @@ async function send(
     "POST",
     `/workspaces/${connection.workspaceId}/time_entries`,
     body,
+    { waitOnRateLimit: !inline },
   );
   if (!reply.ok) {
     if (reply.status === 401 || reply.status === 403)
@@ -715,7 +738,7 @@ export async function processTimerQueue(
   const item =
     inline?.item ??
     (await db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
+      const [snap, user] = await tx.getAll(ref, p.user);
       if (!snap.exists || snap.get("resolution")) return null;
       const row = decodeQueueV2(snap.data());
       if (
@@ -733,18 +756,8 @@ export async function processTimerQueue(
       )
         return null;
       if (row.retryAt !== null && row.retryAt > Date.now()) return null;
-      await assertCurrentConnection(tx, uid, row.intent.connection);
-      const [quota, rows] = await Promise.all([
-        tx.get(p.quota),
-        tx.get(p.rows),
-      ]);
-      const { next, claimed } = claimRow(
-        tx,
-        uid,
-        row,
-        quota.data(),
-        rows.data(),
-      );
+      assertConnectionSnapshot(user, row.intent.connection);
+      const { next, claimed } = claimRow(row);
       tx.set(ref, next);
       return claimed ? next : null;
     }));
@@ -774,8 +787,8 @@ export async function processTimerQueue(
       const allowed =
         (inline !== undefined && item.prepared !== null && !ambiguous) ||
         (await db.runTransaction(async (tx) => {
-          const current = await tx.get(ref);
-          await assertCurrentConnection(tx, uid, item.intent.connection);
+          const [current, user] = await tx.getAll(ref, p.user);
+          assertConnectionSnapshot(user, item.intent.connection);
           if (
             current.get("claimedAt") !== item.claimedAt ||
             current.get("attempts") !== item.attempts ||
@@ -815,14 +828,12 @@ export async function processTimerQueue(
     }
   }
   const bookRef = db.doc(`users/${uid}/books/${item.intent.bookId}`);
+  // No user read: every path here verified the live account moments ago in
+  // this same call, inline rows in the accept transaction and queued rows
+  // in the claim transaction above, and the remote call has already
+  // happened, so its outcome is recorded rather than refused.
   const recorded = await db.runTransaction(async (tx) => {
-    const [current, user, book, claim] = await Promise.all([
-      tx.get(ref),
-      tx.get(p.user),
-      tx.get(bookRef),
-      tx.get(p.claim),
-    ]);
-    assertLiveAccount(user.exists, user.get("deletedAt"));
+    const [current, book, claim] = await tx.getAll(ref, bookRef, p.claim);
     if (
       current.get("claimedAt") !== item.claimedAt ||
       current.get("attempts") !== item.attempts ||

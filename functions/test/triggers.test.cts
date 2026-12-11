@@ -1099,8 +1099,10 @@ test("runs every function as its dedicated least-privilege identity", () => {
     assert.equal(deployedFunction.__endpoint.maxInstances, caps[name], `${name} maxInstances`);
   }
   // The admin callables are CPU-bound (gen-1 CPU scales with memory) and
-  // the overview is the slowest call in the project; everything else keeps
-  // the defaults so a stranger-invokable function never costs more.
+  // the overview is the slowest call in the project. The time-tracking
+  // callables sit behind a reader's timer tap, where the 1.4 GHz tier
+  // shortens cold boot and every request. Everything else keeps the
+  // defaults.
   for (const adminFunction of [
     functions.admin.overview,
     functions.admin.catalogapply,
@@ -1110,7 +1112,11 @@ test("runs every function as its dedicated least-privilege identity", () => {
     assert.equal(adminFunction.__endpoint.timeoutSeconds, 120);
   }
   for (const [name, deployedFunction] of exported) {
-    if (name.startsWith("functions.admin.") || deployedFunction.__endpoint.platform !== "gcfv1") continue;
+    if (!name.startsWith("functions.timetracking.") || name.endsWith(".syncqueue")) continue;
+    assert.equal(deployedFunction.__endpoint.availableMemoryMb, 1024, `${name} memory`);
+  }
+  for (const [name, deployedFunction] of exported) {
+    if (name.startsWith("functions.admin.") || name.startsWith("functions.timetracking.") || deployedFunction.__endpoint.platform !== "gcfv1") continue;
     // Unset memory is a ResetValue sentinel, never a number.
     assert.notEqual(typeof deployedFunction.__endpoint.availableMemoryMb, "number", `${name} memory`);
   }
