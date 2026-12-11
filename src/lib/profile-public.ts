@@ -1,4 +1,4 @@
-import { decodeProfileView } from './firebase/decoders.ts';
+import { decodeProfileView } from './firebase/profileDecoders.ts';
 import { assertProfileViewFor } from './utils/profileRead.ts';
 import type { ProfileView } from './interfaces/profile.ts';
 

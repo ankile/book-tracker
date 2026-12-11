@@ -151,14 +151,12 @@ test('an anonymous public profile visit loads neither Auth nor App Check', () =>
   const profileNode = routeNodes['/profiles/[username]'];
   assert.ok(profileNode, 'profile route node not found');
   const files = staticClosure([...entryKeys, rootLayout, profileNode]);
-  for (const marker of ['identitytoolkit.googleapis.com', 'recaptcha']) {
+  for (const marker of ['identitytoolkit.googleapis.com', 'recaptcha', 'firestore.googleapis.com']) {
     assert.ok(!contains(files, marker), `the public profile route loads ${marker}`);
   }
-  // 294.7 KiB before the split, 239.9 KiB after. Firestore (165 KiB) still
-  // comes in through firebase/decoders.ts's runtime Timestamp and
-  // DocumentReference imports, which decodeProfileView does not use; once
-  // the profile decoders live in a module without them this route measures
-  // 66 KiB and this budget should drop to ~75 KiB.
+  // 294.7 KiB before the launch-path split, 239.9 KiB after it, and
+  // 65.2 KiB once the profile decoders moved to
+  // firebase/profileDecoders.ts, which imports nothing from Firestore.
   const bytes = gzipTotal(files);
-  assert.ok(bytes <= 245 * 1024, `Public profile route is ${(bytes / 1024).toFixed(1)} KiB`);
+  assert.ok(bytes <= 75 * 1024, `Public profile route is ${(bytes / 1024).toFixed(1)} KiB`);
 });
