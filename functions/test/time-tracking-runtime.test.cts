@@ -63,7 +63,12 @@ function snapshot(path: string, value: Data | undefined): FakeSnapshot {
 
 // Paths map to plain objects. Every ref the code under test builds comes
 // from the mocked db.doc / db.collection, so nothing reaches the network.
-function installStore(t: TestContext, docs: Record<string, Data | undefined>) {
+// `refs` replaces the plain ref for chosen paths (a listener, say).
+function installStore(
+  t: TestContext,
+  docs: Record<string, Data | undefined>,
+  refs: Record<string, object> = {},
+) {
   const transactionReads: string[][] = [];
   const plainReads: string[] = [];
   const writes: string[] = [];
@@ -82,7 +87,7 @@ function installStore(t: TestContext, docs: Record<string, Data | undefined>) {
       docs[`${path}/${randomUUID()}`] = value;
     },
   });
-  t.mock.method(db, "doc", ref);
+  t.mock.method(db, "doc", (path: string) => refs[path] ?? ref(path));
   t.mock.method(db, "collection", collection);
   t.mock.method(secrets, "doc", (path: string) => ref(`secrets:${path}`));
   t.mock.method(db, "runTransaction", async (handler: (tx: unknown) => Promise<unknown>) => {
@@ -357,22 +362,21 @@ function leasedRow(t: TestContext, claimedAt: number) {
     prepared: {provider: "toggl", action: "start", start: start.start, end: null, description: start.description, entryId: null},
   };
   const path = `users/${uid}/timeTrackingQueue/${start.operationId}`;
-  const store = installStore(t, {...baseDocs(), [path]: row});
+  const docs: Record<string, Data | undefined> = {...baseDocs(), [path]: row};
   let emit: (value: Data | undefined) => void = () => undefined;
   let unsubscribed = false;
   const queueRef = {
     path,
-    get: async () => snapshot(path, store.docs[path]),
+    get: async () => snapshot(path, docs[path]),
     onSnapshot: (next: (snap: FakeSnapshot) => void) => {
       emit = (value) => next(snapshot(path, value));
-      queueMicrotask(() => emit(store.docs[path]));
+      queueMicrotask(() => emit(docs[path]));
       return () => {
         unsubscribed = true;
       };
     },
   };
-  const plainDoc = (db.doc as unknown as (p: string) => unknown);
-  t.mock.method(db, "doc", (p: string) => (p === path ? queueRef : plainDoc(p)));
+  const store = installStore(t, docs, {[path]: queueRef});
   return {
     store,
     path,
