@@ -12,7 +12,9 @@ import {
   deleteDoc,
   deleteField,
   getDoc,
+  getDocFromCache,
   getDocsFromServer,
+  orderBy,
   runTransaction,
   writeBatch,
   arrayUnion,
@@ -23,9 +25,11 @@ import {
   connectFirestoreEmulator,
   persistentLocalCache,
   persistentMultipleTabManager,
+  type DocumentData,
   type FirestoreError,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
-import { derived, writable, type Readable, type Unsubscriber, type Writable } from 'svelte/store';
+import { derived, get, writable, type Readable, type Unsubscriber, type Writable } from 'svelte/store';
 import { FirebaseError } from 'firebase/app';
 import { app } from './index.ts';
 import { auth } from './auth.ts';
@@ -100,6 +104,13 @@ import {
   type UserDocument,
 } from './decoders.ts';
 import { ensureCatalogAuthors } from './functions.ts';
+import { snapshotDecoder } from './snapshotDecode.ts';
+import {
+  readEdition,
+  WORD_ESTIMATE_REFRESH_KEY,
+  wordEstimateRefreshDue,
+  type EditionRead,
+} from './wordEstimateReads.ts';
 
 // Persistent local cache makes the app work offline: snapshots serve from
 // IndexedDB and writes queue locally, syncing when connectivity returns.
@@ -175,37 +186,78 @@ const profileDiscoveryStores = new Map<string, Readable<ProfileDiscovery | null 
 const bookSharingStores = new Map<string, Readable<BookSharingSettings | null | undefined>>();
 const bookUpdatesStores = new Map<string, Readable<BookUpdate[]>>();
 const allReadingSessionsStores = new Map<string, Readable<BookUpdate[] | undefined>>();
-// Companion to the history store: the metadata of its latest snapshot, so
-// the planner can say whether the sessions it averaged are cache-only or
-// still have local writes waiting (docs/to-read-plan.md). Retained like
-// the data; undefined until the listener has delivered once.
+const recentReadingStores = new Map<string, Readable<BookUpdate[] | undefined>>();
+// Companion to a listener's data store: the metadata of its latest
+// snapshot, so the planner can say whether the sessions it averaged are
+// cache-only or still have local writes waiting (docs/to-read-plan.md), and
+// /me publishes its profile only from server-confirmed inputs. Undefined
+// until the listener has delivered, and again once it stops: the retained
+// data is then no longer confirmed by anything, so a remount must wait for
+// the restarted listener before it may treat that data as current.
 export interface SnapshotState {
   fromCache: boolean;
   hasPendingWrites: boolean;
 }
-const historyStateStores = new Map<string, Writable<SnapshotState | undefined>>();
-const historyState = (userId: string) => {
-  let store = historyStateStores.get(userId);
+type StateStores = Map<string, Writable<SnapshotState | undefined>>;
+const historyStateStores: StateStores = new Map();
+const recentReadingStateStores: StateStores = new Map();
+const allBooksStateStores: StateStores = new Map();
+const profileStateStores: StateStores = new Map();
+const catalogAuthorsStateStores: StateStores = new Map();
+function snapshotState(stores: StateStores, key: string): Writable<SnapshotState | undefined> {
+  let store = stores.get(key);
   if (store === undefined) {
     store = writable<SnapshotState | undefined>(undefined);
-    historyStateStores.set(userId, store);
+    stores.set(key, store);
   }
   return store;
-};
+}
+// Writes only a real change: every subscriber reruns on a set.
+function setSnapshotState(
+  stores: StateStores,
+  key: string,
+  metadata: { fromCache: boolean; hasPendingWrites: boolean } | undefined,
+): void {
+  const store = snapshotState(stores, key);
+  const previous = get(store);
+  if (metadata === undefined) {
+    if (previous !== undefined) store.set(undefined);
+    return;
+  }
+  if (previous?.fromCache === metadata.fromCache && previous.hasPendingWrites === metadata.hasPendingWrites) return;
+  store.set({ fromCache: metadata.fromCache, hasPendingWrites: metadata.hasPendingWrites });
+}
+function readSnapshotState(stores: StateStores, key: string): Readable<SnapshotState | undefined> {
+  return { subscribe: snapshotState(stores, key).subscribe };
+}
 const readingPlanStores = new Map<string, Readable<PlanSnapshot<PlanEntry[]> | undefined>>();
-// One read per edition per session: an estimate changes only when someone
-// sends a new one from Word Counter.
-const wordEstimateReads = new Map<string, Promise<EditionWordEstimate | null>>();
+// One read per edition per session; across sessions the local cache answers
+// first (wordEstimateReads.ts). Whether this session is the periodic
+// refresh is decided on its first read.
+const wordEstimateReads = new Map<string, Promise<EditionRead<EditionWordEstimate | null>>>();
+let wordEstimateRefresh: boolean | undefined;
 const readingPlanSettingsStores = new Map<string, Readable<ReadingPlanSettings | null | undefined>>();
+const CATALOG_AUTHORS_KEY = 'catalog';
 const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Author[] | undefined>(
   undefined,
-  (set) => diagnosticSnapshot('authors', query(collection(db, 'catalogAuthors')), (snapshot) => {
-    const authors = snapshot.docs.map((authorDoc) => decodeStored(
+  (set) => {
+    const decode = snapshotDecoder((authorDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
       () => decodeCatalogAuthor(authorDoc.id, authorDoc.data(), authorDoc.ref.path),
     ));
-    authors.sort((a, b) => (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0));
-    set(authors);
-  }, listenError('load the author catalog')),
+    // Metadata changes are delivered so /me can tell when the catalog is
+    // server-confirmed; such a snapshot updates only the state.
+    const stop = diagnosticSnapshot('authors', query(collection(db, 'catalogAuthors')), (snapshot) => {
+      setSnapshotState(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY, snapshot.metadata);
+      const authors = decode(snapshot);
+      if (authors === null) return;
+      authors.sort((a, b) => (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0));
+      set(authors);
+    }, listenError('load the author catalog'), { includeMetadataChanges: true });
+    return () => {
+      stop();
+      setSnapshotState(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY, undefined);
+    };
+  },
 );
 
 type StoreStart<T> = (set: (value: T) => void) => Unsubscriber;
@@ -554,17 +606,31 @@ class Database {
   // Starts as undefined (loading, getUser convention): the Me page's
   // profile sync must be able to tell "no snapshot yet" from "library is
   // empty", or it would publish zeroed stats on every page load.
+  //
+  // Metadata changes are delivered so getAllBooksState can report when the
+  // library is server-confirmed; a snapshot that changes no book updates
+  // only that state, and unchanged books keep their objects.
   static getAllBooks(userId: string): Readable<Book[] | undefined> {
     return cachedStore(allBooksStores, userId, undefined, (set) => {
       const q = query(collection(db, 'users', userId, 'books'));
+      const decode = snapshotDecoder((bookDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
+        () => decodeBook(bookDoc.id, bookDoc.data(), bookDoc.ref.path),
+      ));
 
-      return diagnosticSnapshot('books', q, (snapshot) => {
-        const books = snapshot.docs.map((bookDoc) => decodeStored(
-          () => decodeBook(bookDoc.id, bookDoc.data(), bookDoc.ref.path),
-        ));
-        set(books);
-      }, listenError('load your books'));
+      const stop = diagnosticSnapshot('books', q, (snapshot) => {
+        setSnapshotState(allBooksStateStores, userId, snapshot.metadata);
+        const books = decode(snapshot);
+        if (books !== null) set(books);
+      }, listenError('load your books'), { includeMetadataChanges: true });
+      return () => {
+        stop();
+        setSnapshotState(allBooksStateStores, userId, undefined);
+      };
     });
+  }
+
+  static getAllBooksState(userId: string): Readable<SnapshotState | undefined> {
+    return readSnapshotState(allBooksStateStores, userId);
   }
 
   // The shared author catalog, for autocomplete and the book-list join. One
@@ -580,19 +646,30 @@ class Database {
     return catalogAuthorsStore;
   }
 
+  static getAuthorsState(): Readable<SnapshotState | undefined> {
+    return readSnapshotState(catalogAuthorsStateStores, CATALOG_AUTHORS_KEY);
+  }
+
   // The signed-in user's own public profile doc, found by uid because the
   // username is the doc id and only the doc itself records the mapping.
   // The rules restrict list to uid == auth.uid, which this query provably
   // satisfies. undefined → loading, null → no profile (getUser convention).
+  // Metadata changes are delivered so getMyProfileState can report when
+  // the profile is server-confirmed; a snapshot that changes no document
+  // updates only that state.
   static getMyProfile(userId: string): Readable<Profile | null | undefined> {
     return cachedStore(profileStores, userId, undefined, (set) => {
       const q = query(collection(db, 'profiles'), where('uid', '==', userId));
+      let delivered = false;
 
       const stop = diagnosticSnapshot('profile', q, (snapshot) => {
         const profileDoc = snapshot.docs[0];
         if (!snapshot.metadata.fromCache) {
           ownProfileUsernames.set(userId, new Set(snapshot.docs.map((d) => d.id)));
         }
+        setSnapshotState(profileStateStores, userId, snapshot.metadata);
+        if (delivered && snapshot.docChanges().length === 0) return;
+        delivered = true;
         // updatedAt is a serverTimestamp(); the optimistic local snapshot
         // would otherwise carry null until the server acknowledges.
         set(profileDoc
@@ -604,12 +681,17 @@ class Database {
             ),
           )
           : null);
-      }, listenError('load your public profile'));
+      }, listenError('load your public profile'), { includeMetadataChanges: true });
       return () => {
         stop();
         ownProfileUsernames.delete(userId);
+        setSnapshotState(profileStateStores, userId, undefined);
       };
     });
+  }
+
+  static getMyProfileState(userId: string): Readable<SnapshotState | undefined> {
+    return readSnapshotState(profileStateStores, userId);
   }
 
   // One-shot read for the /profiles/<username> page; null when the profile
@@ -642,30 +724,57 @@ class Database {
 
   // Word Counter estimates for these editions, keyed by edition id; an
   // edition without one is absent. Readers may get an edition but not list
-  // the collection, so this is one read per edition. The rules refuse an
-  // edition whose work is hidden or merged, which counts as unmeasured. An
-  // edition unreachable offline is left out and asked again next time.
-  static getWordEstimates(editionIds: readonly string[]): Promise<Map<string, EditionWordEstimate>> {
-    const reads = editionIds.map(async (editionId) => {
+  // the collection, so this is one read per edition: from the local cache
+  // when it has the edition, from the server on a miss and, at most once a
+  // day, from the server for every edition (wordEstimateReads.ts). The
+  // rules refuse an edition whose work is hidden or merged, which counts as
+  // unmeasured (and, never cached, is asked of the server each session).
+  // An edition unreachable offline is left out and asked again next time.
+  static async getWordEstimates(editionIds: readonly string[]): Promise<Map<string, EditionWordEstimate>> {
+    wordEstimateRefresh ??= wordEstimateRefreshDue(localStorage.getItem(WORD_ESTIMATE_REFRESH_KEY), Date.now());
+    const refresh = wordEstimateRefresh;
+    const reads = editionIds.map((editionId) => {
       let read = wordEstimateReads.get(editionId);
       if (read === undefined) {
-        read = getDoc(doc(db, 'editions', editionId)).then(
-          (snapshot) => snapshot.exists()
-            ? decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path))
-            : null,
+        const ref = doc(db, 'editions', editionId);
+        read = readEdition(refresh, {
+          cache: () => getDocFromCache(ref),
+          server: () => getDoc(ref),
+          servedFromCache: (snapshot) => snapshot.metadata.fromCache,
+          missingFromCache: (error) => error instanceof FirebaseError && error.code === 'unavailable',
+        }).then(
+          ({ snapshot, fromServer }) => ({
+            snapshot: snapshot.exists()
+              ? decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path))
+              : null,
+            fromServer,
+          }),
           (error: unknown) => {
             if (!(error instanceof FirebaseError)) throw error;
-            if (error.code === 'unavailable') wordEstimateReads.delete(editionId);
-            else if (error.code !== 'permission-denied') throw error;
-            return null;
+            if (error.code === 'unavailable') {
+              wordEstimateReads.delete(editionId);
+              return { snapshot: null, fromServer: false };
+            }
+            if (error.code !== 'permission-denied') throw error;
+            return { snapshot: null, fromServer: true };
           },
         );
         wordEstimateReads.set(editionId, read);
       }
-      const estimate = await read;
-      return estimate === null ? [] : [[editionId, estimate] as const];
+      return read;
     });
-    return Promise.all(reads).then((entries) => new Map(entries.flat()));
+    const results = await Promise.all(reads);
+    // The refresh is done once every edition asked for came from the
+    // server; until then each app open keeps refreshing.
+    if (refresh && results.length > 0 && results.every((result) => result.fromServer)) {
+      localStorage.setItem(WORD_ESTIMATE_REFRESH_KEY, String(Date.now()));
+    }
+    const estimates = new Map<string, EditionWordEstimate>();
+    editionIds.forEach((editionId, index) => {
+      const estimate = results[index].snapshot;
+      if (estimate !== null) estimates.set(editionId, estimate);
+    });
+    return estimates;
   }
 
   // The public projection alone (no auth). Returns null for a missing or
@@ -1343,23 +1452,64 @@ class Database {
         where('type', 'in', ['reading', 'update'])
       );
 
+      const decode = snapshotDecoder((sessionDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
+        () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
+      ));
+
       // Metadata changes are delivered too: a pending session's server
-      // acknowledgement changes no document, but the planner reports it.
-      return diagnosticSnapshot('history', q, (snapshot) => {
-        const sessions = snapshot.docs.map((sessionDoc) => decodeStored(
-          () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
-        ));
-        set(sessions);
-        historyState(userId).set({
-          fromCache: snapshot.metadata.fromCache,
-          hasPendingWrites: snapshot.metadata.hasPendingWrites,
-        });
+      // acknowledgement changes no document, but the state reports it. Such
+      // a snapshot leaves the session list (and its identity) alone.
+      const stop = diagnosticSnapshot('history', q, (snapshot) => {
+        setSnapshotState(historyStateStores, userId, snapshot.metadata);
+        const sessions = decode(snapshot);
+        if (sessions !== null) set(sessions);
       }, listenError('load reading sessions'), { includeMetadataChanges: true });
+      return () => {
+        stop();
+        setSnapshotState(historyStateStores, userId, undefined);
+      };
     });
   }
 
   static getReadingHistoryState(userId: string): Readable<SnapshotState | undefined> {
-    return { subscribe: historyState(userId).subscribe };
+    return readSnapshotState(historyStateStores, userId);
+  }
+
+  // The 'reading' sessions created since `since`: for the planner's daily
+  // budget, budgetQueryStart(now) (readingPlan.ts), which changes once per
+  // reading day. The full history is ~3.5k documents; this is a few dozen.
+  // A page left open past midnight keeps a listener whose window starts a
+  // day early until it re-anchors, which only adds sessions dailyBudget
+  // ignores. The query matches the existing owner+type+createdAt-descending
+  // collection-group index; the rule on updates needs only the owner
+  // filter.
+  static getRecentReadingSessions(userId: string, since: Date): Readable<BookUpdate[] | undefined> {
+    const key = `${userId}:${since.getTime()}`;
+    return cachedStore(recentReadingStores, key, undefined, (set) => {
+      const q = query(
+        collectionGroup(db, 'updates'),
+        where('owner', '==', doc(db, 'users', userId)),
+        where('type', '==', 'reading'),
+        where('createdAt', '>=', Timestamp.fromDate(since)),
+        orderBy('createdAt', 'desc'),
+      );
+      const decode = snapshotDecoder((sessionDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
+        () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
+      ));
+      const stop = diagnosticSnapshot('history', q, (snapshot) => {
+        setSnapshotState(recentReadingStateStores, key, snapshot.metadata);
+        const sessions = decode(snapshot);
+        if (sessions !== null) set(sessions);
+      }, listenError('load recent reading sessions'), { includeMetadataChanges: true });
+      return () => {
+        stop();
+        setSnapshotState(recentReadingStateStores, key, undefined);
+      };
+    });
+  }
+
+  static getRecentReadingState(userId: string, since: Date): Readable<SnapshotState | undefined> {
+    return readSnapshotState(recentReadingStateStores, `${userId}:${since.getTime()}`);
   }
 
   // ---------------------------------------------------------------------

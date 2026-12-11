@@ -187,6 +187,15 @@
     dragging = null;
   }
 
+  // Unmounting mid-drag (navigation, sign-out) must not leave the frame
+  // loop and the window keydown listener running against a dead component.
+  // The parent is going away too, so its preview is not reset.
+  $effect(() => () => {
+    cancelAnimationFrame(frame);
+    window.removeEventListener('keydown', dragKey);
+    pointer = null;
+  });
+
   // --- Explicit controls. ---------------------------------------------
   let targetPosition = $state<Record<string, number | null>>({});
 
