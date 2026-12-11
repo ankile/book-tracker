@@ -55,17 +55,6 @@ function timed(book: PaceBook): boolean {
   return book.pagesRead > 0 && book.timeRead > 0;
 }
 
-function pooled(books: readonly PaceBook[]): number | null {
-  let pages = 0;
-  let minutes = 0;
-  for (const book of books) {
-    if (!timed(book)) continue;
-    pages += book.pagesRead;
-    minutes += book.timeRead;
-  }
-  return pages > 0 ? minutes / pages : null;
-}
-
 // Editions whose Word Counter estimates these paces can use: the books being
 // paced, and every timed book that could lend a pace in words.
 export function paceEditionIds(targets: readonly PaceBook[], library: readonly PaceBook[]): string[] {
@@ -73,16 +62,91 @@ export function paceEditionIds(targets: readonly PaceBook[], library: readonly P
   return [...new Set(ids.flatMap((id) => (id === undefined || id === null ? [] : [id])))].sort();
 }
 
-function pooledMinutesPerWord(books: readonly PaceBook[], estimates: WordEstimates): number | null {
-  let words = 0;
-  let minutes = 0;
-  for (const book of books) {
+// The library's borrowed-pace pools, built once per library snapshot so a
+// list of untimed books costs one pass over the library rather than one per
+// book. Only timed books lend a pace, so an untimed book is never in a pool
+// of its own; a timed copy of it (another snapshot of the same document) is
+// taken back out when it is paced.
+interface Pool { amount: number; minutes: number }
+export interface PaceIndex {
+  estimates: WordEstimates;
+  donors: PaceBook[];
+  position: ReadonlyMap<string, number>;
+  byAuthor: ReadonlyMap<string, number[]>;
+  genre: ReadonlyMap<boolean, Pool>;
+  library: Pool;
+  words: Pool;
+}
+
+export function paceIndex(library: readonly PaceBook[], estimates: WordEstimates = NO_ESTIMATES): PaceIndex {
+  const donors: PaceBook[] = [];
+  const position = new Map<string, number>();
+  const byAuthor = new Map<string, number[]>();
+  const genre = new Map<boolean, Pool>([[true, { amount: 0, minutes: 0 }], [false, { amount: 0, minutes: 0 }]]);
+  const pool = { amount: 0, minutes: 0 };
+  const words = { amount: 0, minutes: 0 };
+  for (const book of library) {
+    if (!timed(book)) continue;
+    const at = donors.push(book) - 1;
+    position.set(book.id, at);
+    for (const authorId of book.authorIds ?? []) {
+      const lenders = byAuthor.get(authorId);
+      if (lenders === undefined) byAuthor.set(authorId, [at]);
+      else lenders.push(at);
+    }
+    pool.amount += book.pagesRead;
+    pool.minutes += book.timeRead;
+    if (book.fiction !== null) {
+      const shelf = genre.get(book.fiction)!;
+      shelf.amount += book.pagesRead;
+      shelf.minutes += book.timeRead;
+    }
     const wordsPerPage = bookWordsPerPage(book, estimates);
-    if (!timed(book) || wordsPerPage === null) continue;
-    words += book.pagesRead * wordsPerPage;
-    minutes += book.timeRead;
+    if (wordsPerPage !== null) {
+      words.amount += book.pagesRead * wordsPerPage;
+      words.minutes += book.timeRead;
+    }
   }
-  return words > 0 ? minutes / words : null;
+  return { estimates, donors, position, byAuthor, genre, library: pool, words };
+}
+
+function rate(pool: Pool, without: Pool | null): number | null {
+  const amount = pool.amount - (without?.amount ?? 0);
+  return amount > 0 ? (pool.minutes - (without?.minutes ?? 0)) / amount : null;
+}
+
+export function indexedPace(book: PaceBook, index: PaceIndex): Pace | null {
+  if (timed(book)) return { minutesPerPage: book.timeRead / book.pagesRead, source: 'own' };
+  const selfAt = index.position.get(book.id);
+  const self = selfAt === undefined ? null : index.donors[selfAt];
+  const pages = (donor: PaceBook | null): Pool | null =>
+    donor === null ? null : { amount: donor.pagesRead, minutes: donor.timeRead };
+  const wordsPerPage = bookWordsPerPage(book, index.estimates);
+  if (wordsPerPage !== null) {
+    const selfWords = self === null ? null : bookWordsPerPage(self, index.estimates);
+    const minutesPerWord = rate(index.words, self === null || selfWords === null
+      ? null
+      : { amount: self.pagesRead * selfWords, minutes: self.timeRead });
+    if (minutesPerWord !== null) return { minutesPerPage: wordsPerPage * minutesPerWord, source: 'words' };
+  }
+  // Lenders sharing any author, each once and in library order.
+  const lenders = new Set<number>();
+  for (const authorId of book.authorIds ?? []) {
+    for (const at of index.byAuthor.get(authorId) ?? []) if (at !== selfAt) lenders.add(at);
+  }
+  const byAuthor: Pool = { amount: 0, minutes: 0 };
+  for (const at of [...lenders].sort((a, b) => a - b)) {
+    byAuthor.amount += index.donors[at].pagesRead;
+    byAuthor.minutes += index.donors[at].timeRead;
+  }
+  const authorPace = rate(byAuthor, null);
+  if (authorPace !== null) return { minutesPerPage: authorPace, source: 'author' };
+  if (book.fiction !== null) {
+    const byGenre = rate(index.genre.get(book.fiction)!, self?.fiction === book.fiction ? pages(self) : null);
+    if (byGenre !== null) return { minutesPerPage: byGenre, source: 'genre' };
+  }
+  const byLibrary = rate(index.library, pages(self));
+  return byLibrary === null ? null : { minutesPerPage: byLibrary, source: 'library' };
 }
 
 export function paceFor(
@@ -90,23 +154,7 @@ export function paceFor(
   library: readonly PaceBook[],
   estimates: WordEstimates = NO_ESTIMATES,
 ): Pace | null {
-  if (timed(book)) return { minutesPerPage: book.timeRead / book.pagesRead, source: 'own' };
-  const others = library.filter((candidate) => candidate.id !== book.id);
-  const wordsPerPage = bookWordsPerPage(book, estimates);
-  if (wordsPerPage !== null) {
-    const minutesPerWord = pooledMinutesPerWord(others, estimates);
-    if (minutesPerWord !== null) return { minutesPerPage: wordsPerPage * minutesPerWord, source: 'words' };
-  }
-  const authors = new Set(book.authorIds ?? []);
-  const byAuthor = pooled(others.filter((candidate) =>
-    (candidate.authorIds ?? []).some((authorId) => authors.has(authorId))));
-  if (byAuthor !== null) return { minutesPerPage: byAuthor, source: 'author' };
-  if (book.fiction !== null) {
-    const byGenre = pooled(others.filter((candidate) => candidate.fiction === book.fiction));
-    if (byGenre !== null) return { minutesPerPage: byGenre, source: 'genre' };
-  }
-  const byLibrary = pooled(others);
-  return byLibrary === null ? null : { minutesPerPage: byLibrary, source: 'library' };
+  return indexedPace(book, paceIndex(library, estimates));
 }
 
 export function minutesLeft(book: { currentPage: number; pageCount: number }, pace: Pace): number {

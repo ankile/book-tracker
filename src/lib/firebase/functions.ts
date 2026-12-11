@@ -1,10 +1,6 @@
 import { connectFunctionsEmulator, getFunctions, httpsCallable } from 'firebase/functions';
 import { app } from './index.ts';
 import type {
-  AdminCatalogApplyRequest,
-  AdminCatalogApplyResponse,
-  AdminReviewRequest,
-  AdminReviewResponse,
   CatalogAddEditionRequest,
   CatalogAddEditionResponse,
   CatalogCreateRequest,
@@ -16,10 +12,6 @@ import type {
   WorkReadersRequest,
   WorkReadersResponse,
 } from '../interfaces/catalog.ts';
-import {
-  decodeAdminCatalogApplyResponse,
-  decodeAdminReviewResponse,
-} from '../utils/adminCatalog.ts';
 import {
   decodeCatalogAddEditionResponse,
   decodeCatalogCreateResponse,
@@ -111,11 +103,26 @@ export interface AdminOverview {
   };
 }
 
-const fns = getFunctions(app, 'europe-west1');
+export const fns = getFunctions(app, 'europe-west1');
 
 if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
   connectFunctionsEmulator(fns, '127.0.0.1', 5001);
 }
+
+// The SDK's default deadline is 70 s, long enough for a bad link to hold a
+// disabled timer button or a "Loading…" page for over a minute. Callables
+// the UI awaits on a tap, whose repeat is safe, get a bounded deadline: a
+// warm call answers in about a second and a cold one in about three, so ten
+// seconds only cuts off requests that were not coming back. accept is safe to
+// time out because the saved outbox row replays the same operation ID.
+// Writes whose repeat is not idempotent (catalog creates, connection and
+// recovery actions in settings) keep the SDK default: a client-side deadline
+// would report a failure for a write that may still land.
+export const INTERACTIVE_TIMEOUT_MS = 10_000;
+// The background sweep needs no answer, but recovery holds its run guard
+// while it waits, which would skip foreground and reconnect passes.
+export const SWEEP_TIMEOUT_MS = 20_000;
+const interactive = { timeout: INTERACTIVE_TIMEOUT_MS };
 
 export const togglSaveToken = httpsCallable<{ token: string }, TogglConfigResponse>(fns, 'toggl-savetoken');
 export const togglStart = httpsCallable<{ bookId: string }, TogglStartResponse>(fns, 'toggl-start');
@@ -123,16 +130,14 @@ export const togglStop = httpsCallable<{ bookId: string }, TogglStopResponse>(fn
 export const togglClearStopping = httpsCallable<{ bookId: string }, { cleared: true }>(fns, 'toggl-clearstopping');
 export const togglClearToken = httpsCallable<Record<string, never>, { cleared: true }>(fns, 'toggl-cleartoken');
 export const adminOverview = httpsCallable<Record<string, never>, AdminOverview>(fns, 'admin-overview');
-export const lookupIsbn = httpsCallable<{ isbn: string }, { volume: GoogleVolumeInfo | null }>(fns, 'booksapi-lookupisbn');
+export const lookupIsbn = httpsCallable<{ isbn: string }, { volume: GoogleVolumeInfo | null }>(fns, 'booksapi-lookupisbn', interactive);
 export const reportIssue = httpsCallable<IssueReport, { recorded: true }>(fns, 'telemetry-reportissue');
 
-const catalogSearchCallable = httpsCallable<CatalogSearchRequest, unknown>(fns, 'catalog-search');
+const catalogSearchCallable = httpsCallable<CatalogSearchRequest, unknown>(fns, 'catalog-search', interactive);
 const ensureCatalogAuthorsCallable = httpsCallable<EnsureCatalogAuthorsRequest, unknown>(fns, 'catalog-ensureauthors');
-const workReadersCallable = httpsCallable<WorkReadersRequest, unknown>(fns, 'catalog-workreaders');
+const workReadersCallable = httpsCallable<WorkReadersRequest, unknown>(fns, 'catalog-workreaders', interactive);
 const catalogCreateCallable = httpsCallable<CatalogCreateRequest, unknown>(fns, 'catalog-create');
 const catalogAddEditionCallable = httpsCallable<CatalogAddEditionRequest, unknown>(fns, 'catalog-addedition');
-const adminCatalogApplyCallable = httpsCallable<AdminCatalogApplyRequest, unknown>(fns, 'admin-catalogapply');
-const adminReviewCallable = httpsCallable<AdminReviewRequest, unknown>(fns, 'admin-review');
 
 export async function catalogSearch(request: CatalogSearchRequest): Promise<CatalogSearchResponse> {
   return decodeCatalogSearchResponse((await catalogSearchCallable(request)).data);
@@ -161,24 +166,14 @@ export async function workReaders(request: WorkReadersRequest): Promise<WorkRead
   return decodeWorkReadersResponse((await workReadersCallable(request)).data);
 }
 
-export async function adminCatalogApply(
-  request: AdminCatalogApplyRequest,
-): Promise<AdminCatalogApplyResponse> {
-  return decodeAdminCatalogApplyResponse((await adminCatalogApplyCallable(request)).data);
-}
-
-export async function adminReview(request: AdminReviewRequest): Promise<AdminReviewResponse> {
-  return decodeAdminReviewResponse((await adminReviewCallable(request)).data);
-}
-
-export const timerInspect = httpsCallable<{token: string}, unknown>(fns, 'timetracking-inspect');
+export const timerInspect = httpsCallable<{token: string}, unknown>(fns, 'timetracking-inspect', interactive);
 export const timerConnect = httpsCallable<unknown, unknown>(fns, 'timetracking-connect');
-export const timerContext = httpsCallable<{includeProjects?: boolean} | {warmup: true}, unknown>(fns, 'timetracking-context');
-export const timerAccept = httpsCallable<unknown, unknown>(fns, 'timetracking-accept');
+export const timerContext = httpsCallable<{includeProjects?: boolean} | {warmup: true}, unknown>(fns, 'timetracking-context', interactive);
+export const timerAccept = httpsCallable<unknown, unknown>(fns, 'timetracking-accept', interactive);
 export const timerRetry = httpsCallable<{operationId: string}, unknown>(fns, 'timetracking-retry');
 export const timerReplace = httpsCallable<unknown, unknown>(fns, 'timetracking-replace');
 export const timerClear = httpsCallable<unknown, unknown>(fns, 'timetracking-clear');
 export const timerAcknowledgeLegacy = httpsCallable<{queueId: string; remoteChecked: true}, unknown>(fns, 'timetracking-acknowledgelegacy');
 
 export const timerAcknowledge = httpsCallable<{operationId: string} & ({remoteChecked: true} | {readingChecked: true}), unknown>(fns, 'timetracking-acknowledge');
-export const timerSweep = httpsCallable<Record<string, never>, {processed:number}>(fns, 'timetracking-sweep');
+export const timerSweep = httpsCallable<Record<string, never>, {processed:number}>(fns, 'timetracking-sweep', { timeout: SWEEP_TIMEOUT_MS });

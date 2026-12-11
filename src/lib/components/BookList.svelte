@@ -1,9 +1,9 @@
 <script lang="ts">
   import {effectiveConnection} from "../../../shared/timeTracking.ts";
   import type {TimerControls, TimerInterval} from "../../../shared/timeTracking.ts";
-  import {isTimerV2, inspectResult, newTimerIntent, stopTimerIntent, pendingOperation, submitTimerOperation, watchTimerControls, waitForTimerStop} from "../firebase/timeTracking.ts";
-  import {timerContext} from "../firebase/functions.ts";
-  import {warmTimerCallables} from "../firebase/timerWarmup.ts";
+  import {isTimerV2, stopTimerIntent, pendingOperation, submitTimerOperation, watchTimerControls, waitForTimerStop} from "../firebase/timeTracking.ts";
+  import {startTimerV2} from "../firebase/timerStart.ts";
+  import {forgetTimerContext, warmTimerCallables} from "../firebase/timerWarmup.ts";
   import type { Snippet } from 'svelte';
   import { onDestroy } from 'svelte';
   import ReadingSummary from './ReadingSummary.svelte';
@@ -17,7 +17,7 @@
   import { togglClearStopping, togglStart, togglStop } from "../firebase/functions.ts";
   import { formatTime } from "../utils/format.ts";
   import { finishedDateOf } from "../utils/finished.ts";
-  import { minutesLeft, paceEditionIds, paceFor, paceNote } from "../utils/paceEstimate.ts";
+  import { indexedPace, minutesLeft, paceEditionIds, paceIndex, paceNote } from "../utils/paceEstimate.ts";
   import { wordEstimatesFor } from "../firebase/wordEstimates.svelte.ts";
   import { DUSTY_SHELF_DAYS, dustyDividerId } from "../utils/sessions.ts";
   import { repairableBookAuthors, formatAuthors, joinAuthors } from "../utils/authors.ts";
@@ -71,6 +71,15 @@
   // Word Counter estimates let an unread book borrow a pace in words; the
   // finished list shows no time left, so it reads none.
   const wordEstimates = wordEstimatesFor(() => (finished ? [] : paceEditionIds(books, library)));
+  // Borrowed paces pool the whole library; pool it once per snapshot, not
+  // once per untimed row.
+  let paces = $derived(paceIndex(library, wordEstimates.current));
+
+  // The finished list only grows, and every book is a full card, so it
+  // renders in pages.
+  const FINISHED_PAGE = 50;
+  let finishedShown = $state(FINISHED_PAGE);
+  let shownBooks = $derived(finished ? books.slice(0, finishedShown) : books);
   let sessionsBookId = $state<string | null>(null);
   let sessionsBook = $derived(
     sessionsBookId === null
@@ -136,7 +145,10 @@
   let hasToggl = $derived(connection.provider === "toggl");
   let timerControls = $state<TimerControls>({threeggleEnabled:false,timerWriteVersion:1});
   let controlsLoaded=$state(false);
-  $effect(() => watchTimerControls(value => {timerControls=value;controlsLoaded=true;},error => alert(error.message)));
+  $effect(() => {
+    if (finished) return; // timer UI never renders on the finished list
+    return watchTimerControls(value => {timerControls=value;controlsLoaded=true;},error => alert(error.message));
+  });
 
   $effect(() => {
     // Database reports the failure before rethrowing; observe it here so the
@@ -146,12 +158,18 @@
 
   let anyTimerRunning = $derived(books.some((b) => b.activeTimer));
 
-  // Keep the start/stop callables warm while this list is on screen. Only
-  // an idle reader needs the start's Threeggle context check.
+  // Keep the start/stop callables warm while this list is on screen. An
+  // idle Threeggle reader's start needs the running activity, so it is
+  // fetched ahead of the tap (timerWarmup.ts).
+  $effect(() => {
+    // A running timer, here or from another device, changed what Threeggle
+    // is tracking since any earlier snapshot.
+    if (anyTimerRunning) forgetTimerContext();
+  });
   $effect(() => {
     if (finished || !userLoaded || !controlsLoaded || timerControls.timerWriteVersion !== 2 || connection.provider === "none") return;
-    const includeContext = connection.provider === "threeggle" && !anyTimerRunning;
-    const warm = () => { if (document.visibilityState === "visible") warmTimerCallables(includeContext); };
+    const prefetchContext = connection.provider === "threeggle" && timerControls.threeggleEnabled && !anyTimerRunning;
+    const warm = () => { if (document.visibilityState === "visible") warmTimerCallables(prefetchContext); };
     warm();
     document.addEventListener("visibilitychange", warm);
     window.addEventListener("online", warm);
@@ -206,18 +224,11 @@
       if (connection.provider === "threeggle" && !timerControls.threeggleEnabled) { alert("New Threeggle timers are temporarily disabled. Existing timers can still be stopped."); return; }
       busy = true;
       try {
-        let expectedRunning: {key:string;version:string} | null = null;
-        if (connection.provider === "threeggle" && navigator.onLine) {
-          const context = inspectResult((await timerContext({includeProjects: false})).data).context;
-          if (context.current) {
-            const current=context.current;
-            if (!confirm(`Threeggle is tracking “${current.description}”. Stop that timer and start reading “${book.title}”?`)) return;
-            expectedRunning={key:current.key,version:current.version};
-          }
-        }
-        const intent=newTimerIntent(book.id,book.title,connection);
-        markTimerPending();
-        await submitTimerOperation(pendingOperation(userId,intent,connection.provider === "none" || !navigator.onLine ? "batch" : "accept",null,expectedRunning));
+        await startTimerV2({
+          uid: userId, bookId: book.id, title: book.title, connection,
+          confirmSwitch: (description) => confirm(`Threeggle is tracking “${description}”. Stop that timer and start reading “${book.title}”?`),
+          starting: markTimerPending,
+        });
       } catch (error) { alert(errorMessage(error)); } finally { busy=false; }
       return;
     }
@@ -405,6 +416,33 @@
 
 <style lang="scss">
   .list-summary { margin: 1.5em 3em 0; }
+
+  .show-more {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.5em;
+    margin: 0 3em 3em;
+  }
+
+  .show-more-button {
+    min-height: 40px;
+    padding: 0.55rem 0.9rem;
+    font-size: 0.88rem;
+    font-weight: 650;
+    color: #333;
+    background: #fff;
+    border: 1px solid #d8d8d8;
+    border-radius: 8px;
+    cursor: pointer;
+
+    &:hover { background: #f7f7f7; border-color: #bdbdbd; }
+  }
+
+  .show-more-count {
+    font-size: 0.85em;
+    color: #626262;
+  }
 
   .book-row {
     margin: 3em;
@@ -795,8 +833,8 @@
   {:else if !finished && books.length > 0}
     <div class="list-summary"><ReadingSummary {books} {library} estimates={wordEstimates.current} /></div>
   {/if}
-  {#each books as book (book.id)}
-    {@const pace = paceFor(book, library, wordEstimates.current)}
+  {#each shownBooks as book (book.id)}
+    {@const pace = indexedPace(book, paces)}
     {#if book.id === dividerBefore}
       <div class="shelf-divider" role="separator" aria-label="Dusty shelf: no reading in over {DUSTY_SHELF_DAYS} days">
         <span>Dusty shelf · no reading in over {DUSTY_SHELF_DAYS} days</span>
@@ -1035,4 +1073,12 @@
       {/if}
     </div>
   {/each}
+  {#if shownBooks.length < books.length}
+    <div class="show-more">
+      <button type="button" class="show-more-button" onclick={() => (finishedShown += FINISHED_PAGE)}>
+        Show {Math.min(FINISHED_PAGE, books.length - shownBooks.length)} more
+      </button>
+      <span class="show-more-count">{shownBooks.length} of {books.length} shown</span>
+    </div>
+  {/if}
 </div>

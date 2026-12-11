@@ -17,9 +17,15 @@ export type OutboxRecord = {
   state: "pending" | "recovery";
   errorCode: string | null;
 };
+// One connection serves the session, but it is forgotten when it closes:
+// WebKit drops IndexedDB connections after the app is suspended ("Connection
+// to Indexed Database server lost"), a newer schema in another tab asks this
+// one to close, and a failed open must not stay cached. Without that, every
+// later transaction throws InvalidStateError until the app is force-quit.
 let opened: Promise<IDBDatabase> | undefined;
 function database(): Promise<IDBDatabase> {
-  opened ??= new Promise((resolve, reject) => {
+  if (opened !== undefined) return opened;
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open("book-tracker-timer-outbox", 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore("operations", {
@@ -27,10 +33,39 @@ function database(): Promise<IDBDatabase> {
       });
       request.result.createObjectStore("locks", { keyPath: "uid" });
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const connection = request.result;
+      connection.onclose = () => forget(opening);
+      connection.onversionchange = () => {
+        forget(opening);
+        connection.close();
+      };
+      resolve(connection);
+    };
+    request.onerror = () => {
+      forget(opening);
+      reject(request.error);
+    };
   });
-  return opened;
+  opened = opening;
+  return opening;
+}
+function forget(connection: Promise<IDBDatabase>): void {
+  if (opened === connection) opened = undefined;
+}
+// A connection the browser closed without a close event (WebKit after
+// suspension) only shows itself when a transaction is refused with
+// InvalidStateError. Nothing was written then, so reopen once and run again.
+async function withDatabase<T>(work: (db: IDBDatabase) => Promise<T>): Promise<T> {
+  const connection = database();
+  try {
+    return await work(await connection);
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== "InvalidStateError")
+      throw error;
+    forget(connection);
+    return work(await database());
+  }
 }
 function decoded(value: unknown): OutboxRecord {
   if (
@@ -81,9 +116,8 @@ function decoded(value: unknown): OutboxRecord {
   };
 }
 export async function putOutbox(record: OutboxRecord): Promise<void> {
-  const db = await database(),
-    row = decoded(record);
-  await new Promise<void>((resolve, reject) => {
+  const row = decoded(record);
+  await withDatabase((db) => new Promise<void>((resolve, reject) => {
     const tx = db.transaction("operations", "readwrite"),
       store = tx.objectStore("operations");
     const previous = store.get([row.uid, row.id]);
@@ -107,12 +141,11 @@ export async function putOutbox(record: OutboxRecord): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
-  });
+  }));
   window.dispatchEvent(new CustomEvent("timer-outbox-change"));
 }
 export async function listOutbox(uid: string): Promise<OutboxRecord[]> {
-  const db = await database();
-  return new Promise((resolve, reject) => {
+  return withDatabase((db) => new Promise((resolve, reject) => {
     const request = db
       .transaction("operations")
       .objectStore("operations")
@@ -122,17 +155,16 @@ export async function listOutbox(uid: string): Promise<OutboxRecord[]> {
       resolve(values.map(decoded));
     };
     request.onerror = () => reject(request.error);
-  });
+  }));
 }
 export async function removeOutbox(uid: string, id: string): Promise<void> {
-  const db = await database();
-  await new Promise<void>((resolve, reject) => {
+  await withDatabase((db) => new Promise<void>((resolve, reject) => {
     const tx = db.transaction("operations", "readwrite");
     tx.objectStore("operations").delete([uid, id]);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
-  });
+  }));
   window.dispatchEvent(new CustomEvent("timer-outbox-change"));
 }
 export async function clearOutbox(uid: string): Promise<void> {
