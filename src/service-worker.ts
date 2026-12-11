@@ -28,6 +28,12 @@ const BYPASS_PATHS = [
 // Anything else — /profiles/**, /sitemap.xml, static files, unknown paths —
 // stays network-first.
 const APP_ROUTE = /^\/(?:|to-read|finished|me|authors|isbns|books\/[^/]+|admin(?:\/[^/]+)*)$/;
+// Only a production build has a route-agnostic shell: adapter-static's SPA
+// fallback (index.html) hydrates whatever route the URL names. Under
+// `vite dev`, `build` is empty and "/" is server-rendered as the Reading
+// page, so a cached "/" would hydrate as Reading on every route; the dev
+// worker therefore stays network-first.
+const SHELL_FIRST = build.length > 0;
 
 // The shell and this worker's chunks are one unit: the shell is cached by the
 // same install that caches the chunks it references, so it can only ever
@@ -54,7 +60,7 @@ async function precache(): Promise<void> {
   // release landing mid-install). Failing the install keeps the previous
   // worker and its consistent cache; the browser retries on its next update
   // check.
-  if (missing.length > 0) {
+  if (SHELL_FIRST && missing.length > 0) {
     await caches.delete(CACHE);
     throw new Error(`App shell references assets this worker did not precache: ${missing.join(', ')}`);
   }
@@ -100,7 +106,7 @@ serviceWorker.addEventListener('fetch', (event) => {
   }
 
   if (request.mode === 'navigate') {
-    if (APP_ROUTE.test(url.pathname)) {
+    if (SHELL_FIRST && APP_ROUTE.test(url.pathname)) {
       event.respondWith(cachedShell().then((cached) => cached ?? fetch(request)));
       return;
     }

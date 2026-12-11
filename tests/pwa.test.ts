@@ -268,6 +268,21 @@ test('a cold launch on any app route paints from the cached shell without waitin
   assert.deepEqual(worker.fetches, [], 'an app navigation must not touch the network');
 });
 
+test('a dev worker (no build list) leaves app navigations to the network', async () => {
+  // Under vite dev "/" is server-rendered as the Reading page; serving it
+  // for /me would hydrate Reading at /me.
+  const worker = await startWorker('dev-server', { ...releaseA, build: [] });
+  await worker.install();
+  await worker.activate();
+  worker.fetches.length = 0;
+  for (const route of ['/me', '/to-read', '/books/x']) {
+    worker.fetches.length = 0;
+    const response = await worker.request(route);
+    assert.equal(await response?.text(), `network ${route}`, route);
+    assert.equal(worker.fetches.length, 1, `${route} must ask the network in dev`);
+  }
+});
+
 test('server-rendered and unknown paths stay network-first; auth and version checks are never intercepted', async () => {
   const worker = await startWorker('network-paths', releaseA);
   await worker.install();
