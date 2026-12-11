@@ -14,7 +14,7 @@ import { DIAGRAM_STEMS, MANIFEST, renderedImages, renderProblems } from '../docs
 const repositoryRoot = fileURLToPath(new URL('..', import.meta.url));
 const images = renderedImages().map(({ output }) => output);
 const settings = readFileSync(join(repositoryRoot, 'docs/architecture/render-settings.sh'), 'utf8');
-const setting = (name: string) => new RegExp(`\\n${name}="([^"]+)"`).exec(settings)?.[1];
+const setting = (name: string) => new RegExp(`\\n${name}="?([^"\\n]+?)"?\\n`).exec(settings)?.[1];
 const pinnedMermaidCli = setting('MERMAID_CLI_VERSION');
 const pinnedMermaid = setting('MERMAID_VERSION');
 
@@ -46,10 +46,12 @@ echo "<svg>stub \${name}</svg>" > "\${out}"
 // Chrome: refuses a URL that does not name the SVG beside its screenshot
 // (in render.sh's directory). Then CHROME_MODE ok writes the screenshot;
 // nofile exits 0 without it; fail exits 1; crash writes it and exits 1.
-// Its log line shows whether render.sh passed it on, and it notes where
-// it was told to write.
+// Its log line shows whether render.sh passed it on; it logs its
+// arguments (tab-separated) to STUB_CHROME_ARGS and where it was told to
+// write to STUB_SHOTS.
 const chromeStub = `#!/usr/bin/env bash
 echo "chrome log: \${CHROME_MODE}" >&2
+(IFS=$'\\t'; echo "$*") >> "\${STUB_CHROME_ARGS}"
 for arg in "$@"; do
   case "\${arg}" in --screenshot=*) shot="\${arg#--screenshot=}";; esac
 done
@@ -97,8 +99,10 @@ function scratch() {
   const snapshot = () => Object.fromEntries([...images, MANIFEST].map((name) => [name, readFileSync(join(architecture, name))]));
   const shots = join(root, 'stub-shots');
   const npmLog = join(root, 'stub-npm-log');
+  const chromeArgs = join(root, 'stub-chrome-args');
   writeFileSync(shots, '');
   writeFileSync(npmLog, '');
+  writeFileSync(chromeArgs, '');
   const run = (env: Record<string, string> = {}) => spawnSync('bash', [join(architecture, 'render.sh')], {
     encoding: 'utf8',
     env: {
@@ -108,6 +112,7 @@ function scratch() {
       CHROME_MODE: 'ok',
       STUB_MODULES: modules,
       STUB_NPM_LOG: npmLog,
+      STUB_CHROME_ARGS: chromeArgs,
       STUB_SHOTS: shots,
       ...env,
     },
@@ -115,10 +120,12 @@ function scratch() {
   // Where render.sh rendered: its temporary directory must be inside the
   // checkout, so moving the images into place is a rename on one disk.
   const renderDirectories = () => readFileSync(shots, 'utf8').trim().split('\n').filter(Boolean).map((shot) => join(shot, '..'));
-  const npmCalls = () => readFileSync(npmLog, 'utf8').trim().split('\n').filter(Boolean).map((line) => line.split('\t'));
+  const calls = (log: string) => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => line.split('\t'));
+  const npmCalls = () => calls(npmLog);
+  const chromeCalls = () => calls(chromeArgs);
   // render.sh's temporary directories, which it must always remove.
   const leftovers = () => readdirSync(root).filter((name) => name.startsWith('.render.'));
-  return { root, architecture, snapshot, run, nestMermaid, leftovers, renderDirectories, npmCalls, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, architecture, snapshot, run, nestMermaid, leftovers, renderDirectories, npmCalls, chromeCalls, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 type Repo = ReturnType<typeof scratch>;
@@ -174,8 +181,10 @@ test('render.sh keeps every committed image when nothing changed, and runs mmdc 
     assert.equal(join(renderDirectory, '..'), join(repo.root), 'rendered inside the checkout');
     assert.match(renderDirectory, /\/\.render\.[A-Za-z0-9]{6}$/);
     assert.deepEqual(repo.leftovers(), []);
-    // The version check and every mmdc run use the same pinned install,
-    // and mmdc gets every hashed input.
+    // The version check and every mmdc run use the same pinned install;
+    // mmdc gets every hashed input, and each image its own settings: they
+    // are hashed, render.sh is not, so a flag that strays from them would
+    // change no image until an unrelated source edit.
     const pinned = ['exec', '--yes', '--package', `@mermaid-js/mermaid-cli@${pinnedMermaidCli}`, '--package', `mermaid@${pinnedMermaid}`, '--'];
     const calls = repo.npmCalls();
     for (const call of calls) assert.deepEqual(call.slice(0, pinned.length), pinned, call.join(' '));
@@ -189,9 +198,27 @@ test('render.sh keeps every committed image when nothing changed, and runs mmdc 
       DIAGRAM_STEMS.flatMap((stem) => ['svg', 'png'].map((extension) => `docs/architecture/${stem}.mmd ${stem}.${extension}`)),
     );
     for (const command of mmdcRuns) {
+      const stem = flag(command, '-i').replace(/^docs\/architecture\/|\.mmd$/g, '');
+      const png = flag(command, '-o').endsWith('.png');
       assert.equal(flag(command, '-c'), 'docs/architecture/mermaid-config.json');
       assert.equal(flag(command, '-C'), 'docs/architecture/mermaid.css');
+      const width = setting(`${stem.toUpperCase().replaceAll('-', '_')}_WIDTH`);
+      assert.ok(width !== undefined, stem);
+      assert.equal(flag(command, '-w'), width, command.join(' '));
+      assert.equal(flag(command, '-b'), setting(png ? 'PNG_BACKGROUND' : 'SVG_BACKGROUND'), command.join(' '));
+      if (png) assert.equal(flag(command, '-s'), setting('PNG_SCALE'), command.join(' '));
+      else assert.ok(!command.includes('-s'), command.join(' '));
     }
+    const [chrome] = repo.chromeCalls();
+    assert.equal(repo.chromeCalls().length, 1);
+    assert.deepEqual(chrome.slice(0, -1), [
+      '--headless=new',
+      '--disable-gpu',
+      '--hide-scrollbars',
+      `--force-device-scale-factor=${setting('ACCESS_SCALE_FACTOR')}`,
+      `--window-size=${setting('ACCESS_WINDOW_SIZE')}`,
+      `--screenshot=${join(renderDirectory, 'site-access.png')}`,
+    ]);
   } finally {
     repo.cleanup();
   }

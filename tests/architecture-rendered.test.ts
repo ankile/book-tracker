@@ -159,9 +159,11 @@ test('placing moves nothing when a render is missing or empty, unlisted, or the 
     repo.render('diagram.png', '');
     assert.throws(() => repo.place(), /^Error: The render wrote no diagram\.png; the committed images are unchanged\.$/);
     repo.render('diagram.png', 'png b');
-    repo.render('other.svg', '<svg/>');
-    assert.throws(() => repo.place(), /^Error: The render wrote other\.svg, which renderedImages\(\) does not list; the committed images are unchanged\.$/);
-    rmSync(join(repo.rendered, 'other.svg'));
+    for (const other of ['other.svg', 'other.png']) {
+      repo.render(other, 'other');
+      assert.throws(() => repo.place(), new RegExp(`^Error: The render wrote ${other.replace('.', '\\.')}, which renderedImages\\(\\) does not list; the committed images are unchanged\\.$`));
+      rmSync(join(repo.rendered, other));
+    }
     repo.write(MANIFEST, '<<<<<<< ours\n');
     assert.throws(() => repo.place(), SyntaxError);
     // An image listed before an image it is rendered from.
@@ -228,7 +230,7 @@ test('running the recorder records, through a symlinked path too, and importing 
     assert.deepEqual(readFileSync(join(directory, MANIFEST)), recorded);
     // A mistyped command, or place without its directory, is an error, not
     // a silent record or no-op.
-    for (const args of [['plac', 'out'], ['place']]) {
+    for (const args of [['plac', 'out'], ['place'], ['place', 'out', 'more']]) {
       assert.throws(
         () => execFileSync(process.execPath, [join(directory, 'rendered.ts'), ...args], { stdio: 'pipe' }),
         new RegExp(`Usage: node rendered\\.ts \\[place <render directory>\\]; got ${args.join(' ')}\\n`),

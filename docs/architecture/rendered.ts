@@ -36,8 +36,9 @@ export function renderedImages(): RenderedImage[] {
 
 export type RenderManifest = Record<string, { inputs: string; output: string }>;
 
-// A missing file throws: an image or input that is gone is an error, not
-// a stale render. `locate` gives each path's file.
+// A missing file throws: to the verifier, an image or input that is gone
+// is an error, not a stale render (placeRenders checks for a missing
+// image before hashing it). `locate` gives each path's file.
 function digest(paths: string[], locate: (path: string) => string): string {
   const hash = createHash('sha256');
   for (const path of paths) {
