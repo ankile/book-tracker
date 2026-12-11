@@ -18,8 +18,9 @@ declare global {
 
 async function fixture() {
   if (
-    process.env.FIRESTORE_EMULATOR_HOST !== "127.0.0.1:8080" ||
-    process.env.FIREBASE_AUTH_EMULATOR_HOST !== "127.0.0.1:9099"
+    // Loopback only, on whatever ports the run chose (emulator-exec.ts).
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "") ||
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? "")
   )
     throw new Error("Local emulators required.");
   const uid = `shell-browser-${randomUUID()}`,
