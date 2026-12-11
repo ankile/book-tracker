@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {readFile} from 'node:fs/promises';
+import {execFileSync, spawn, spawnSync} from 'node:child_process';
+import {copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 
 import {emulatorConfig, emulatorEnv, freePorts, HOST, type RunPorts} from '../emulator-config.ts';
@@ -126,5 +128,97 @@ test('the emulator suites run through emulator-exec.ts, and the dev client dials
     ['functions.ts', "connectFunctionsEmulator(fns, '127.0.0.1', emulatorPorts(import.meta.env).functions)"],
   ] as const) {
     assert.ok((await readFile(`src/lib/firebase/${file}`, 'utf8')).includes(call), file);
+  }
+});
+
+// The runner in a scratch copy, with a stub `npm` first on PATH standing in
+// for the CLI: it starts a grandchild that outlives it unless the signal
+// reaches the whole group, records both pids, and runs until the
+// grandchild exits (or exits at once with STUB_EXIT).
+// A node script, not sh: sh starts a background job with SIGINT ignored.
+const STUB_NPM = `#!${process.execPath}
+const {spawn} = require('node:child_process');
+const {renameSync, writeFileSync} = require('node:fs');
+if (process.env.STUB_EXIT) process.exit(Number(process.env.STUB_EXIT));
+const grandchild = spawn('sleep', ['300'], {stdio: 'ignore'});
+writeFileSync(process.env.STUB_PIDS + '.tmp', process.pid + ' ' + grandchild.pid);
+renameSync(process.env.STUB_PIDS + '.tmp', process.env.STUB_PIDS);
+`;
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw error;
+  }
+}
+
+async function until(condition: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+async function scratchRunner(): Promise<{dir: string; env: NodeJS.ProcessEnv; pidsFile: string}> {
+  const dir = await mkdtemp(join(tmpdir(), 'emulator-exec-'));
+  await mkdir(join(dir, 'src/lib/firebase'), {recursive: true});
+  await mkdir(join(dir, 'bin'));
+  for (const file of ['emulator-exec.ts', 'emulator-config.ts', 'firebase.json', 'src/lib/firebase/emulatorPorts.ts']) {
+    await copyFile(file, join(dir, file));
+  }
+  await writeFile(join(dir, 'bin/npm'), STUB_NPM, {mode: 0o755});
+  const pidsFile = join(dir, 'stub.pids');
+  return {dir, pidsFile, env: {...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, STUB_PIDS: pidsFile}};
+}
+
+const execConfigs = async (dir: string) => (await readdir(dir)).filter((name) => /^\.firebase-exec-\d+\.json$/.test(name));
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  test(`a ${signal} to emulator-exec reaches the CLI's whole process group and removes the run's config`, async () => {
+    const {dir, env, pidsFile} = await scratchRunner();
+    let pids: number[] = [];
+    try {
+      const runner = spawn(process.execPath, ['emulator-exec.ts', '--only', 'firestore', 'true'], {cwd: dir, env, stdio: 'ignore'});
+      const exited = new Promise<{code: number | null; signal: NodeJS.Signals | null}>((resolve) => {
+        runner.once('exit', (code, exitSignal) => resolve({code, signal: exitSignal}));
+      });
+      await until(async () => (await readdir(dir)).includes('stub.pids'), 'the stub CLI to start');
+      pids = (await readFile(pidsFile, 'utf8')).trim().split(' ').map(Number);
+      assert.equal(pids.length, 2);
+      assert.ok(pids.every(alive));
+      assert.deepEqual(await execConfigs(dir), [`.firebase-exec-${runner.pid}.json`]);
+
+      runner.kill(signal);
+      // A runner whose signal never reaches the CLI waits on it forever.
+      const ended = await Promise.race([exited, new Promise<'hung'>((resolve) => setTimeout(() => resolve('hung'), 15_000).unref())]);
+      if (ended === 'hung') {
+        runner.kill('SIGKILL');
+        assert.fail(`emulator-exec still runs 15 s after ${signal}`);
+      }
+      // The runner ends by the signal it was sent, after the CLI is gone.
+      assert.deepEqual(ended, {code: null, signal});
+      assert.ok(!alive(pids[0]), 'the CLI outlived the runner');
+      assert.deepEqual(await execConfigs(dir), []);
+      // The CLI's own children (emulators, the test command) got it too.
+      await until(() => !alive(pids[1]), 'the grandchild to exit');
+    } finally {
+      for (const pid of pids.filter(alive)) process.kill(pid, 'SIGKILL');
+      await rm(dir, {recursive: true, force: true});
+    }
+  });
+}
+
+test('emulator-exec exits with the CLI\'s status and removes the run\'s config', async () => {
+  const {dir, env} = await scratchRunner();
+  try {
+    const result = spawnSync(process.execPath, ['emulator-exec.ts', '--only', 'firestore', 'true'], {cwd: dir, env: {...env, STUB_EXIT: '3'}, encoding: 'utf8'});
+    assert.equal(result.status, 3, result.stderr);
+    assert.deepEqual(await execConfigs(dir), []);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
   }
 });

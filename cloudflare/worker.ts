@@ -25,8 +25,10 @@ export const RELEASE_HEADER = 'X-Release';
 // for (functions/src/publicWeb.ts). It is cached with the body, so on an
 // edge hit it names the key the cached response was rendered for, which
 // X-Release, stamped after the cache lookup, cannot. `npm run
-// release:verify` requires both to be HEAD's final key; if the edge cache
-// ignored the upstream query string they would differ.
+// pages:activate` primes staged-key entries and `npm run release:verify`
+// then requires both to be HEAD's final key; if the edge cache ignored the
+// upstream query string, the primed entries would answer and they would
+// differ (release-check.ts).
 export const RENDERED_FOR_RELEASE_HEADER = 'X-Rendered-For-Release';
 
 export interface PagesEnv {

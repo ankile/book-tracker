@@ -1,11 +1,20 @@
 // `npm run release:guard`, the first step of `pages:deploy`,
 // `deploy:backend` and `pages:activate`: refuse to deploy anything but the
 // committed tree, and refuse a Functions dotenv file that would misdirect
-// Threeggle in production. See release-check.ts for the rules.
+// Threeggle in production. With --firestore-indexes (deploy:backend, whose
+// `firebase deploy --force` deletes what the file lacks) it also reads
+// production's Firestore indexes and field overrides with the pinned CLI
+// and refuses while production holds any that firestore.indexes.json
+// lacks. See release-check.ts for the rules.
 import {execFileSync} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
-import {releaseTreeProblems, threeggleEnvProblems} from './release-check.ts';
+import {firestoreIndexDeletions, releaseTreeProblems, threeggleEnvProblems, type IndexesSpec} from './release-check.ts';
+
+const flags = process.argv.slice(2);
+const checkIndexes = flags.includes('--firestore-indexes');
+const unknown = flags.filter((flag) => flag !== '--firestore-indexes');
+if (unknown.length > 0) throw new Error(`release guard: unknown arguments ${unknown.join(' ')}`);
 
 const root = new URL('./', import.meta.url);
 const git = (...args: string[]) => execFileSync('git', args, {cwd: root, encoding: 'utf8'});
@@ -28,7 +37,23 @@ const problems = [
   ...releaseTreeProblems(git('status', '--porcelain=v1', '--untracked-files=all')),
   ...envProblems,
 ];
+
+if (checkIndexes) {
+  // The same CLI and the same (default) database `firebase deploy` uses.
+  // The read is the operator's Firebase CLI login, read-only.
+  const {OPERATOR_ACCOUNT, PROJECT_ID} = await import('./migrate-lib.ts');
+  const listed = JSON.parse(execFileSync('npm', [
+    'exec', '--yes', '--package', 'firebase-tools@15.24.0', '--',
+    'firebase', 'firestore:indexes', '--project', PROJECT_ID, '--account', OPERATOR_ACCOUNT, '--json',
+  ], {cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit']})) as {status: string; result: IndexesSpec};
+  if (listed.status !== 'success') throw new Error(`firebase firestore:indexes answered status ${listed.status}`);
+  const file = JSON.parse(await readFile(new URL('firestore.indexes.json', root), 'utf8')) as IndexesSpec;
+  problems.push(...firestoreIndexDeletions(listed.result, file));
+}
 if (problems.length > 0) {
   throw new Error(`release refused:\n- ${problems.join('\n- ')}`);
 }
-console.log(`release guard passed: clean tree at ${git('rev-parse', '--short', 'HEAD').trim()}`);
+console.log(
+  `release guard passed: clean tree at ${git('rev-parse', '--short', 'HEAD').trim()}` +
+    (checkIndexes ? '; production has no Firestore index or field override that firestore.indexes.json lacks' : ''),
+);
