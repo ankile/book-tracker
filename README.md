@@ -332,12 +332,12 @@ uploads the gitignored Functions dotenv files in the checkout
 and refuses one that sets `THREEGGLE_LOCAL_MODE` or any `THREEGGLE_API_URL`.
 None is needed: the production time-tracking endpoint is a public URL and a
 code default, changed only in a commit. `release:appcheck`, `deploy:firestore`,
-`deploy:backend`, `release:indexes` and `release:verify` use the operator's own Google Cloud CLI login and
-Firebase CLI login. `pages:check`, `pages:deploy` and `pages:activate` use the
-operator's own wrangler login; no Cloudflare API token is involved. Without a
-login the check stops with wrangler's request for an API token in the
-environment; log in instead with `npm exec --package wrangler@4.127.1 -- wrangler login`
-and run the step again.
+`deploy:backend`, `release:indexes` and `release:verify` use the operator's own
+Google Cloud CLI login and Firebase CLI login. `pages:check`, `pages:deploy` and
+`pages:activate` use the operator's own wrangler login; no Cloudflare API token
+is involved. Without a login the check stops with wrangler's request for an
+API token in the environment; log in instead with
+`npm exec --package wrangler@4.127.1 -- wrangler login` and run the step again.
 
 ```bash
 npm run release

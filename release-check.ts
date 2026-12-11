@@ -237,7 +237,9 @@ export async function primeForActivation(
     // a path's entry left the edge between its reads and the one its second
     // read stored was never read back.
     const short = primed.unproven.length > 0
-      ? `the second read of ${primed.unproven.join(' and ')} missed after its first hit, so no staged entry it holds is proven`
+      ? primed.unproven.length === 1
+        ? `the second read of ${primed.unproven[0]} missed after its first hit, so no staged entry it holds is proven`
+        : `the second reads of ${primed.unproven.join(' and ')} missed after their first hits, so no staged entry they hold is proven`
       : `the staged entries primed for /sitemap.xml and ${primed.profilePath} last only ` +
         `${Math.max(0, Math.floor(left / 1000))} s more, under the ${MIN_PRIMED_MS / 1000} s \`npm run release:verify\` needs`;
     if (attempt === PRIME_ATTEMPTS) {

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderedFrom } from './freshness.ts';
 
 const architectureDir = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(architectureDir, '../..');
@@ -121,12 +122,8 @@ for (const stem of diagramStems) {
   for (const extension of ['svg', 'png']) {
     const outputPath = join(architectureDir, `${stem}.${extension}`);
     assert(existsSync(outputPath), `${stem}.${extension} has not been rendered`);
-    const newestInput = Math.max(
-      statSync(sourcePath).mtimeMs,
-      ...sharedInputs.map((path) => statSync(path).mtimeMs),
-    );
     assert(
-      statSync(outputPath).mtimeMs >= newestInput,
+      renderedFrom(repositoryRoot, outputPath, [sourcePath, ...sharedInputs]),
       `${stem}.${extension} is older than its source or shared styles`,
     );
   }
@@ -136,8 +133,8 @@ const accessSvgPath = join(architectureDir, 'site-access.svg');
 const accessPngPath = join(architectureDir, 'site-access.png');
 assert(existsSync(accessSvgPath), 'site-access.svg has not been rendered');
 assert(existsSync(accessPngPath), 'site-access.png has not been rendered');
-assert(statSync(accessSvgPath).mtimeMs >= statSync(accessSourcePath).mtimeMs, 'site-access.svg is older than its source');
-assert(statSync(accessPngPath).mtimeMs >= statSync(accessSvgPath).mtimeMs, 'site-access.png is older than its SVG');
+assert(renderedFrom(repositoryRoot, accessSvgPath, [accessSourcePath]), 'site-access.svg is older than its source');
+assert(renderedFrom(repositoryRoot, accessPngPath, [accessSvgPath]), 'site-access.png is older than its SVG');
 const accessSvg = readFileSync(accessSvgPath, 'utf8');
 assert(accessSvg.includes('<title id="title">'), 'site-access.svg is missing an accessible title');
 assert(accessSvg.includes('<desc id="description">'), 'site-access.svg is missing an accessible description');

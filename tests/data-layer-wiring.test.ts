@@ -187,7 +187,11 @@ test('/me edits the profile through profileWrites.ts with only the changed field
   // included.
   assert.match(me, /if \(!profileFormSeeded\) \{\s*const seeded = profileFormOf\(profile, defaultProfileSlug\(username\)\);\s*profileGivenName = seeded\.givenName;\s*profileFamilyName = seeded\.familyName;\s*profileSlug = seeded\.slug;\s*profileServerForm = seeded;\s*profileFormSeeded = true;\s*return;\s*\}\s*const next = followServerProfile\(\s*\{ givenName: profileGivenName, familyName: profileFamilyName, slug: profileSlug \},\s*profileServerForm,\s*profile,\s*defaultProfileSlug\(username\),\s*\);\s*profileGivenName = next\.form\.givenName;\s*profileFamilyName = next\.form\.familyName;\s*profileSlug = next\.form\.slug;\s*profileServerForm = next\.previous;/);
   // A save writes what these make of the fields, which the follow compares by.
-  assert.match(me, /const chosenSlug = profileSlugInput\(profileSlug\);\s*const chosenGiven = profileNameInput\(profileGivenName\);\s*const chosenFamily = profileNameInput\(profileFamilyName\);/);
+  assert.match(me, /const typedSlug = profileSlug, typedGiven = profileGivenName, typedFamily = profileFamilyName;\s*const chosenSlug = profileSlugInput\(typedSlug\);\s*const chosenGiven = profileNameInput\(typedGiven\);\s*const chosenFamily = profileNameInput\(typedFamily\);/);
+  // Once the save resolves, a field another snapshot moved or the user
+  // typed on during it keeps that text (settleSavedField).
+  assert.match(me, /profileGivenName = settleSavedField\(profileGivenName, typedGiven, chosenGiven\);\s*profileFamilyName = settleSavedField\(profileFamilyName, typedFamily, chosenFamily\);\s*profileSlug = settleSavedField\(profileSlug, typedSlug, chosenSlug\);/);
+  assert.doesNotMatch(me, /profileGivenName = chosenGiven;|profileFamilyName = chosenFamily;|profileSlug = chosenSlug;/);
   assert.match(me, /persistProfileWithFeedback\(\{ isPublic: input\.checked \}, !input\.checked\)/);
   assert.match(me, /persistProfileWithFeedback\(\{ removeLink: myProfile\.links\[index\] \}\)/);
 });

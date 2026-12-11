@@ -4,7 +4,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { arrayRemove, serverTimestamp } from 'firebase/firestore';
 import {
-  changedNames, defaultProfileSlug, followServerNames, followServerProfile, profileEditFields, profileFormOf, profileNameInput, profileSlugInput, type ProfileEdits,
+  changedNames, defaultProfileSlug, followServerNames, followServerProfile, profileEditFields, profileFormOf, profileNameInput, profileSlugInput, settleSavedField, type ProfileEdits,
 } from '../src/lib/firebase/profileWrites.ts';
 
 // The rules suite re-implements the client's profile batches by hand; it
@@ -263,6 +263,13 @@ test('a field a save would leave as the snapshot has it follows, stray spaces an
   const typed = { givenName: ' Ada', familyName: 'Lovelace  ', slug: 'Ada ' };
   const next = followServerProfile(typed, seeded, { givenName: 'Augusta', familyName: 'King', username: 'lovelace' }, 'ada-l');
   assert.deepEqual(next.form, { givenName: 'Augusta', familyName: 'King', slug: 'lovelace' });
+  // A doubled space inside a name, which a save joins, on either line.
+  const spaced = profileFormOf({ givenName: 'Ada Byron', familyName: 'Love lace', username: 'ada' }, 'ada-l');
+  const doubled = { ...spaced, givenName: 'Ada  Byron', familyName: 'Love  lace' };
+  assert.deepEqual(
+    followServerProfile(doubled, spaced, { givenName: 'Augusta', familyName: 'King', username: 'ada' }, 'ada-l').form,
+    { givenName: 'Augusta', familyName: 'King', slug: 'ada' },
+  );
 });
 
 // The owner types a space to add a word ("Ada " on its way to "Ada King")
@@ -271,7 +278,9 @@ test('a field a save would leave as the snapshot has it follows, stray spaces an
 // field is left exactly as typed.
 test('a snapshot that changes no field leaves a field mid-edit as typed', () => {
   const seeded = profileFormOf(profile('ada'), 'ada-l');
-  const typing = { givenName: 'Ada ', familyName: 'Love  lace', slug: 'Ada' };
+  // Each field reads as the snapshot once a save trims it, so only the
+  // unchanged server value keeps it from being moved.
+  const typing = { givenName: 'Ada ', familyName: 'Lovelace ', slug: 'Ada' };
   assert.deepEqual(followServerProfile(typing, seeded, profile('ada'), 'ada-l').form, typing);
 });
 
@@ -279,10 +288,34 @@ test('a snapshot that changes no field leaves a field mid-edit as typed', () => 
 // that did not trim): an untouched field still equals it exactly, and
 // follows another device's change.
 test('a field that exactly matches an unnormalised server value follows a change', () => {
-  const stored = { givenName: 'Ada ', familyName: 'Lovelace', username: 'ada' };
+  const stored = { givenName: 'Ada ', familyName: 'Love  lace', username: 'ada' };
   const seeded = profileFormOf(stored, 'ada-l');
-  const next = followServerProfile(seeded, seeded, { ...stored, givenName: 'Augusta' }, 'ada-l');
+  const next = followServerProfile(seeded, seeded, { ...stored, givenName: 'Augusta', familyName: 'King' }, 'ada-l');
   assert.equal(next.form.givenName, 'Augusta');
+  assert.equal(next.form.familyName, 'King');
+});
+
+// A save reads the form, awaits the write, then shows what it wrote. In
+// that round trip (long when offline) another device's family name
+// arrives and the untouched field follows it; the save must not put its
+// stale copy back, which the next save would write over the other device's.
+test('a save resolving keeps a field a snapshot moved or the user typed on meanwhile', () => {
+  const seeded = profileFormOf(profile('ada'), 'ada-l');
+  // The save reads the form: a given-name edit with a stray space.
+  const typed = { ...seeded, givenName: 'Augusta ' };
+  // During the write, another device's family name arrives.
+  const followed = followServerProfile(typed, seeded, { ...profile('ada'), familyName: 'King' }, 'ada-l');
+  assert.equal(followed.form.familyName, 'King');
+  const settled = {
+    givenName: settleSavedField(followed.form.givenName, typed.givenName, profileNameInput(typed.givenName)),
+    familyName: settleSavedField(followed.form.familyName, typed.familyName, profileNameInput(typed.familyName)),
+    slug: settleSavedField(followed.form.slug, typed.slug, profileSlugInput(typed.slug)),
+  };
+  assert.deepEqual(settled, { givenName: 'Augusta', familyName: 'King', slug: 'ada' });
+  // The next save writes no family name back over King.
+  assert.deepEqual(changedNames({ givenName: 'Augusta', familyName: 'King' }, settled), {});
+  // Text typed while the save was in flight stays too.
+  assert.equal(settleSavedField('Augusta Ada', 'Augusta ', 'Augusta'), 'Augusta Ada');
 });
 
 // Deleted on this device or another: the snapshot says there is no

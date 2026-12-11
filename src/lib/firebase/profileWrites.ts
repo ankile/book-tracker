@@ -182,6 +182,16 @@ export function followServerProfile(
   };
 }
 
+// A form field once a save resolves: what the save wrote if the field
+// still holds the text the save read, else what it holds now. During the
+// save's round trip (long for one made offline, which resolves only after
+// reconnecting) a snapshot may have moved an untouched field to another
+// device's value, or the user may have typed on; writing the save's stale
+// copy back over either would make it an edit the next save writes.
+export function settleSavedField(current: string, readAtSave: string, saved: string): string {
+  return current === readAtSave ? saved : current;
+}
+
 export function profileGoneError(username: string): Error {
   return new Error(`The profile "${username}" no longer exists; reload the page before changing it.`);
 }

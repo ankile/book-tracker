@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { EXPIRY_SLACK_MS, PRIME_ATTEMPTS, RENDERED_EDGE_TTL_MS } from '../release-check.ts';
+import { EXPIRY_SLACK_MS, MIN_PRIMED_MS, PRIME_ATTEMPTS, RENDERED_EDGE_TTL_MS } from '../release-check.ts';
 
 const readmeUrl = new URL('../README.md', import.meta.url);
 const migrationsUrl = new URL('../MIGRATIONS.md', import.meta.url);
@@ -126,7 +126,7 @@ test('the README documents the current routine release without completed migrati
   assert.deepEqual(claims.map((line) => line.split(' | ')[0]), ['| `release:guard -- --firestore-indexes`', '| `pages:check`']);
   assert.ok(steps.indexOf('pages:check') < steps.indexOf('release:appcheck'), 'pages:check runs before the first production write');
   assert.match(order, /a later step can still stop a release once the\s+Firestore rules and indexes are live/);
-  assert.match(deployment, /`pages:check`, `pages:deploy` and `pages:activate` use the\s+operator's own wrangler login/);
+  assert.match(deployment, /`pages:check`, `pages:deploy` and\s+`pages:activate` use the operator's own wrangler login/);
   assert.match(deployment, /waits until every entry it read\s+has expired, not only the short one, and primes again/);
   assert.match(deployment, /first read\s+hits and whose second read misses \(the entry expired or was evicted, or\s+another edge location answered\) is a short priming too/);
   assert.match(deployment, /refuses when\s+neither read of a path carries an `Age` header/);
@@ -141,8 +141,19 @@ test('the README documents the current routine release without completed migrati
     new RegExp(`Each wait lasts up to about ${words[waitMinutes]} minutes \\(the edge's TTL plus\\s+a few seconds\\), so a refusal can take about ${words[refusalMinutes]}\\.`),
   );
   assert.match(deployment, new RegExp(`After ${words[PRIME_ATTEMPTS]} short primings\\s+it refuses`));
-  // The wrangler login's remedy, since wrangler's own error asks for a token.
-  assert.match(deployment, /log in instead with `npm exec --package wrangler@4\.127\.1 -- wrangler login`/);
+  assert.equal(MIN_PRIMED_MS % 60_000, 0);
+  assert.match(deployment, new RegExp(`When they last less\\s+than ${words[MIN_PRIMED_MS / 60_000]} minutes more, \`pages:activate\` waits`));
+  // The wrangler login's remedy, since wrangler's own error asks for a
+  // token, with the wrangler every Pages step pins.
+  const loginScript = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts['pages:login'];
+  const wrangler = /wrangler@\S+/.exec(loginScript)?.[0];
+  assert.ok(wrangler !== undefined, loginScript);
+  assert.ok(
+    deployment.includes(`log in instead with\n\`npm exec --package ${wrangler} -- wrangler login\``),
+    `the README's login remedy names ${wrangler}`,
+  );
+  // Activation's own login check, which the script pins below.
+  assert.match(readme, /\| `npm run pages:activate` \| Check the wrangler login \(`pages:login`\), so a lapsed one stops it before minutes of priming/);
   assert.match(deployment, /refuses a working tree with\s+staged, unstaged or untracked changes/i);
   assert.match(deployment, /carries the live release's bundle files into the upload/i);
   // No purge and no Cloudflare API token: the edge reads through a

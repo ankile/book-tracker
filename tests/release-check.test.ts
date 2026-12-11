@@ -626,6 +626,14 @@ test('activation primes again when a path\'s first read hits an entry that expir
     'the second read of /sitemap.xml missed after its first hit, so no staged entry it holds is proven; ' +
       `waiting ${(RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS) / 1000} s for every entry read to expire and priming again`,
   ]);
+  // Both paths: both named, in the plural.
+  const bothLines: string[] = [];
+  await primeForActivation(
+    liveEdge({ages: [0, null, null, 0], profileAges: [0, null, null, 0]}),
+    STAGED, endpoints.site, fakeClock(), (line) => bothLines.push(line),
+  );
+  assert.equal(bothLines.length, 1);
+  assert.match(bothLines[0], /^the second reads of \/sitemap\.xml and \/profiles\/lars missed after their first hits, so no staged entry they hold is proven; waiting/);
   // Never proven: the refusal names the path too.
   const flapping = await primeForActivation(
     liveEdge({ages: Array(PRIME_ATTEMPTS).fill([0, null]).flat(), profileAges: Array(2 * PRIME_ATTEMPTS).fill(0)}),

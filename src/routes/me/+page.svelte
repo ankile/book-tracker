@@ -43,7 +43,7 @@
   import { LINK_TYPES, MAX_PROFILE_LINKS } from '$lib/utils/links.ts';
   import { acceptReportedWrite } from '$lib/utils/offlineWrite.ts';
   import {
-    changedNames, defaultProfileSlug, followServerProfile, profileFormOf, profileNameInput, profileSlugInput, type ProfileEdits, type ProfileForm,
+    changedNames, defaultProfileSlug, followServerProfile, profileFormOf, profileNameInput, profileSlugInput, settleSavedField, type ProfileEdits, type ProfileForm,
   } from '$lib/firebase/profileWrites.ts';
   import { FirebaseError } from 'firebase/app';
   import type { Author } from '$lib/interfaces/author.ts';
@@ -316,9 +316,10 @@
     ) {
       throw new Error('Profile saving requires an authenticated user and loaded library data.');
     }
-    const chosenSlug = profileSlugInput(profileSlug);
-    const chosenGiven = profileNameInput(profileGivenName);
-    const chosenFamily = profileNameInput(profileFamilyName);
+    const typedSlug = profileSlug, typedGiven = profileGivenName, typedFamily = profileFamilyName;
+    const chosenSlug = profileSlugInput(typedSlug);
+    const chosenGiven = profileNameInput(typedGiven);
+    const chosenFamily = profileNameInput(typedFamily);
     if (!USERNAME_PATTERN.test(chosenSlug)) {
       profileError = 'Profile slug: 3–30 characters, lowercase letters, numbers, and dashes.';
       return;
@@ -360,9 +361,9 @@
           payload: editPayload(books),
         });
       }
-      profileGivenName = chosenGiven;
-      profileFamilyName = chosenFamily;
-      profileSlug = chosenSlug;
+      profileGivenName = settleSavedField(profileGivenName, typedGiven, chosenGiven);
+      profileFamilyName = settleSavedField(profileFamilyName, typedFamily, chosenFamily);
+      profileSlug = settleSavedField(profileSlug, typedSlug, chosenSlug);
       profileSaved = true;
       setTimeout(() => (profileSaved = false), 2000);
     } catch (error) {
