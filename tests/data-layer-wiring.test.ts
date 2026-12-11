@@ -161,15 +161,26 @@ test('/to-read keeps the loaded sessions while a re-anchored window loads', () =
   assert.match(page, /const loading = \$derived\(planPageLoading\(\{\s*booksLoaded: allBooks !== undefined,\s*planLoaded: plan !== undefined,\s*sessionsLoaded: recentSessions !== undefined,\s*historyState,\s*\}\)\);/);
 });
 
-// The rules refuse a get of a missing profile, which /me reports as a taken
-// name; an unconfirmed rename checks the allowed owner query first, so a
-// profile deleted on another device is reported as gone.
-test('an unconfirmed rename checks the owner query before reading the old profile', () => {
+// The rules suite runs profileWrites.ts against the emulator; db.ts must
+// hand it the app's instance and the decoder that surfaces bad data, and
+// /me must hand it only what the user changed: never a field from its
+// cached copy of the profile, which may be behind another device's edit.
+test('/me edits the profile through profileWrites.ts with only the changed fields', () => {
   const db = source('src/lib/firebase/db.ts');
-  const method = db.slice(db.indexOf('static async renameProfile('));
-  const body = method.slice(0, method.indexOf('\n  }\n'));
-  const check = body.indexOf("getDocsFromServer(query(collection(db, 'profiles'), where('uid', '==', userId)))");
-  assert.ok(check > 0, 'the owner query is read from the server');
-  assert.ok(check < body.indexOf('await runTransaction(db'), 'before the transaction reads the old profile');
-  assert.match(body.slice(check), /if \(!owned\.docs\.some\(\(profileDoc\) => profileDoc\.id === oldUsername\)\) \{\n\s*throw new Error\(`The profile "\$\{oldUsername\}" no longer exists/);
+  assert.match(db, /const profileWriteStore = createProfileWriteStore\(db\);/);
+  assert.match(db, /static updateProfile\(input: ProfileUpdate\): Promise<void> \{\s*return updateProfileWrite\(profileWriteStore, input\);\s*\}/);
+  assert.match(db, /static renameProfile\(input: ProfileRename\): Promise<void> \{\s*return renameProfileWrite\(\s*profileWriteStore,\s*\(username, data, path\) => decodeStored\(\(\) => decodeProfile\(username, data, path\)\),\s*input,\s*\);\s*\}/);
+
+  const me = source('src/routes/me/+page.svelte');
+  const calls = [...me.matchAll(/Database\.(?:updateProfile|renameProfile)\(\{([^}]*)\}\)/g)].map((match) => match[1]);
+  assert.equal(calls.length, 3);
+  for (const call of calls) {
+    assert.doesNotMatch(call, /myProfile\.(?:public|links|givenName|familyName)|isDiscoverable|\.\.\.names/, call);
+  }
+  assert.match(me, /const editedNames = changedNames\(profileNamesShown, names\);/);
+  assert.equal(me.match(/edits: editedNames,/g)?.length, 2);
+  assert.match(me, /profileNamesShown = \{ givenName: profileGivenName, familyName: profileFamilyName \};/);
+  assert.match(me, /profileNamesShown = names;/);
+  assert.match(me, /persistProfileWithFeedback\(\{ isPublic: input\.checked \}, !input\.checked\)/);
+  assert.match(me, /persistProfileWithFeedback\(\{ removeLink: myProfile\.links\[index\] \}\)/);
 });

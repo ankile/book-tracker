@@ -1,0 +1,193 @@
+import { FirebaseError } from 'firebase/app';
+import {
+  arrayRemove,
+  collection,
+  doc,
+  getDocsFromServer,
+  query,
+  runTransaction,
+  serverTimestamp,
+  where,
+  writeBatch,
+  type DocumentData,
+  type DocumentReference,
+  type Firestore,
+  type Query,
+  type Transaction,
+  type WriteBatch,
+} from 'firebase/firestore';
+import type { Profile, ProfileLink, ProfilePayload } from '../interfaces/profile.ts';
+
+// Edits of an existing profile from /me. The profile this device holds may
+// be a cached copy behind one another device changed (made it private,
+// added a link), so an edit writes only what the user changed in it and
+// never echoes the rest back from that copy. db.ts delegates here; the
+// rules suite runs these same functions against the emulator.
+
+// The Firestore operations these writes use: db.ts binds them to the app's
+// instance, the rules suite to an emulator one.
+export interface ProfileWriteStore {
+  document(path: string, ...pathSegments: string[]): DocumentReference;
+  batch(): WriteBatch;
+  transaction<T>(update: (tx: Transaction) => Promise<T>): Promise<T>;
+  ownerQuery(userId: string): Query;
+}
+
+export function createProfileWriteStore(firestore: Firestore): ProfileWriteStore {
+  return {
+    document: (path, ...pathSegments) => doc(firestore, path, ...pathSegments),
+    batch: () => writeBatch(firestore),
+    transaction: (update) => runTransaction(firestore, update),
+    ownerQuery: (userId) => query(collection(firestore, 'profiles'), where('uid', '==', userId)),
+  };
+}
+
+// What one save changes. Absent means "not changed": that field is left as
+// the server has it.
+export interface ProfileEdits {
+  givenName?: string;
+  familyName?: string;
+  isPublic?: boolean;
+  // Removes this one handle (arrayRemove), so a handle another device added
+  // meanwhile survives; links are only ever added the same way
+  // (addProfileLink, arrayUnion).
+  removeLink?: ProfileLink;
+}
+
+export interface ProfileUpdate {
+  userId: string;
+  username: string;
+  edits: ProfileEdits;
+  // Fresh stats from server-confirmed inputs, else null: the update then
+  // leaves the server's stats alone (profileEditPayload).
+  payload: ProfilePayload | null;
+  // Unpublishing takes the search marker with it.
+  removeDiscovery?: boolean;
+}
+
+export interface ProfileRename {
+  userId: string;
+  oldUsername: string;
+  newUsername: string;
+  // Only the names can change in the same save as the slug.
+  edits: Pick<ProfileEdits, 'givenName' | 'familyName'>;
+  payload: ProfilePayload | null;
+}
+
+// The decoder the caller uses for a profile read from the server; db.ts
+// wraps it so a schema violation is surfaced before it is rethrown.
+export type ProfileDecoder = (username: string, data: unknown, path: string) => Profile;
+
+// The names a save edited: those that differ from what the form showed
+// before the user typed.
+export function changedNames(
+  shown: { givenName: string; familyName: string },
+  chosen: { givenName: string; familyName: string },
+): Pick<ProfileEdits, 'givenName' | 'familyName'> {
+  return {
+    ...(chosen.givenName === shown.givenName ? {} : { givenName: chosen.givenName }),
+    ...(chosen.familyName === shown.familyName ? {} : { familyName: chosen.familyName }),
+  };
+}
+
+export function profileGoneError(username: string): Error {
+  return new Error(`The profile "${username}" no longer exists; reload the page before changing it.`);
+}
+
+// The document fields one save writes. updatedAt is server-pinned: the
+// shared sitemap publishes it as <lastmod>.
+export function profileEditFields(edits: ProfileEdits): DocumentData {
+  return {
+    ...(edits.givenName === undefined ? {} : { givenName: edits.givenName }),
+    ...(edits.familyName === undefined ? {} : { familyName: edits.familyName }),
+    ...(edits.isPublic === undefined ? {} : { public: edits.isPublic }),
+    ...(edits.removeLink === undefined ? {} : { links: arrayRemove(edits.removeLink) }),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+// The rules refuse a get of a missing profile (resource is null), and an
+// update of one is evaluated as a create, which the partial data fails:
+// both read as permission-denied, which /me would report as a taken name.
+// The owner query is allowed and answers "gone" honestly.
+async function ownsProfileOnServer(firestore: ProfileWriteStore, userId: string, username: string): Promise<boolean> {
+  const owned = await getDocsFromServer(firestore.ownerQuery(userId));
+  return owned.docs.some((profileDoc) => profileDoc.id === username);
+}
+
+// A field-level update in both cases, so a profile deleted on another
+// device is never recreated: with fresh stats it writes them too (whole
+// maps and lists, replacing the server's), without them it leaves the
+// server's alone. The rules validate the merged document. The ownership
+// record rides along, so a profile from before the record existed
+// converges on the next stats sync. Works offline: the update is queued,
+// and a refusal is explained once the server answers.
+export async function updateProfile(
+  firestore: ProfileWriteStore,
+  { userId, username, edits, payload, removeDiscovery = false }: ProfileUpdate,
+): Promise<void> {
+  const batch = firestore.batch();
+  batch.update(firestore.document('profiles', username), { ...profileEditFields(edits), ...payload });
+  batch.set(firestore.document('profileOwners', userId), { username });
+  if (removeDiscovery) batch.delete(firestore.document('profileDiscovery', username));
+  await batch.commit().catch(async (error: unknown) => {
+    if (
+      error instanceof FirebaseError && error.code === 'permission-denied'
+      && !(await ownsProfileOnServer(firestore, userId, username))
+    ) {
+      throw profileGoneError(username);
+    }
+    throw error;
+  });
+}
+
+// Changing the username moves the doc (the username IS the doc id): the new
+// doc is created and the old one deleted in one commit, so the profile is
+// never gone or doubled. A taken new username rejects the whole commit
+// (the create evaluates as an update of someone else's doc), which /me
+// reports inline.
+//
+// The new doc needs every field, and the copy this device holds may be
+// behind, so a transaction reads the server's copy of the old doc and its
+// search marker, and the new doc carries all of it over except what this
+// save changes: the slug, the edited names, and the stats when fresh ones
+// came from server-confirmed inputs. That needs the network; offline it
+// fails and says so.
+export async function renameProfile(
+  firestore: ProfileWriteStore,
+  decode: ProfileDecoder,
+  { userId, oldUsername, newUsername, edits, payload }: ProfileRename,
+): Promise<void> {
+  if (!(await ownsProfileOnServer(firestore, userId, oldUsername))) throw profileGoneError(oldUsername);
+  const oldRef = firestore.document('profiles', oldUsername);
+  const oldMarker = firestore.document('profileDiscovery', oldUsername);
+  await firestore.transaction(async (tx) => {
+    const published = await tx.get(oldRef);
+    if (!published.exists()) throw profileGoneError(oldUsername);
+    const discoverable = (await tx.get(oldMarker)).exists();
+    const server = decode(oldUsername, published.data(), published.ref.path);
+    tx.set(firestore.document('profiles', newUsername), {
+      uid: userId,
+      public: server.public,
+      givenName: server.givenName,
+      familyName: server.familyName,
+      links: server.links,
+      stats: server.stats,
+      records: server.records,
+      years: server.years,
+      days: server.days,
+      ...profileEditFields(edits),
+      ...payload,
+    });
+    tx.delete(oldRef);
+    tx.set(firestore.document('profileOwners', userId), { username: newUsername });
+    if (discoverable) {
+      tx.set(firestore.document('profileDiscovery', newUsername), {
+        uid: userId,
+        createdAt: serverTimestamp(),
+      });
+    }
+    // Always clear the old marker: a no-op when it is absent.
+    tx.delete(oldMarker);
+  });
+}

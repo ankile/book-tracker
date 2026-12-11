@@ -29,7 +29,6 @@ import {
   type FirestoreError,
   type QueryDocumentSnapshot,
   type QuerySnapshot,
-  type DocumentReference,
 } from 'firebase/firestore';
 import { derived, type Readable, type Unsubscriber } from 'svelte/store';
 import { FirebaseError } from 'firebase/app';
@@ -88,7 +87,13 @@ import type {
 } from '../interfaces/profile.ts';
 import type { BookUpdate, ReadingSession } from '../interfaces/reading.ts';
 import { resolveProfileView } from '../utils/profileRead.ts';
-import { publishedPayload } from '../utils/stats.ts';
+import {
+  createProfileWriteStore,
+  renameProfile as renameProfileWrite,
+  updateProfile as updateProfileWrite,
+  type ProfileRename,
+  type ProfileUpdate,
+} from './profileWrites.ts';
 import {
   decodeCatalogAuthor,
   decodeBook,
@@ -135,6 +140,7 @@ const db = initializeFirestore(app, {
 });
 reloadOnFirestoreAssertion();
 const readingSessionWriteStore = createReadingSessionWriteStore(db);
+const profileWriteStore = createProfileWriteStore(db);
 
 // Migration-rehearsal hook (MIGRATIONS.md): VITE_EMULATOR=1 npm run dev
 // points the dev client at the local emulators to exercise real client
@@ -319,19 +325,6 @@ interface ProfileFields {
 }
 
 interface ProfileWrite extends ProfileFields, ProfilePayload {}
-
-// An edit of an existing profile. payload is null when the edit must leave
-// the stats on the server as they are (profileEditPayload).
-interface ProfileEditWrite extends ProfileFields {
-  payload: ProfilePayload | null;
-  removeDiscovery?: boolean;
-}
-
-interface RenameProfileWrite extends Omit<ProfileEditWrite, 'username' | 'removeDiscovery'> {
-  oldUsername: string;
-  newUsername: string;
-  isDiscoverable: boolean;
-}
 
 // Sharing is on by default (owner decision 2026-09-01); this document
 // records an opt-out and the reader's time zone. Absent means on, in UTC.
@@ -806,33 +799,10 @@ class Database {
     await batch.commit();
   }
 
-  // With a payload: a full overwrite (the Me page keeps the published doc
-  // in step with live stats whenever it differs, and an edit made from
-  // server-confirmed inputs writes fresh stats). Without one: a field-level
-  // update that leaves the stats, records, years and days on the server
-  // untouched, so an edit made from a cache that may be behind cannot roll
-  // back stats another device published. The rules validate the merged
-  // doc, which keeps the server's stats. An update of a profile deleted
-  // elsewhere fails (not-found) instead of resurrecting it.
-  static async updateProfile({ userId, username, givenName, familyName, links, isPublic, removeDiscovery = false, payload }: ProfileEditWrite): Promise<void> {
-    const profileRef = doc(db, 'profiles', username);
-    const fields = {
-      uid: userId,
-      public: isPublic,
-      givenName,
-      familyName,
-      links,
-      updatedAt: serverTimestamp(),
-    };
-    // The ownership record rides along on every update too, so a profile
-    // from before the record existed converges on the next stats sync
-    // instead of waiting for a rename.
-    const batch = writeBatch(db);
-    if (payload === null) batch.update(profileRef, fields);
-    else batch.set(profileRef, { ...fields, ...payload });
-    batch.set(doc(db, 'profileOwners', userId), { username });
-    if (removeDiscovery) batch.delete(doc(db, 'profileDiscovery', username));
-    await batch.commit();
+  // Only what the user changed, plus fresh stats when the inputs are
+  // server-confirmed (profileWrites.ts).
+  static updateProfile(input: ProfileUpdate): Promise<void> {
+    return updateProfileWrite(profileWriteStore, input);
   }
 
   static async enableProfileDiscovery({ userId, username }: ProfileDiscoveryWrite): Promise<void> {
@@ -864,65 +834,14 @@ class Database {
     });
   }
 
-  // Changing the username means moving the doc (the username IS the doc
-  // id): one batch that creates the new doc and deletes the old, so the
-  // profile is never gone or doubled — offline included. A taken new
-  // username rejects the whole batch (see createProfile), which is why
-  // this, like createProfile, stays out of writeLabels and reports inline.
-  //
-  // The new doc needs stats, so a rename without a payload (inputs not
-  // server-confirmed) cannot leave them alone the way updateProfile does:
-  // it runs as a transaction that copies the stats from the server's copy
-  // of the old doc, never from a cache that may be behind. That needs the
-  // network; offline it fails and says so.
-  static async renameProfile({ userId, oldUsername, newUsername, givenName, familyName, links, isPublic, isDiscoverable, payload }: RenameProfileWrite): Promise<void> {
-    const oldRef = doc(db, 'profiles', oldUsername);
-    const move = (
-      batch: { set(ref: DocumentReference, data: DocumentData): unknown; delete(ref: DocumentReference): unknown },
-      stats: ProfilePayload,
-    ) => {
-      batch.set(doc(db, 'profiles', newUsername), {
-        uid: userId,
-        public: isPublic,
-        givenName,
-        familyName,
-        links,
-        ...stats,
-        updatedAt: serverTimestamp(),
-      });
-      batch.delete(oldRef);
-      batch.set(doc(db, 'profileOwners', userId), { username: newUsername });
-      if (isDiscoverable) {
-        batch.set(doc(db, 'profileDiscovery', newUsername), {
-          uid: userId,
-          createdAt: serverTimestamp(),
-        });
-      }
-      // Always clear the old marker. This is a no-op when it is absent and a
-      // privacy-safe cleanup if local discovery state was stale.
-      batch.delete(doc(db, 'profileDiscovery', oldUsername));
-    };
-    if (payload !== null) {
-      const batch = writeBatch(db);
-      move(batch, payload);
-      await batch.commit();
-      return;
-    }
-    // The rules refuse a get of a missing profile (resource is null), which
-    // the page would report as a taken name. The owner query is allowed and
-    // answers "gone" honestly, so check it first.
-    const owned = await getDocsFromServer(query(collection(db, 'profiles'), where('uid', '==', userId)));
-    if (!owned.docs.some((profileDoc) => profileDoc.id === oldUsername)) {
-      throw new Error(`The profile "${oldUsername}" no longer exists; reload the page before renaming it.`);
-    }
-    await runTransaction(db, async (tx) => {
-      const published = await tx.get(oldRef);
-      if (!published.exists()) {
-        throw new Error(`The profile "${oldUsername}" no longer exists; reload the page before renaming it.`);
-      }
-      const profile = decodeStored(() => decodeProfile(oldUsername, published.data(), published.ref.path));
-      move(tx, publishedPayload(profile));
-    });
+  // A transaction over the server's copy of the old doc and its search
+  // marker (profileWrites.ts).
+  static renameProfile(input: ProfileRename): Promise<void> {
+    return renameProfileWrite(
+      profileWriteStore,
+      (username, data, path) => decodeStored(() => decodeProfile(username, data, path)),
+      input,
+    );
   }
 
   static async deleteProfile({ userId, username }: ProfileDiscoveryWrite): Promise<void> {

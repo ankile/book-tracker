@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
+import { arrayRemove, serverTimestamp } from 'firebase/firestore';
+import { changedNames, profileEditFields, type ProfileEdits } from '../src/lib/firebase/profileWrites.ts';
 
 // The rules suite re-implements the client's profile batches by hand; it
 // cannot notice when db.ts stops sending the batch the rules expect. This
@@ -17,28 +19,34 @@ function find(node: ts.Node, predicate: (n: ts.Node) => boolean, out: ts.Node[] 
   return out;
 }
 
-async function loadDatabase(): Promise<{ source: ts.SourceFile; method: (name: string) => ts.MethodDeclaration }> {
-  const text = await readFile(new URL('../src/lib/firebase/db.ts', import.meta.url), 'utf8');
-  const source = ts.createSourceFile('db.ts', text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
-  const methods = find(source, (n) => ts.isMethodDeclaration(n)) as ts.MethodDeclaration[];
+type Callable = ts.MethodDeclaration | ts.FunctionDeclaration;
+
+async function loadSource(path: string): Promise<{ source: ts.SourceFile; method: (name: string) => Callable }> {
+  const text = await readFile(new URL(`../${path}`, import.meta.url), 'utf8');
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
+  const callables = find(source, (n) => ts.isMethodDeclaration(n) || ts.isFunctionDeclaration(n)) as Callable[];
   return {
     source,
     method: (name) => {
-      const found = methods.filter((m) => m.name.getText(source) === name);
+      const found = callables.filter((m) => m.name?.getText(source) === name);
       assert.equal(found.length, 1, `exactly one method ${name}`);
       return found[0];
     },
   };
 }
 
+const loadDatabase = () => loadSource('src/lib/firebase/db.ts');
+const loadProfileWrites = () => loadSource('src/lib/firebase/profileWrites.ts');
+
 // Calls of the form batch.<verb>(<ref>, ...) inside a method, where <ref>
-// is doc(db, '<collection>', ...) inline or a const bound to such a call
-// in the same method; keyed by collection and verb.
-function batchWrites(source: ts.SourceFile, method: ts.MethodDeclaration): { collection: string; verb: string; args: ts.Expression[] }[] {
+// is doc(db, '<collection>', ...) or firestore.document('<collection>', ...)
+// inline or a const bound to such a call in the same method; keyed by
+// collection and verb.
+function batchWrites(source: ts.SourceFile, method: Callable): { collection: string; verb: string; args: ts.Expression[] }[] {
   const isDocCall = (n: ts.Node): n is ts.CallExpression =>
-    ts.isCallExpression(n) && n.expression.getText(source) === 'doc';
+    ts.isCallExpression(n) && ['doc', 'firestore.document'].includes(n.expression.getText(source));
   const collectionOf = (target: ts.CallExpression): string => {
-    const collection = target.arguments[1];
+    const collection = target.arguments[target.expression.getText(source) === 'doc' ? 1 : 0];
     return ts.isStringLiteral(collection) ? collection.text : collection.getText(source);
   };
   const bound = new Map<string, string>();
@@ -66,14 +74,25 @@ function batchWrites(source: ts.SourceFile, method: ts.MethodDeclaration): { col
 
 test('every profile batch moves the ownership record the rules require', async () => {
   const { source, method } = await loadDatabase();
-  for (const name of ['createProfile', 'updateProfile', 'renameProfile']) {
-    const writes = batchWrites(source, method(name));
+  const edits = await loadProfileWrites();
+  for (const [file, name, profileVerb] of [
+    [{ source, method }, 'createProfile', 'set'],
+    [edits, 'updateProfile', 'update'],
+    [edits, 'renameProfile', 'set'],
+  ] as const) {
+    const writes = batchWrites(file.source, file.method(name));
     const record = writes.filter((w) => w.collection === 'profileOwners' && w.verb === 'set');
     assert.equal(record.length, 1, `${name} sets profileOwners once`);
-    assert.match(record[0].args[1].getText(source), /^\{ username(: \w+)? \}$/, `${name} writes exactly { username }`);
-    assert.ok(writes.some((w) => w.collection === 'profiles' && w.verb === 'set'), `${name} writes the profile in the same batch`);
-    assert.ok(!method(name).getText(source).includes('setDoc('), `${name} uses a batch, never a lone setDoc`);
+    assert.match(record[0].args[1].getText(file.source), /^\{ username(: \w+)? \}$/, `${name} writes exactly { username }`);
+    assert.ok(writes.some((w) => w.collection === 'profiles' && w.verb === profileVerb), `${name} writes the profile in the same batch`);
+    assert.ok(!file.method(name).getText(file.source).includes('setDoc('), `${name} uses a batch, never a lone setDoc`);
   }
+  // An edit of an existing profile never sets it: a set of a profile
+  // deleted on another device would recreate it.
+  assert.deepEqual(
+    batchWrites(edits.source, edits.method('updateProfile')).filter((w) => w.collection === 'profiles').map((w) => w.verb),
+    ['update'],
+  );
   const deletion = batchWrites(source, method('deleteProfile'));
   assert.deepEqual(
     deletion.map((w) => `${w.verb} ${w.collection}`).sort(),
@@ -81,19 +100,27 @@ test('every profile batch moves the ownership record the rules require', async (
   );
   // The rename deletes the old profile and its old marker, and the record
   // names the new username.
-  const rename = batchWrites(source, method('renameProfile'));
+  const rename = batchWrites(edits.source, edits.method('renameProfile'));
   assert.ok(rename.some((w) => w.collection === 'profiles' && w.verb === 'delete'));
   assert.ok(rename.filter((w) => w.collection === 'profileDiscovery' && w.verb === 'delete').length === 1);
   const renameRecord = rename.find((w) => w.collection === 'profileOwners')!;
-  assert.equal(renameRecord.args[1].getText(source), '{ username: newUsername }');
+  assert.equal(renameRecord.args[1].getText(edits.source), '{ username: newUsername }');
 });
 
 test('profile writes server-pin updatedAt', async () => {
   const { source, method } = await loadDatabase();
-  for (const name of ['createProfile', 'updateProfile', 'renameProfile', 'addProfileLink']) {
+  for (const name of ['createProfile', 'addProfileLink']) {
     const text = method(name).getText(source);
     assert.ok(!text.includes('Timestamp.now()'), `${name} must not stamp updatedAt with the device clock`);
     assert.match(text, /updatedAt: serverTimestamp\(\)/, `${name} writes updatedAt: serverTimestamp()`);
+  }
+  // Edits of an existing profile stamp it through profileEditFields (its
+  // value is checked below); the rules suite runs them against the rules.
+  const edits = await loadProfileWrites();
+  for (const name of ['updateProfile', 'renameProfile']) {
+    const text = edits.method(name).getText(edits.source);
+    assert.ok(!text.includes('Timestamp.now()'), `${name} must not stamp updatedAt with the device clock`);
+    assert.match(text, /\.\.\.profileEditFields\(edits\)/, `${name} writes profileEditFields(edits)`);
   }
   // The own-profile listener must tolerate the pending server timestamp.
   const listener = method('getMyProfile').getText(source);
@@ -147,29 +174,32 @@ test('client caps mirror the rules literals for books', async () => {
   assert.match(body, new RegExp(`book\\.isbn\\.size\\(\\) <= ${maxIsbn}\\b`));
 });
 
-// An edit from inputs the server has not confirmed carries no stats
-// (profileEditPayload): updateProfile then updates the profile's own fields
-// and leaves the published stats on the server alone, and a rename copies
-// them from the server's copy of the old doc. The rules suite checks that
-// such an update is accepted and keeps the stats.
-test('an unconfirmed profile edit leaves the server stats alone', async () => {
-  const { source, method } = await loadDatabase();
-  const update = method('updateProfile');
-  const writes = batchWrites(source, update).filter((w) => w.collection === 'profiles');
-  assert.deepEqual(writes.map((w) => w.verb).sort(), ['set', 'update']);
-  const fieldsOf = (expression: ts.Expression) => {
-    assert.ok(ts.isIdentifier(expression), 'the profile write names its data');
-    const declaration = (find(update, (n) => ts.isVariableDeclaration(n)) as ts.VariableDeclaration[])
-      .find((d) => d.name.getText(source) === expression.text);
-    assert.ok(declaration?.initializer && ts.isObjectLiteralExpression(declaration.initializer));
-    return declaration.initializer.properties.map((p) => p.name?.getText(source) ?? p.getText(source));
+// A save writes only what the user changed in it (profileWrites.ts): the
+// rest of the copy this device holds may be behind another device's edits.
+// The rules suite runs the writes these fields go into.
+test('a profile edit writes only the fields it changes', () => {
+  const stamp = serverTimestamp();
+  const fieldsOf = (edits: ProfileEdits) => {
+    const fields = profileEditFields(edits);
+    assert.ok(stamp.isEqual(fields.updatedAt), 'every edit stamps updatedAt with the server time');
+    const { updatedAt, ...rest } = fields;
+    void updatedAt;
+    return rest;
   };
-  const partial = writes.find((w) => w.verb === 'update')!;
-  assert.deepEqual(fieldsOf(partial.args[1]).sort(), ['familyName', 'givenName', 'links', 'public', 'uid', 'updatedAt']);
-  assert.match(update.getText(source), /if \(payload === null\) batch\.update\(profileRef, fields\);\s*else batch\.set\(profileRef, \{ \.\.\.fields, \.\.\.payload \}\);/);
+  assert.deepEqual(fieldsOf({}), {});
+  assert.deepEqual(fieldsOf({ isPublic: false }), { public: false });
+  assert.deepEqual(fieldsOf({ familyName: 'Byron' }), { familyName: 'Byron' });
+  assert.deepEqual(fieldsOf({ givenName: '', familyName: 'Byron' }), { givenName: '', familyName: 'Byron' });
+  const link = { type: 'github' as const, value: 'ada' };
+  const removal = fieldsOf({ removeLink: link });
+  assert.deepEqual(Object.keys(removal), ['links']);
+  assert.ok(arrayRemove(link).isEqual(removal.links), 'a removal takes out that one handle');
+});
 
-  const rename = method('renameProfile').getText(source);
-  assert.match(rename, /if \(payload !== null\) \{\s*const batch = writeBatch\(db\);\s*move\(batch, payload\);\s*await batch\.commit\(\);\s*return;\s*\}/);
-  assert.match(rename, /await runTransaction\(db, async \(tx\) => \{\s*const published = await tx\.get\(oldRef\);/);
-  assert.match(rename, /move\(tx, publishedPayload\(profile\)\);/);
+test('a profile save edits only the names that differ from what the form showed', () => {
+  const shown = { givenName: 'Ada', familyName: 'Lovelace' };
+  assert.deepEqual(changedNames(shown, { givenName: 'Ada', familyName: 'Lovelace' }), {});
+  assert.deepEqual(changedNames(shown, { givenName: 'Ada', familyName: 'Byron' }), { familyName: 'Byron' });
+  assert.deepEqual(changedNames(shown, { givenName: 'Augusta', familyName: 'Lovelace' }), { givenName: 'Augusta' });
+  assert.deepEqual(changedNames(shown, { givenName: '', familyName: '' }), { givenName: '', familyName: '' });
 });

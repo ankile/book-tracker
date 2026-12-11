@@ -11,7 +11,6 @@ import {
   profileEditPayload,
   profileInputsConfirmed,
   profilePayloadEqual,
-  publishedPayload,
   USERNAME_PATTERN,
 } from "../src/lib/utils/stats.ts";
 
@@ -269,18 +268,3 @@ test("an explicit profile edit writes no stats until the inputs are confirmed", 
   assert.equal(built, 1);
 });
 
-test("publishedPayload keeps a profile's stats and nothing else", () => {
-  const published = {
-    ...buildProfilePayload(books.slice(0, 2), [{ day: "2025-06-01", pagesRead: 40, timeRead: 30, sessions: 1 }]),
-    username: "reader",
-    public: true,
-    links: [],
-  };
-  const payload = publishedPayload(published);
-  assert.deepEqual(Object.keys(payload).sort(), ["days", "records", "stats", "years"]);
-  assert.equal(payload.stats, published.stats);
-  assert.equal(payload.records, published.records);
-  assert.equal(payload.years, published.years);
-  assert.equal(payload.days, published.days);
-  assert.equal(profilePayloadEqual(published, payload), true);
-});
