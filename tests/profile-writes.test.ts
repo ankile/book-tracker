@@ -265,6 +265,26 @@ test('a field a save would leave as the snapshot has it follows, stray spaces an
   assert.deepEqual(next.form, { givenName: 'Augusta', familyName: 'King', slug: 'lovelace' });
 });
 
+// The owner types a space to add a word ("Ada " on its way to "Ada King")
+// or a capital in the slug while some other write (a stat sync, a link,
+// visibility) sends a snapshot whose names and slug did not change: the
+// field is left exactly as typed.
+test('a snapshot that changes no field leaves a field mid-edit as typed', () => {
+  const seeded = profileFormOf(profile('ada'), 'ada-l');
+  const typing = { givenName: 'Ada ', familyName: 'Love  lace', slug: 'Ada' };
+  assert.deepEqual(followServerProfile(typing, seeded, profile('ada'), 'ada-l').form, typing);
+});
+
+// A server value a save would not write (stored by hand, or by a client
+// that did not trim): an untouched field still equals it exactly, and
+// follows another device's change.
+test('a field that exactly matches an unnormalised server value follows a change', () => {
+  const stored = { givenName: 'Ada ', familyName: 'Lovelace', username: 'ada' };
+  const seeded = profileFormOf(stored, 'ada-l');
+  const next = followServerProfile(seeded, seeded, { ...stored, givenName: 'Augusta' }, 'ada-l');
+  assert.equal(next.form.givenName, 'Augusta');
+});
+
 // Deleted on this device or another: the snapshot says there is no
 // profile. The form keeps what it shows (a later create uses it), and a
 // profile made after that is followed from the last one this form knew.

@@ -107,20 +107,30 @@ export function changedNames(
   };
 }
 
-// The form's names once a new profile snapshot arrives. A name the user
-// has not edited (one a save would make the previous snapshot's) follows
-// the new one, so the form shows what the server has and a save leaves it
-// alone; a name being edited keeps what the user typed. Compared as a save
-// would write them: a stray space must not keep a stale name that a save
-// would then write over another device's.
+// A form field once a new profile snapshot arrives. It moves only when the
+// server's value changed and the user has not edited the field: it still
+// reads as the previous snapshot had it, exactly or as a save would write
+// it (a stray space must not keep a stale value that a save would then
+// write over another device's). A snapshot that leaves the value as it was
+// (a stat sync, a link or visibility change) moves nothing, so a field
+// mid-edit ("Ada " before the next word) is never rewritten under the
+// user's cursor.
+function followField(form: string, previous: string, latest: string, input: (value: string) => string): string {
+  const untouched = form === previous || input(form) === previous;
+  return latest !== previous && untouched ? latest : form;
+}
+
+// The form's names once a new profile snapshot arrives (followField): the
+// form shows what the server has, and a save leaves it alone; a name being
+// edited keeps what the user typed.
 export function followServerNames(
   form: ProfileNames,
   previous: ProfileNames,
   latest: ProfileNames,
 ): ProfileNames {
   return {
-    givenName: profileNameInput(form.givenName) === previous.givenName ? latest.givenName : form.givenName,
-    familyName: profileNameInput(form.familyName) === previous.familyName ? latest.familyName : form.familyName,
+    givenName: followField(form.givenName, previous.givenName, latest.givenName, profileNameInput),
+    familyName: followField(form.familyName, previous.familyName, latest.familyName, profileNameInput),
   };
 }
 
@@ -166,7 +176,7 @@ export function followServerProfile(
   return {
     form: {
       ...followServerNames(form, previous, latest),
-      slug: profileSlugInput(form.slug) === previous.slug ? latest.slug : form.slug,
+      slug: followField(form.slug, previous.slug, latest.slug, profileSlugInput),
     },
     previous: latest,
   };

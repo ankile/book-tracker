@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { EXPIRY_SLACK_MS, PRIME_ATTEMPTS, RENDERED_EDGE_TTL_MS } from '../release-check.ts';
 
 const readmeUrl = new URL('../README.md', import.meta.url);
 const migrationsUrl = new URL('../MIGRATIONS.md', import.meta.url);
@@ -128,7 +129,20 @@ test('the README documents the current routine release without completed migrati
   assert.match(deployment, /`pages:check`, `pages:deploy` and `pages:activate` use the\s+operator's own wrangler login/);
   assert.match(deployment, /waits until every entry it read\s+has expired, not only the short one, and primes again/);
   assert.match(deployment, /first read\s+hits and whose second read misses \(the entry expired or was evicted, or\s+another edge location answered\) is a short priming too/);
-  assert.match(deployment, /refuses when neither read of a path\s+carries an `Age` header/);
+  assert.match(deployment, /refuses when\s+neither read of a path carries an `Age` header/);
+  // The waits the README promises are the ones the constants make: each
+  // waits out the edge's TTL plus the slack, and a refusal comes after
+  // every attempt but the last has waited.
+  const words = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen'];
+  const waitMinutes = Math.round((RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS) / 60_000);
+  const refusalMinutes = Math.round(((PRIME_ATTEMPTS - 1) * (RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS)) / 60_000);
+  assert.match(
+    deployment,
+    new RegExp(`Each wait lasts up to about ${words[waitMinutes]} minutes \\(the edge's TTL plus\\s+a few seconds\\), so a refusal can take about ${words[refusalMinutes]}\\.`),
+  );
+  assert.match(deployment, new RegExp(`After ${words[PRIME_ATTEMPTS]} short primings\\s+it refuses`));
+  // The wrangler login's remedy, since wrangler's own error asks for a token.
+  assert.match(deployment, /log in instead with `npm exec --package wrangler@4\.127\.1 -- wrangler login`/);
   assert.match(deployment, /refuses a working tree with\s+staged, unstaged or untracked changes/i);
   assert.match(deployment, /carries the live release's bundle files into the upload/i);
   // No purge and no Cloudflare API token: the edge reads through a
@@ -345,8 +359,16 @@ test('the release script guards, checks the Pages artifacts and login, sets App 
   // and an interactive wrangler without a login opens its browser login and
   // waits instead of failing.
   assert.equal(
-    scripts['pages:check'],
-    'npm run test:artifacts && CLOUDFLARE_ACCOUNT_ID=a4fbfab9b7c5684af44072de53f22b88 npm exec --yes --package wrangler@4.127.1 -- wrangler pages project list < /dev/null',
+    scripts['pages:login'],
+    'CLOUDFLARE_ACCOUNT_ID=a4fbfab9b7c5684af44072de53f22b88 npm exec --yes --package wrangler@4.127.1 -- wrangler pages project list < /dev/null',
+  );
+  assert.equal(scripts['pages:check'], 'npm run test:artifacts && npm run pages:login');
+  // Activation, often rerun on its own, checks the login before it primes
+  // for minutes, so a lapsed one cannot stop it at the upload with the
+  // priming deadline running.
+  assert.equal(
+    scripts['pages:activate'],
+    'npm run release:guard && npm run pages:login && node cloudflare/activate.ts && npm run pages:upload',
   );
   // One wrangler version and one account for every Pages step.
   const wranglers = Object.values(scripts).flatMap((script) => [...script.matchAll(/wrangler@[^\s]+/g)].map((match) => match[0]));
@@ -355,7 +377,6 @@ test('the release script guards, checks the Pages artifacts and login, sets App 
   assert.equal(accounts.length, 2);
   assert.equal(new Set(accounts).size, 1);
   // Activation re-uploads the directory pages:deploy assembled; it never reassembles.
-  assert.equal(scripts['pages:activate'], 'npm run release:guard && node cloudflare/activate.ts && npm run pages:upload');
   assert.match(scripts['pages:upload'], /^cd \.pages-dist && .*wrangler@4\.127\.1 -- wrangler pages deploy \. /);
   // `firebase deploy` asks before deploying retry-enabled event triggers
   // and before deleting a function removed from source; --force answers so

@@ -231,10 +231,11 @@ Root package commands:
 | `npm run test:e2e` | Browser tests against local emulators |
 | `npm run test:e2e:browser` | Run Playwright against an already running test environment |
 | `npm run pages:assemble` | Assemble the Cloudflare Pages upload directory (`.pages-dist/`: the build, the live release's bundle files the build lacks, and the worker) |
-| `npm run pages:check` | Check the generated artifacts against a fresh build, then read the Pages project with the pinned wrangler and the operator's login; changes nothing, and runs before anything is deployed in `npm run release` |
+| `npm run pages:check` | Check the generated artifacts against a fresh build, then `pages:login`; changes nothing, and runs before anything is deployed in `npm run release` |
+| `npm run pages:login` | Read the Pages project with the pinned wrangler and the operator's login, with its input closed so a missing login fails at once instead of opening wrangler's browser login; changes nothing |
 | `npm run pages:deploy` | Check the tree, the artifacts and the wrangler login, then assemble and deploy the site to Cloudflare Pages with the pinned wrangler; the worker carries `HEAD`'s staged release key |
 | `npm run pages:upload` | Upload `.pages-dist/` as it stands with the pinned wrangler (a step of `pages:deploy` and `pages:activate`) |
-| `npm run pages:activate` | Require the live edge to still serve `HEAD`'s staged worker, prime staged-key edge cache entries for a profile and the sitemap, then switch the assembled worker to `HEAD`'s final release key and upload it again; run after the backend deploy |
+| `npm run pages:activate` | Check the wrangler login (`pages:login`), so a lapsed one stops it before minutes of priming instead of at the upload, require the live edge to still serve `HEAD`'s staged worker, prime staged-key edge cache entries for a profile and the sitemap, then switch the assembled worker to `HEAD`'s final release key and upload it again; run after the backend deploy |
 | `npm run deploy:firestore` | Check the tree and refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks, then deploy only the Firestore rules and indexes with the pinned Firebase CLI, non-interactively; the release's first deploy |
 | `npm run deploy:backend` | Check the tree and refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks, then deploy the whole backend (functions, rules, indexes) with the pinned Firebase CLI, non-interactively |
 | `npm run release` | Routine release: `release:guard -- --firestore-indexes`, `pages:check`, `release:appcheck`, `deploy:firestore`, `release:indexes`, `pages:deploy`, `deploy:backend`, `pages:activate`, then `release:verify` |
@@ -333,7 +334,10 @@ None is needed: the production time-tracking endpoint is a public URL and a
 code default, changed only in a commit. `release:appcheck`, `deploy:firestore`,
 `deploy:backend`, `release:indexes` and `release:verify` use the operator's own Google Cloud CLI login and
 Firebase CLI login. `pages:check`, `pages:deploy` and `pages:activate` use the
-operator's own wrangler login; no Cloudflare API token is involved.
+operator's own wrangler login; no Cloudflare API token is involved. Without a
+login the check stops with wrangler's request for an API token in the
+environment; log in instead with `npm exec --package wrangler@4.127.1 -- wrangler login`
+and run the step again.
 
 ```bash
 npm run release
@@ -460,9 +464,9 @@ together and its own reads store fresh entries. After three short primings
 it refuses. Each wait lasts up to about five minutes (the edge's TTL plus
 a few seconds), so a refusal can take about ten. A path whose first read
 hits and whose second read misses (the entry expired or was evicted, or
-another edge location answered) is a short priming too. It refuses when neither read of a path
-carries an `Age` header: the edge served neither from its cache, so
-nothing is primed.
+another edge location answered) is a short priming too. It refuses when
+neither read of a path carries an `Age` header: the edge served neither
+from its cache, so nothing is primed.
 
 If `npm run release` stops before `pages:deploy` uploads the site, only the
 Firestore rules and indexes may be new, and the released client works with

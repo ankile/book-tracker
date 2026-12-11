@@ -482,6 +482,7 @@ test('activation primes the sitemap and its first profile through the staged wor
     profilePath: '/profiles/lars',
     primedUntil: T0 + 100 - 1_000 + RENDERED_EDGE_TTL_MS,
     clearedBy: T0 + 400 + RENDERED_EDGE_TTL_MS,
+    unproven: [],
   });
   assert.deepEqual(fetchImpl.requests, [
     `${endpoints.site}/sitemap.xml`,
@@ -544,6 +545,7 @@ test('activation waits out a staged entry that would expire before verification,
     profilePath: '/profiles/lars',
     primedUntil: T0 - 1_000 + RENDERED_EDGE_TTL_MS,
     clearedBy: T0 + RENDERED_EDGE_TTL_MS,
+    unproven: [],
   });
 
   // The boundary: an entry 119 s old lasts the three minutes; one a
@@ -555,14 +557,15 @@ test('activation waits out a staged entry that would expire before verification,
   assert.deepEqual(short.sleeps, [MIN_PRIMED_MS + EXPIRY_SLACK_MS]);
   assert.equal(short.reads, 8);
   assert.deepEqual(short.lines, [
-    'the staged entries primed for /sitemap.xml and /profiles/lars last only 179 s more, under the 180 s verification ' +
-      'needs; waiting 185 s for every entry read to expire and priming again',
+    'the staged entries primed for /sitemap.xml and /profiles/lars last only 179 s more, under the 180 s ' +
+      '`npm run release:verify` needs; waiting 185 s for every entry read to expire and priming again',
   ]);
   assert.deepEqual(short.primed, {
     problems: [],
     profilePath: '/profiles/lars',
     primedUntil: short.clock.at - 1_000 + RENDERED_EDGE_TTL_MS,
     clearedBy: short.clock.at + RENDERED_EDGE_TTL_MS,
+    unproven: [],
   });
 
   // 4m50s old: ten seconds left, then fresh.
@@ -576,7 +579,7 @@ test('activation waits out a staged entry that would expire before verification,
   assert.equal(stuck.sleeps.length, PRIME_ATTEMPTS - 1);
   assert.equal(stuck.reads, 4 * PRIME_ATTEMPTS);
   assert.deepEqual(stuck.primed.problems, [
-    `the staged entries primed for /sitemap.xml and /profiles/lars last only 9 s more after ${PRIME_ATTEMPTS} attempts, ` +
+    `after ${PRIME_ATTEMPTS} attempts the staged entries primed for /sitemap.xml and /profiles/lars last only 9 s more, ` +
       'under the 180 s `npm run release:verify` needs; run `npm run pages:activate && npm run release:verify` again',
   ]);
 
@@ -604,8 +607,10 @@ test('activation primes again when a path\'s first read hits an entry that expir
   const evicted = await primeStagedRelease(liveEdge({ages: [5, null], profileAges: [5, 5]}), STAGED, endpoints.site, () => T0);
   assert.deepEqual(evicted.problems, []);
   assert.ok(evicted.primedUntil <= T0, String(evicted.primedUntil - T0));
+  assert.deepEqual(evicted.unproven, ['/sitemap.xml']);
   const evictedProfile = await primeStagedRelease(liveEdge({profileAges: [5, null]}), STAGED, endpoints.site, () => T0);
   assert.ok(evictedProfile.primedUntil <= T0, String(evictedProfile.primedUntil - T0));
+  assert.deepEqual(evictedProfile.unproven, ['/profiles/lars']);
   // Two misses still refuse: the edge cached nothing.
   assert.match((await primeStagedRelease(liveEdge({ages: [null, null]}), STAGED, endpoints.site, () => T0)).problems.join(), /did not cache/);
 
@@ -613,8 +618,23 @@ test('activation primes again when a path\'s first read hits an entry that expir
   const sleeps: number[] = [];
   const timed = {now: clock.now, sleep: async (ms: number) => { sleeps.push(ms); await clock.sleep(ms); }};
   const fetchImpl = liveEdge({ages: [299, null, null, 0], profileAges: [null, 0, null, 0]});
-  const primed = await primeForActivation(fetchImpl, STAGED, endpoints.site, timed, () => {});
+  const lines: string[] = [];
+  const primed = await primeForActivation(fetchImpl, STAGED, endpoints.site, timed, (line) => lines.push(line));
   assert.deepEqual(primed.problems, []);
+  // It says the entry is unproven, not that it expires in 0 s.
+  assert.deepEqual(lines, [
+    'the second read of /sitemap.xml missed after its first hit, so no staged entry it holds is proven; ' +
+      `waiting ${(RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS) / 1000} s for every entry read to expire and priming again`,
+  ]);
+  // Never proven: the refusal names the path too.
+  const flapping = await primeForActivation(
+    liveEdge({ages: Array(PRIME_ATTEMPTS).fill([0, null]).flat(), profileAges: Array(2 * PRIME_ATTEMPTS).fill(0)}),
+    STAGED, endpoints.site, fakeClock(), () => {},
+  );
+  assert.deepEqual(flapping.problems, [
+    `after ${PRIME_ATTEMPTS} attempts the second read of /sitemap.xml missed after its first hit, so no staged entry it ` +
+      'holds is proven; run `npm run pages:activate && npm run release:verify` again',
+  ]);
   assert.deepEqual(sleeps, [RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS]);
   assert.equal(fetchImpl.requests.length, 8);
   assert.ok(primed.primedUntil - clock.at >= MIN_PRIMED_MS);

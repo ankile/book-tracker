@@ -149,7 +149,7 @@ test('activation switches only HEAD\'s staged worker to the final key, and only 
     assert.equal(activated.ok, true, activated.out);
     assert.match(
       activated.out,
-      /last only 0 s more, under the 180 s verification needs; waiting [56] s for every entry read to expire and priming again/,
+      /last only 0 s more, under the 180 s `npm run release:verify` needs; waiting [56] s for every entry read to expire and priming again/,
     );
     assert.ok(Date.now() - started >= 5_000, String(Date.now() - started));
     assert.match(activated.out, new RegExp(`${head}-staged -> ${head}`));
