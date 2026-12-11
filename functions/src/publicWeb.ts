@@ -130,6 +130,40 @@ export interface PublicWebRequest {
   // Whether the caller advertised gzip; the memo key is the path alone, so
   // both encodings share one entry and one Firestore load.
   acceptsGzip?: boolean;
+  // The release key the caller asked for (requestedRelease()), echoed in
+  // RENDERED_FOR_RELEASE_HEADER. Like gzip, it is not part of the memo key:
+  // it changes no body, only the header that says which edge key the
+  // response was rendered for.
+  release?: string;
+}
+
+// cloudflare/worker.ts appends its release key to every renderer request
+// as ?release=<key> (the visitor's own query is dropped there), so the
+// edge cache keeps one entry per path per release. The renderer echoes the
+// key it was asked for in this header, which the edge caches with the
+// body. `npm run release:verify` requires the edge's copy to carry HEAD's
+// final key: an edge cache that ignored the query string would serve a
+// response rendered for another key, and the check would fail. X-Release,
+// stamped by the worker after the cache lookup, cannot show that.
+export const RELEASE_PARAMETER = "release";
+export const RENDERED_FOR_RELEASE_HEADER = "X-Rendered-For-Release";
+// The worker's keys are a commit hash, optionally "-staged", or the source
+// placeholder "unreleased" (cloudflare/release-key.ts). The run.app origin
+// is directly reachable, so anyone can send any value: only a short
+// lowercase-alphanumeric-and-hyphen key is echoed, which cannot split a
+// header, and anything else (absent, repeated, oversized, other
+// characters) is not echoed at all. The response is otherwise unchanged,
+// and the memo is keyed by path alone, so the parameter cannot add origin
+// work or poison what another key is served.
+const RELEASE_KEY = /^[0-9a-z-]{1,64}$/;
+
+// The echoable release key in a request URL's query string, if any.
+export function requestedRelease(url: string): string | undefined {
+  const separator = url.indexOf("?");
+  if (separator === -1) return undefined;
+  const values = new URLSearchParams(url.slice(separator + 1)).getAll(RELEASE_PARAMETER);
+  if (values.length !== 1 || !RELEASE_KEY.test(values[0])) return undefined;
+  return values[0];
 }
 
 export interface PublicWebResponse {
@@ -205,6 +239,7 @@ const SECURITY_HEADERS: Record<string, string> = {
 export function encodeResponse(request: PublicWebRequest, response: PublicWebResponse): EncodedResponse {
   const headers = {...SECURITY_HEADERS, ...response.headers};
   if (response.gzipped !== undefined) headers["Vary"] = "Accept-Encoding";
+  if (request.release !== undefined) headers[RENDERED_FOR_RELEASE_HEADER] = request.release;
   if (request.method === "HEAD") return {status: response.status, headers, payload: ""};
   if (request.acceptsGzip === true && response.gzipped !== undefined) {
     headers["Content-Encoding"] = "gzip";
@@ -938,22 +973,40 @@ export const publicweb = onRequest(
     concurrency: 16,
     serviceAccount: PUBLICWEB_RUNTIME_SERVICE_ACCOUNT,
   },
-  async (request, response) => {
-    const web = {
-      method: request.method,
-      path: request.path,
-      acceptsGzip: acceptsGzip(request.header("accept-encoding")),
-    };
-    const encoded = encodeResponse(web, await cachedPublicWebResponse(
-      web,
-      firestoreRepository,
-      profileShell(),
-      responseCache,
-    ));
-    response.status(encoded.status);
-    for (const [name, value] of Object.entries(encoded.headers)) {
-      response.set(name, value);
-    }
-    response.send(encoded.payload);
-  },
+  (request, response) => servePublicWeb(request, response),
 );
+
+// The parts of Express's request and response the handler uses, so tests
+// can drive it without a server.
+export interface PublicWebHttpRequest {
+  method: string;
+  path: string;
+  url: string;
+  header(_name: string): string | undefined;
+}
+
+export interface PublicWebHttpResponse {
+  status(_code: number): unknown;
+  set(_name: string, _value: string): unknown;
+  send(_payload: string | Buffer): unknown;
+}
+
+export async function servePublicWeb(request: PublicWebHttpRequest, response: PublicWebHttpResponse): Promise<void> {
+  const web = {
+    method: request.method,
+    path: request.path,
+    acceptsGzip: acceptsGzip(request.header("accept-encoding")),
+    release: requestedRelease(request.url),
+  };
+  const encoded = encodeResponse(web, await cachedPublicWebResponse(
+    web,
+    firestoreRepository,
+    profileShell(),
+    responseCache,
+  ));
+  response.status(encoded.status);
+  for (const [name, value] of Object.entries(encoded.headers)) {
+    response.set(name, value);
+  }
+  response.send(encoded.payload);
+}

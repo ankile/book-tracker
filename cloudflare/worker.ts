@@ -21,6 +21,13 @@ export const RELEASE_PARAMETER = 'release';
 // Stamped on every rendered response so `npm run release:verify` can see
 // which release key the live worker reads through.
 export const RELEASE_HEADER = 'X-Release';
+// Set by the renderer, never here: the release key the renderer was asked
+// for (functions/src/publicWeb.ts). It is cached with the body, so on an
+// edge hit it names the key the cached response was rendered for, which
+// X-Release, stamped after the cache lookup, cannot. `npm run
+// release:verify` requires both to be HEAD's final key; if the edge cache
+// ignored the upstream query string they would differ.
+export const RENDERED_FOR_RELEASE_HEADER = 'X-Rendered-For-Release';
 
 export interface PagesEnv {
   ASSETS: {fetch(request: Request): Promise<Response>};

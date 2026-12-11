@@ -269,6 +269,9 @@ test('the release script guards, sets App Check, deploys both sides, activates t
   // and before deleting a function removed from source; --force answers so
   // an unattended release cannot stop at a prompt.
   assert.equal(scripts['deploy:backend'], 'npm run release:guard && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force');
+  // The functions-only deploy answers the same prompts the same way.
+  const functionsScripts = (JSON.parse(await readFile(functionsPackageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
+  assert.equal(functionsScripts.deploy, 'npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only functions --force');
   assert.equal(scripts['pages:purge'], undefined);
   // Each deploy refuses an uncommitted tree before it builds or uploads anything.
   assert.match(scripts['pages:deploy'], /^npm run release:guard && /);

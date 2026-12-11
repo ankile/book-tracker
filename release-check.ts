@@ -12,14 +12,16 @@
 // through the edge, which shows what visitors get: the edge keeps a
 // rendered response for five minutes, under a key that names the worker's
 // release (cloudflare/release-key.ts). So the live worker must carry this
-// commit's final key (`pages:activate` ran), and the profile it serves must
-// reference this commit's bundle: a render cached before the backend
-// deploy finished would not.
+// commit's final key (`pages:activate` ran), the responses it serves must
+// have been rendered for that key (the renderer's echo, cached with the
+// body: an edge cache that ignored the release query would serve one
+// rendered for another key), and the profile must reference this commit's
+// bundle: a render cached before the backend deploy finished would not.
 //
 // releaseTreeProblems() and threeggleEnvProblems() run before anything is
 // deployed (release-guard.ts): a release ships the committed tree only, and
 // any Functions dotenv file it ships must not misdirect Threeggle.
-import {ORIGIN, RELEASE_HEADER} from './cloudflare/worker.ts';
+import {ORIGIN, RELEASE_HEADER, RENDERED_FOR_RELEASE_HEADER} from './cloudflare/worker.ts';
 
 export const SITE = 'https://book.ankile.com';
 
@@ -76,12 +78,21 @@ export async function verifyRelease(
   }
 
   // What a visitor's direct load gets: the worker's edge-cached copy, read
-  // through the live worker's release key.
+  // through the live worker's release key, and rendered for that key.
   const releaseProblem = (response: Response, path: string): string[] => {
     const served = response.headers.get(RELEASE_HEADER);
-    return served === release ? [] : [
-      `the edge serves ${path} through worker release ${served ?? '(none)'}, not HEAD's ${release} — ` +
-        (served === `${release}-staged` ? 'the release stopped before `npm run pages:activate`' : 'the site was not deployed from this commit'),
+    if (served !== release) {
+      return [
+        `the edge serves ${path} through worker release ${served ?? '(none)'}, not HEAD's ${release} — ` +
+          (served === `${release}-staged` ? 'the release stopped before `npm run pages:activate`' : 'the site was not deployed from this commit'),
+      ];
+    }
+    const renderedFor = response.headers.get(RENDERED_FOR_RELEASE_HEADER);
+    return renderedFor === release ? [] : [
+      `the edge serves ${path} rendered for release ${renderedFor ?? '(none)'}, not HEAD's ${release} — ` +
+        (renderedFor === null
+          ? 'the renderer does not echo the release it was asked for; the backend was not deployed from this commit'
+          : 'the edge cache key ignores the upstream query string, so per-release cache keys do not isolate releases'),
     ];
   };
   const edge = await fetchImpl(`${endpoints.site}${profilePath}`);
