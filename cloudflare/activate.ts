@@ -10,8 +10,9 @@
 // the live edge must still serve this release's staged worker: another
 // release shipped since `pages:deploy` would otherwise be replaced by this
 // one's worker. The same reads, two per path, prime staged-key entries in
-// the edge cache (primeForActivation in release-check.ts, which waits out
-// and primes again an entry another reader cached minutes earlier), and
+// the edge cache (primeForActivation in release-check.ts: when an entry
+// another reader cached minutes earlier would expire too soon, it waits
+// until every entry it read has expired and primes again), and
 // the time they last until is written to .release-priming.json for `npm
 // run release:verify`, which proves the edge cache keeps releases apart
 // only while those entries live. The file sits outside .pages-dist/, which

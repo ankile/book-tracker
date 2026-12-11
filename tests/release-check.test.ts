@@ -475,7 +475,14 @@ test('activation primes the sitemap and its first profile through the staged wor
   // The sitemap's miss, sent at T0, stored its entry after T0; its hit,
   // sent 100 ms later with Age 0, may have found one stored up to a
   // second earlier (Age truncates): the earliest counts.
-  assert.deepEqual(primed, {problems: [], profilePath: '/profiles/lars', primedUntil: T0 + 100 - 1_000 + RENDERED_EDGE_TTL_MS});
+  // Every entry read is gone at the latest when the profile's hit, which
+  // arrived at T0 + 400 with Age 0, expires.
+  assert.deepEqual(primed, {
+    problems: [],
+    profilePath: '/profiles/lars',
+    primedUntil: T0 + 100 - 1_000 + RENDERED_EDGE_TTL_MS,
+    clearedBy: T0 + 400 + RENDERED_EDGE_TTL_MS,
+  });
   assert.deepEqual(fetchImpl.requests, [
     `${endpoints.site}/sitemap.xml`,
     `${endpoints.site}/sitemap.xml`,
@@ -485,6 +492,9 @@ test('activation primes the sitemap and its first profile through the staged wor
   // An entry already cached (Age) expires sooner: the earliest counts.
   const aged = await primeStagedRelease(liveEdge({ages: [0, 40]}), STAGED, endpoints.site, () => T0);
   assert.equal(aged.primedUntil, T0 + RENDERED_EDGE_TTL_MS - 41_000);
+  // The latest any of them can still be cached: the freshest entry read.
+  assert.equal(aged.clearedBy, T0 + RENDERED_EDGE_TTL_MS);
+  assert.equal((await primeStagedRelease(liveEdge({ages: [40, 40]}), STAGED, endpoints.site, () => T0)).clearedBy, T0 + RENDERED_EDGE_TTL_MS - 40_000);
   await assert.rejects(primeStagedRelease(liveEdge({ages: [-1]}), STAGED, endpoints.site, () => T0), /answered Age -1/);
   await assert.rejects(primeStagedRelease(liveEdge({ages: [null, 1.5]}), STAGED, endpoints.site, () => T0), /answered Age 1\.5/);
 });
@@ -527,25 +537,35 @@ test('activation waits out a staged entry that would expire before verification,
   // Fresh entries: no wait.
   const fresh = await run([null, 0]);
   assert.deepEqual(fresh.sleeps, []);
-  assert.deepEqual(fresh.primed, {problems: [], profilePath: '/profiles/lars', primedUntil: T0 - 1_000 + RENDERED_EDGE_TTL_MS});
+  assert.deepEqual(fresh.primed, {
+    problems: [],
+    profilePath: '/profiles/lars',
+    primedUntil: T0 - 1_000 + RENDERED_EDGE_TTL_MS,
+    clearedBy: T0 + RENDERED_EDGE_TTL_MS,
+  });
 
   // The boundary: an entry 119 s old lasts the three minutes; one a
   // second older does not.
   assert.equal(RENDERED_EDGE_TTL_MS - 120_000, MIN_PRIMED_MS);
   assert.deepEqual((await run([119, 119])).sleeps, []);
   const short = await run([120, 120, null, 0]);
-  assert.deepEqual(short.sleeps, [MIN_PRIMED_MS - 1_000 + EXPIRY_SLACK_MS]);
+  // It waits until every entry read is gone: at most 120 s old, so 180 s.
+  assert.deepEqual(short.sleeps, [MIN_PRIMED_MS + EXPIRY_SLACK_MS]);
   assert.equal(short.reads, 8);
-  assert.match(short.lines.join('\n'), /expire in 179 s, under the 180 s verification needs; waiting 184 s and priming again/);
+  assert.deepEqual(short.lines, [
+    'the staged entries primed for /sitemap.xml and /profiles/lars last only 179 s more, under the 180 s verification ' +
+      'needs; waiting 185 s for every entry read to expire and priming again',
+  ]);
   assert.deepEqual(short.primed, {
     problems: [],
     profilePath: '/profiles/lars',
     primedUntil: short.clock.at - 1_000 + RENDERED_EDGE_TTL_MS,
+    clearedBy: short.clock.at + RENDERED_EDGE_TTL_MS,
   });
 
   // 4m50s old: ten seconds left, then fresh.
   const stale = await run([290, 290, null, 0]);
-  assert.deepEqual(stale.sleeps, [9_000 + EXPIRY_SLACK_MS]);
+  assert.deepEqual(stale.sleeps, [10_000 + EXPIRY_SLACK_MS]);
   assert.deepEqual(stale.primed.problems, []);
   assert.ok(stale.primed.primedUntil - stale.clock.at >= MIN_PRIMED_MS);
 
@@ -563,6 +583,97 @@ test('activation waits out a staged entry that would expire before verification,
   const refused = await primeForActivation(liveEdge({release: RELEASE}), STAGED, endpoints.site, clock, () => {});
   assert.match(refused.problems.join(), /this release is already active/);
   assert.equal(clock.at, T0);
+});
+
+// A first read that hits an entry in its last moment, and a second that
+// finds it gone: the edge caches the path, but nothing it holds now is
+// proven to last. A short priming, not a refusal: activation primes again.
+test('activation primes again when a path\'s first read hits an entry that expires before its second', async () => {
+  const at = {at: T0};
+  const short = await primeStagedRelease(liveEdge({ages: [299, null], profileAges: [5, 5]}, at), STAGED, endpoints.site, () => at.at);
+  assert.deepEqual(short.problems, []);
+  assert.ok(short.primedUntil <= T0 + 100, String(short.primedUntil - T0));
+  // The sitemap's second read, a miss that arrived at T0 + 200, stored the
+  // entry that lasts longest of those read: one stored no later than then.
+  assert.equal(short.clearedBy, T0 + 200 + RENDERED_EDGE_TTL_MS);
+  // Two misses still refuse: the edge cached nothing.
+  assert.match((await primeStagedRelease(liveEdge({ages: [null, null]}), STAGED, endpoints.site, () => T0)).problems.join(), /did not cache/);
+
+  const clock = fakeClock();
+  const sleeps: number[] = [];
+  const timed = {now: clock.now, sleep: async (ms: number) => { sleeps.push(ms); await clock.sleep(ms); }};
+  const fetchImpl = liveEdge({ages: [299, null, null, 0], profileAges: [null, 0, null, 0]});
+  const primed = await primeForActivation(fetchImpl, STAGED, endpoints.site, timed, () => {});
+  assert.deepEqual(primed.problems, []);
+  assert.deepEqual(sleeps, [RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS]);
+  assert.equal(fetchImpl.requests.length, 8);
+  assert.ok(primed.primedUntil - clock.at >= MIN_PRIMED_MS);
+});
+
+// An edge cache with the worker's TTL, holding a staged-key entry for the
+// sitemap and the profile that other readers stored the given seconds ago
+// (null: none). A read takes 50 ms each way; a miss asks the renderer
+// (200 ms) and stores its answer.
+function cachingEdge(ages: {sitemap: number | null; profile: number | null}) {
+  const clock = fakeClock();
+  const stored = new Map<string, number>();
+  if (ages.sitemap !== null) stored.set('/sitemap.xml', clock.at - ages.sitemap * 1000);
+  if (ages.profile !== null) stored.set('/profiles/lars', clock.at - ages.profile * 1000);
+  const cached = (path: string) => {
+    const at = stored.get(path);
+    return at !== undefined && clock.at - at < RENDERED_EDGE_TTL_MS ? at : null;
+  };
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const path = String(input).slice(endpoints.site.length);
+    clock.at += 50;
+    const headers: Record<string, string> = {[RELEASE_HEADER]: STAGED, [RENDERED_FOR_RELEASE_HEADER]: STAGED};
+    const at = cached(path);
+    if (at === null) {
+      clock.at += 200;
+      stored.set(path, clock.at);
+    } else {
+      headers.age = String(Math.floor((clock.at - at) / 1000));
+    }
+    clock.at += 50;
+    return new Response(path === '/sitemap.xml' ? SITEMAP : shellFor('B2'), {headers});
+  }) as typeof fetch;
+  // When the entry now cached for path leaves the edge (null: none cached).
+  const expiry = (path: string) => {
+    const at = cached(path);
+    return at === null ? null : at + RENDERED_EDGE_TTL_MS;
+  };
+  return {clock, fetchImpl, expiry};
+}
+
+// Whatever other readers left in the edge cache, activation ends with
+// both entries lasting the three minutes, within one wait. Waiting out
+// only the entry that expires first is not enough: the other path's entry
+// is then the short one, and the two alternate until activation refuses.
+test('activation primes both paths fresh whatever ages other readers left them at', async () => {
+  const ages = [null, ...Array.from({length: 100}, (_, i) => i * 3), 119, 120, 121, 179, 180, 181, 185, 186, 299, 299.9];
+  const refused: string[] = [];
+  let longest = 0;
+  for (const sitemap of ages) {
+    for (const profile of ages) {
+      const edge = cachingEdge({sitemap, profile});
+      const primed = await primeForActivation(edge.fetchImpl, STAGED, endpoints.site, edge.clock, () => {});
+      const state = `sitemap ${sitemap ?? 'uncached'}, profile ${profile ?? 'uncached'}`;
+      if (primed.problems.length > 0) {
+        refused.push(state);
+        continue;
+      }
+      longest = Math.max(longest, edge.clock.at - T0);
+      // The recorded deadline is sound: neither entry leaves before it, and
+      // it leaves verification its three minutes.
+      for (const path of ['/sitemap.xml', '/profiles/lars']) {
+        const expiry = edge.expiry(path);
+        assert.ok(expiry !== null && expiry >= primed.primedUntil, `${state}: ${path} expires before primedUntil`);
+      }
+      assert.ok(primed.primedUntil - edge.clock.at >= MIN_PRIMED_MS, state);
+    }
+  }
+  assert.deepEqual(refused.slice(0, 5), [], `${refused.length} starting states refused`);
+  assert.ok(longest <= RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS + 2_000, `longest activation ${longest} ms`);
 });
 
 test('activation refuses unless the live edge is this release\'s staged deploy', async () => {

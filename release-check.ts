@@ -94,21 +94,33 @@ export interface Priming {
 // since `pages:deploy`), and its responses must be rendered for that
 // staged key. Reads the sitemap and its first profile twice each through
 // the edge, so each has a staged-key entry in the edge cache. Returns the
-// problems (none: primed) and the profile and deadline to record.
+// problems (none: primed), the profile, the deadline to record
+// (primedUntil, the earliest any entry the reads proved can expire) and
+// the latest any entry the reads met can still be cached (clearedBy).
+export interface StagedPriming {
+  problems: string[];
+  profilePath: string | null;
+  primedUntil: number;
+  clearedBy: number;
+}
+
 export async function primeStagedRelease(
   fetchImpl: typeof fetch,
   staged: string,
   site: string = SITE,
   now: () => number = REAL_CLOCK.now,
-): Promise<{problems: string[]; profilePath: string | null; primedUntil: number}> {
+): Promise<StagedPriming> {
   const problems: string[] = [];
   let primedUntil = Infinity;
+  let clearedBy = -Infinity;
   const prime = async (path: string): Promise<string | null> => {
     let body: string | null = null;
+    let firstHit = false;
     for (let read = 0; read < 2; read++) {
       const sentAt = now();
       const response = await fetchImpl(`${site}${path}`);
       const text = await response.text();
+      const receivedAt = now();
       if (response.status !== 200) {
         problems.push(`the live edge answered ${response.status} for ${path}`);
         return null;
@@ -140,21 +152,30 @@ export async function primeStagedRelease(
       // there is nothing primed for verification to collide with.
       const ageHeader = response.headers.get('age');
       if (ageHeader === null) {
-        if (read === 1) {
+        if (read === 1 && !firstHit) {
           problems.push(
             `the edge did not cache ${path}: its second read through ${staged} carried no Age header, so it was ` +
               'not served from the edge cache and nothing is primed for `npm run release:verify` to prove against',
           );
           return null;
         }
-        // A miss: the renderer's response was stored after the read was sent.
+        // A miss: the renderer's response was stored after the read was
+        // sent, and no later than it arrived.
         primedUntil = Math.min(primedUntil, sentAt + RENDERED_EDGE_TTL_MS);
+        clearedBy = Math.max(clearedBy, receivedAt + RENDERED_EDGE_TTL_MS);
+        // After a first read that hit: that entry expired before this read,
+        // so the edge does cache the path, but no entry it holds now is
+        // proven. The hit's bound below already lies before this read, so
+        // the priming is short and activation primes again.
       } else {
         // A hit: the entry was stored no earlier than Age before the read
-        // was sent, plus the second Age truncates.
+        // was sent, plus the second Age truncates, and no later than Age
+        // before the answer arrived.
         const age = Number(ageHeader);
         if (ageHeader.trim() === '' || !Number.isInteger(age) || age < 0) throw new Error(`${path} answered Age ${ageHeader}`);
         primedUntil = Math.min(primedUntil, sentAt - (age + 1) * 1000 + RENDERED_EDGE_TTL_MS);
+        clearedBy = Math.max(clearedBy, receivedAt - age * 1000 + RENDERED_EDGE_TTL_MS);
+        if (read === 0) firstHit = true;
       }
       body ??= text;
     }
@@ -162,13 +183,13 @@ export async function primeStagedRelease(
   };
 
   const sitemap = await prime('/sitemap.xml');
-  if (sitemap === null) return {problems, profilePath: null, primedUntil};
+  if (sitemap === null) return {problems, profilePath: null, primedUntil, clearedBy};
   const [profilePath] = sitemapProfilePaths(sitemap);
   if (profilePath === undefined) {
-    return {problems: ['the live edge\'s sitemap lists no public profile to prime'], profilePath: null, primedUntil};
+    return {problems: ['the live edge\'s sitemap lists no public profile to prime'], profilePath: null, primedUntil, clearedBy};
   }
   await prime(profilePath);
-  return {problems, profilePath, primedUntil};
+  return {problems, profilePath, primedUntil, clearedBy};
 }
 
 // How long the primed entries must still last when `pages:activate` hands
@@ -177,25 +198,27 @@ export async function primeStagedRelease(
 export const MIN_PRIMED_MS = 3 * 60_000;
 // How many times activation primes before it gives up on fresh entries.
 export const PRIME_ATTEMPTS = 3;
-// How long past an entry's computed expiry activation waits before it
-// primes again: the bound counts from when the read was sent, and the edge
-// stored the entry a little later.
+// How long past the entries' computed expiry activation waits before it
+// primes again: the bound is a calculation, and the edge's eviction is not
+// to the millisecond.
 export const EXPIRY_SLACK_MS = 5_000;
 
 // `pages:activate`'s priming: primeStagedRelease, until the entries it
 // primed last at least MIN_PRIMED_MS. A staged-key entry another reader (a
 // crawler fetching the sitemap, a visitor) stored minutes earlier is what
 // the priming reads hit, and it may expire seconds after activation, before
-// `release:verify` reads the edge. Activation then waits that entry out and
-// primes again, so the next read stores a fresh one; it refuses after
-// PRIME_ATTEMPTS short primings.
+// `release:verify` reads the edge. Activation then waits until every entry
+// it read has expired, not only the short one: the other path's entry,
+// stored by this priming or by another reader, would otherwise be the
+// short one on the next attempt. Both paths then miss together and store
+// fresh entries. It refuses after PRIME_ATTEMPTS short primings.
 export async function primeForActivation(
   fetchImpl: typeof fetch,
   staged: string,
   site: string = SITE,
   clock: ReleaseClock = REAL_CLOCK,
   log: (line: string) => void = console.log,
-): Promise<{problems: string[]; profilePath: string | null; primedUntil: number}> {
+): Promise<StagedPriming> {
   for (let attempt = 1; ; attempt++) {
     const primed = await primeStagedRelease(fetchImpl, staged, site, () => clock.now());
     if (primed.problems.length > 0) return primed;
@@ -212,10 +235,11 @@ export async function primeForActivation(
         ],
       };
     }
-    const wait = Math.max(0, left) + EXPIRY_SLACK_MS;
+    const wait = Math.max(0, primed.clearedBy - clock.now()) + EXPIRY_SLACK_MS;
     log(
-      `the staged entries primed earlier by another reader expire in ${leftText}, under the ` +
-        `${MIN_PRIMED_MS / 1000} s verification needs; waiting ${Math.ceil(wait / 1000)} s and priming again`,
+      `the staged entries primed for /sitemap.xml and ${primed.profilePath} last only ${leftText} more, under the ` +
+        `${MIN_PRIMED_MS / 1000} s verification needs; waiting ${Math.ceil(wait / 1000)} s for every entry read to expire ` +
+        'and priming again',
     );
     await clock.sleep(wait);
   }
