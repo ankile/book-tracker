@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 
-import {RELEASE_HEADER} from '../cloudflare/worker.ts';
+import {RELEASE_HEADER, RENDERED_FOR_RELEASE_HEADER} from '../cloudflare/worker.ts';
 import {
   immutableAssetPaths,
   releaseTreeProblems,
@@ -42,6 +42,10 @@ function fakeFetch(parts: {
   // The X-Release the live worker stamps on the profile and the sitemap.
   edgeRelease?: string | null;
   sitemapRelease?: string | null;
+  // The X-Rendered-For-Release the renderer echoed into the edge's cached
+  // profile and sitemap; defaults to HEAD's final key.
+  edgeRenderedFor?: string | null;
+  sitemapRenderedFor?: string | null;
   siteIndex: string;
   siteAssets: string[];
 }): typeof fetch & {requests: string[]} {
@@ -49,18 +53,23 @@ function fakeFetch(parts: {
   const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     requests.push(`${init?.method ?? 'GET'} ${url}`);
-    const reply = (r: Reply, release: string | null = null) => new Response(r.body, {
+    const reply = (r: Reply, release: string | null = null, renderedFor: string | null = null) => new Response(r.body, {
       status: r.status,
-      headers: {'content-type': r.type, ...(release === null ? {} : {[RELEASE_HEADER]: release})},
+      headers: {
+        'content-type': r.type,
+        ...(release === null ? {} : {[RELEASE_HEADER]: release}),
+        ...(renderedFor === null ? {} : {[RENDERED_FOR_RELEASE_HEADER]: renderedFor}),
+      },
     });
+    const given = (value: string | null | undefined) => value === undefined ? RELEASE : value;
     const sitemap = parts.sitemap ?? {status: 200, type: 'application/xml', body: SITEMAP};
     if (url === `${endpoints.origin}/sitemap.xml`) return reply(sitemap);
     if (url === `${endpoints.origin}/profiles/lars`) return reply(parts.rendered);
     if (url === `${endpoints.site}/profiles/lars`) {
-      return reply(parts.edge ?? parts.rendered, parts.edgeRelease === undefined ? RELEASE : parts.edgeRelease);
+      return reply(parts.edge ?? parts.rendered, given(parts.edgeRelease), given(parts.edgeRenderedFor));
     }
     if (url === `${endpoints.site}/sitemap.xml`) {
-      return reply(sitemap, parts.sitemapRelease === undefined ? RELEASE : parts.sitemapRelease);
+      return reply(sitemap, given(parts.sitemapRelease), given(parts.sitemapRenderedFor));
     }
     if (url.startsWith(`${endpoints.site}/`)) {
       const path = url.slice(endpoints.site.length);
@@ -204,6 +213,45 @@ test('the edge must read the profile and the sitemap through HEAD\'s final relea
   const none = await verifyRelease(fakeFetch({...parts, sitemapRelease: null}), head, RELEASE, endpoints);
   assert.equal(none.length, 1, none.join('\n'));
   assert.match(none[0], /the edge serves \/sitemap\.xml through worker release \(none\)/);
+});
+
+// X-Release is stamped by the worker after the cache lookup; the
+// renderer's echo is cached with the body, so only it shows which key the
+// edge actually stored a response under.
+test('the edge must serve a profile and a sitemap rendered for HEAD\'s final release key', async () => {
+  const head = shellFor('B2');
+  const parts = {
+    rendered: {status: 200, type: 'text/html', body: head},
+    siteIndex: head,
+    siteAssets: immutableAssetPaths(head),
+  };
+  // An edge cache that ignores the upstream query: the live worker reads
+  // through the final key but gets the render cached during the staged
+  // phase (same shell: only the echo tells them apart).
+  const ignored = await verifyRelease(
+    fakeFetch({...parts, edgeRenderedFor: `${RELEASE}-staged`, sitemapRenderedFor: `${RELEASE}-staged`}),
+    head,
+    RELEASE,
+    endpoints,
+  );
+  assert.equal(ignored.length, 2, ignored.join('\n'));
+  assert.equal(
+    ignored[0],
+    `the edge serves /profiles/lars rendered for release ${RELEASE}-staged, not HEAD's ${RELEASE} — ` +
+      'the edge cache key ignores the upstream query string, so per-release cache keys do not isolate releases',
+  );
+  assert.match(ignored[1], new RegExp(`^the edge serves /sitemap\\.xml rendered for release ${RELEASE}-staged, not HEAD's`));
+  // The sitemap is checked on its own.
+  const sitemapOnly = await verifyRelease(fakeFetch({...parts, sitemapRenderedFor: 'b'.repeat(40)}), head, RELEASE, endpoints);
+  assert.equal(sitemapOnly.length, 1, sitemapOnly.join('\n'));
+  assert.match(sitemapOnly[0], /^the edge serves \/sitemap\.xml rendered for release b{40}, not HEAD's/);
+  // A renderer that does not echo (deployed from before the echo, or not
+  // from this commit) cannot prove anything and fails.
+  const silent = await verifyRelease(fakeFetch({...parts, edgeRenderedFor: null}), head, RELEASE, endpoints);
+  assert.deepEqual(silent, [
+    `the edge serves /profiles/lars rendered for release (none), not HEAD's ${RELEASE} — ` +
+      'the renderer does not echo the release it was asked for; the backend was not deployed from this commit',
+  ]);
 });
 
 test('a release ships only a clean tree: staged, unstaged and untracked changes all refuse', () => {

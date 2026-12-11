@@ -23,5 +23,5 @@ if (problems.length > 0) {
 }
 console.log(
   'release verified: the renderer, the edge, the site and HEAD reference the same bundle, ' +
-    `the edge reads through release ${release}, and the time-tracking queue's ack deadline covers its timeout`,
+    `the edge reads through and was rendered for release ${release}, and the time-tracking queue's ack deadline covers its timeout`,
 );

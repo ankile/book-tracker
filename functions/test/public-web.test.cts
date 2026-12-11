@@ -25,7 +25,11 @@ const {
   cachedPublicWebResponse,
   createTtlCache,
   logCacheEvent,
+  RELEASE_PARAMETER,
+  RENDERED_FOR_RELEASE_HEADER,
+  requestedRelease,
   resolvePublicWebRequest,
+  servePublicWeb,
 }: typeof import("../src/publicWeb") = require("../lib/publicWeb");
 
 const {logger}: typeof import("firebase-functions") = require("firebase-functions");
@@ -827,6 +831,112 @@ test("memoised responses carry a gzip copy that is served only to callers who ac
   );
   assert.equal(missing.gzipped, undefined);
   assert.equal(encodeResponse({method: "GET", path: "/profiles/nobody.json", acceptsGzip: true}, missing).headers["Vary"], undefined);
+});
+
+// cloudflare/worker.ts sends ?release=<key>; the echo is what lets
+// `npm run release:verify` see which key an edge-cached response was
+// rendered for (release-check.ts).
+const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+
+test("the release echo takes exactly one short lowercase key from the query and nothing else", () => {
+  assert.equal(RELEASE_PARAMETER, "release");
+  assert.equal(RENDERED_FOR_RELEASE_HEADER, "X-Rendered-For-Release");
+  // Every key the worker sends: final, staged, and the source placeholder.
+  assert.equal(requestedRelease(`/profiles/ada-lovelace?release=${COMMIT}`), COMMIT);
+  assert.equal(requestedRelease(`/sitemap.xml?release=${COMMIT}-staged`), `${COMMIT}-staged`);
+  assert.equal(requestedRelease("/profiles/ada-lovelace.json?release=unreleased"), "unreleased");
+  assert.equal(requestedRelease(`/profiles/ada-lovelace?other=1&release=${"a".repeat(64)}`), "a".repeat(64));
+  for (const url of [
+    "/profiles/ada-lovelace",
+    "/profiles/ada-lovelace?",
+    "/profiles/ada-lovelace?other=1",
+    "/profiles/ada-lovelace?release=",
+    "/profiles/ada-lovelace?release",
+    `/profiles/ada-lovelace?release=${COMMIT}&release=${COMMIT}`,
+    `/profiles/ada-lovelace?release=${COMMIT}&release=other`,
+    `/profiles/ada-lovelace?release=${"a".repeat(65)}`,
+    `/profiles/ada-lovelace?release=${COMMIT.toUpperCase()}`,
+    "/profiles/ada-lovelace?release=a%0D%0ASet-Cookie:%20x=1",
+    "/profiles/ada-lovelace?release=a%0Ab",
+    "/profiles/ada-lovelace?release=a+b",
+    "/profiles/ada-lovelace?release=a%20b",
+    "/profiles/ada-lovelace?release=a/b",
+    "/profiles/ada-lovelace?release=a_b",
+    "/profiles/ada-lovelace?release=a.b",
+    "/profiles/ada-lovelace?release=%C3%A6",
+    "/profiles/ada-lovelace?Release=abc",
+  ]) {
+    assert.equal(requestedRelease(url), undefined, url);
+  }
+});
+
+test("every response shape echoes the requested release and is otherwise unchanged", async () => {
+  const cache = createTtlCache<PublicWebResponse>({
+    ttlMs: 60_000, staleTtlMs: 300_000, maxEntries: 10, maxTransientEntries: 10,
+    maxMissesPerWindow: 10, windowMs: 60_000, retain: (r) => r.status === 200,
+  });
+  let reads = 0;
+  const base = repository({profiles: {"ada-lovelace": storedProfile()}, discoveries: {"ada-lovelace": marker}});
+  const repo: PublicWebRepository = {
+    ...base,
+    getProfile: async (username: string) => {
+      reads += 1;
+      return base.getProfile(username);
+    },
+  };
+  for (const path of ["/profiles/ada-lovelace", "/profiles/ada-lovelace.json", "/profiles/nobody", "/sitemap.xml"]) {
+    for (const method of ["GET", "HEAD", "POST"]) {
+      const unkeyed = {method, path, acceptsGzip: true};
+      const keyed = {...unkeyed, release: `${COMMIT}-staged`};
+      const response = await cachedPublicWebResponse(keyed, repo, shell, cache);
+      const plain = encodeResponse(unkeyed, response);
+      const echoed = encodeResponse(keyed, response);
+      assert.equal(plain.headers[RENDERED_FOR_RELEASE_HEADER], undefined, `${method} ${path}`);
+      assert.equal(echoed.headers[RENDERED_FOR_RELEASE_HEADER], `${COMMIT}-staged`, `${method} ${path}`);
+      const {[RENDERED_FOR_RELEASE_HEADER]: _echo, ...rest} = echoed.headers;
+      assert.deepEqual(rest, plain.headers, `${method} ${path}`);
+      assert.equal(echoed.status, plain.status);
+      assert.deepEqual(echoed.payload, plain.payload);
+    }
+  }
+  // The memo is keyed by path alone: another key is the same response and
+  // costs no further read.
+  const readsBefore = reads;
+  const other = await cachedPublicWebResponse(
+    {method: "GET", path: "/profiles/ada-lovelace", release: COMMIT}, repo, shell, cache,
+  );
+  assert.equal(reads, readsBefore);
+  assert.equal(encodeResponse({method: "GET", path: "/profiles/ada-lovelace", release: COMMIT}, other)
+    .headers[RENDERED_FOR_RELEASE_HEADER], COMMIT);
+});
+
+// The deployed handler's body, end to end, on a route that reads nothing.
+async function serve(url: string): Promise<{status: number; headers: Record<string, string>; body: string}> {
+  const headers: Record<string, string> = {};
+  const sent = {status: 0, headers, body: ""};
+  await servePublicWeb(
+    {method: "GET", url, path: url.split("?")[0], header: () => undefined},
+    {
+      status: (code) => { sent.status = code; },
+      set: (name, value) => { headers[name] = value; },
+      send: (payload) => { sent.body = payload.toString(); },
+    },
+  );
+  return sent;
+}
+
+test("the handler echoes the worker's release from the request URL, and only a valid one", async () => {
+  const keyed = await serve(`/not-a-profile?release=${COMMIT}`);
+  assert.equal(keyed.status, 404);
+  assert.equal(keyed.headers[RENDERED_FOR_RELEASE_HEADER], COMMIT);
+  assert.equal(keyed.headers["Cache-Control"], "public, max-age=60, s-maxage=300");
+  const plain = await serve("/not-a-profile");
+  assert.equal(plain.headers[RENDERED_FOR_RELEASE_HEADER], undefined);
+  assert.deepEqual({...keyed.headers, [RENDERED_FOR_RELEASE_HEADER]: undefined}, {...plain.headers, [RENDERED_FOR_RELEASE_HEADER]: undefined});
+  assert.equal(keyed.body, plain.body);
+  const injected = await serve("/not-a-profile?release=a%0D%0ASet-Cookie:%20x=1");
+  assert.equal(injected.headers[RENDERED_FOR_RELEASE_HEADER], undefined);
+  assert.equal(injected.headers["Set-Cookie"], undefined);
 });
 
 test("sitemap renderer is deterministic and XML-safe", () => {

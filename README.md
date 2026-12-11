@@ -238,7 +238,7 @@ Root package commands:
 | `npm run release` | Routine release: `release:guard`, `release:appcheck`, `pages:deploy`, `deploy:backend`, `pages:activate`, then `release:verify` |
 | `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes or with a Functions dotenv file that misdirects the time-tracking endpoint |
 | `npm run release:appcheck` | Set the web app's App Check token lifetime to the value in code if it differs; prints what it did |
-| `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle, that the edge reads through `HEAD`'s release key, and that the time-tracking queue's delivery deadline covers its trigger's timeout |
+| `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle, that the edge reads through and was rendered for `HEAD`'s release key, and that the time-tracking queue's delivery deadline covers its trigger's timeout |
 | `node docs/architecture/verify.ts` | Route coverage, image freshness, and map sanitization |
 
 Functions package commands:
@@ -255,7 +255,7 @@ Functions package commands:
 | `npm --prefix functions run serve` | Build and start the local emulator suite |
 | `npm --prefix functions run shell` | Alias for the emulator workflow |
 | `npm --prefix functions start` | Alias for the emulator workflow |
-| `npm --prefix functions run deploy` | Deploy backend services with the pinned CLI |
+| `npm --prefix functions run deploy` | Deploy only the functions with the pinned CLI, non-interactively (`--force`, as in `deploy:backend`); a release uses `npm run release` |
 | `npm --prefix functions run logs` | Read backend logs with the pinned CLI |
 
 `test:rules`, `test:catalog-emulator` and `test:e2e` start their emulators
@@ -354,8 +354,11 @@ the backend deploy, uploads the same assembled directory with `HEAD`'s final
 key, so the edge reads fresh entries from then on and nothing has to be
 purged. The key is the commit, so a release that changes only the renderer
 also reads fresh entries. `release:verify` requires the edge's profile and
-sitemap to come through the final key, and the profile to reference `HEAD`'s
-bundle.
+sitemap to come through the final key and to have been rendered for it, and
+the profile to reference `HEAD`'s bundle. The renderer echoes the key it was
+asked for in `X-Rendered-For-Release`, which the edge caches with the body,
+so if the edge's cache key ever ignored the query string, the verification
+would fail instead of passing on a response cached under another key.
 
 `deploy:backend` also republishes the retired Firebase Hosting
 site, which only redirects to the canonical domain. A routine release must

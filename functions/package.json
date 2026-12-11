@@ -11,7 +11,7 @@
     "serve": "npm run build && node lib/scripts/stage-emulator-secrets.js && npm exec --yes --package firebase-tools@15.24.0 -- firebase emulators:start --only auth,firestore,functions",
     "shell": "npm run serve",
     "start": "npm run serve",
-    "deploy": "npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only functions",
+    "deploy": "npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only functions --force",
     "logs": "npm exec --yes --package firebase-tools@15.24.0 -- firebase functions:log"
   },
   "engines": {

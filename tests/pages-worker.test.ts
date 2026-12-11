@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import {afterEach, beforeEach, test} from 'node:test';
 
 import worker, {
@@ -10,6 +11,8 @@ import worker, {
   PROFILE_CACHE_CONTROL,
   RELEASE,
   RELEASE_HEADER,
+  RELEASE_PARAMETER,
+  RENDERED_FOR_RELEASE_HEADER,
   SITEMAP_CACHE_CONTROL,
   cacheControlFor,
   isAuthActionPath,
@@ -168,6 +171,30 @@ test('profile JSON and the sitemap are proxied with their own cache lifetimes', 
   assert.equal(originCalls.at(-1)?.url, `${ORIGIN}/sitemap.xml?release=unreleased`);
   assert.equal(sitemap.headers.get(RELEASE_HEADER), RELEASE);
   assert.equal(assetCalls.length, 0);
+});
+
+// The renderer's echo is the only evidence of which key an edge-cached
+// response was rendered for (release-check.ts), so the worker passes it
+// through as the renderer (or the edge cache) gave it and never sets it.
+test('the renderer\'s rendered-for-release echo passes through untouched, and the worker never adds one', async () => {
+  originHandler = () => new Response('<html>profile</html>', {
+    headers: {'Content-Type': 'text/html; charset=utf-8', [RENDERED_FOR_RELEASE_HEADER]: 'cached-under-another-key'},
+  });
+  for (const path of ['/profiles/lars', '/profiles/lars.json', '/sitemap.xml']) {
+    const response = await run(`${path}?release=chosen-by-visitor`);
+    assert.equal(response.headers.get(RENDERED_FOR_RELEASE_HEADER), 'cached-under-another-key', path);
+    assert.equal(response.headers.get(RELEASE_HEADER), RELEASE, path);
+  }
+  originHandler = () => new Response('<html>profile</html>', {headers: {'Content-Type': 'text/html; charset=utf-8'}});
+  assert.equal((await run('/profiles/lars')).headers.get(RENDERED_FOR_RELEASE_HEADER), null);
+  assert.equal((await run('/')).headers.get(RENDERED_FOR_RELEASE_HEADER), null);
+});
+
+test('the worker and the renderer agree on the release parameter and the echo header', async () => {
+  const renderer = await readFile(new URL('../functions/src/publicWeb.ts', import.meta.url), 'utf8');
+  assert.equal(/export const RELEASE_PARAMETER = "([^"]+)";/.exec(renderer)?.[1], RELEASE_PARAMETER);
+  assert.equal(/export const RENDERED_FOR_RELEASE_HEADER = "([^"]+)";/.exec(renderer)?.[1], RENDERED_FOR_RELEASE_HEADER);
+  assert.equal(upstreamUrl('/sitemap.xml', 'k').search, `?${RELEASE_PARAMETER}=k`);
 });
 
 test('HEAD reaches the renderer as HEAD; other methods are refused without an origin call', async () => {
