@@ -73,7 +73,7 @@ async function fixture(provider: "none" | "toggl") {
   await user.set({ uid, email, timeTracking: connection });
   await db
     .doc("configuration/timeTracking")
-    .set({ threeggleEnabled: false, timerWriteVersion: 2 });
+    .set({ threeggleEnabled: false });
   await user
     .collection("timerLifecycle")
     .doc("current")
@@ -465,15 +465,86 @@ test("online Toggl reading uses the targeted stop's confirmed duration", async (
   }
 });
 
-test("explicit reader-only controls keep offline starts available after reload", async ({
+// Reader-only timers never depend on configuration/timeTracking: a missing
+// document, or production's leftover timerWriteVersion at the retired v1
+// value, must not block an offline start, and the Rules must accept the
+// queued batch once the device is back online.
+for (const [label, controls] of [
+  ["a missing controls document", null],
+  ["a stored v1 timerWriteVersion", { timerWriteVersion: 1, threeggleEnabled: false }],
+] as const)
+  test(`reader-only offline starts survive reload with ${label}`, async ({
+    page,
+    context,
+  }) => {
+    const f = await fixture("none");
+    await f.user.set({ uid: f.uid, email: f.email });
+    const ref = f.db.doc("configuration/timeTracking");
+    await (controls === null ? ref.delete() : ref.set(controls));
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("dialog", (dialog) => {
+      errors.push(dialog.message());
+      return dialog.dismiss();
+    });
+    try {
+      await page.goto("/");
+      await page.getByLabel("Email address", { exact: true }).fill(f.email);
+      await page.getByLabel("Password", { exact: true }).fill(f.password);
+      await page.getByRole("button", { name: "Log in", exact: true }).click();
+      const start = page.getByRole("button", {
+        name: "Start a reading timer for Offline reading book",
+        exact: true,
+      });
+      await expect(start).toBeEnabled();
+      await page.reload();
+      await expect(start).toBeEnabled();
+      await context.setOffline(true);
+      await start.click();
+      await expect(
+        page.getByRole("button", {
+          name: "Stop the reading timer for Offline reading book",
+          exact: true,
+        }),
+      ).toBeVisible();
+      await context.setOffline(false);
+      await expect
+        .poll(async () => (await f.book.get()).get("activeTimer.state"))
+        .toBe("local");
+      expect((await f.user.collection("timerOperations").get()).size).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+test("a Threeggle start with the kill switch off is refused on the device, before any request", async ({
   page,
-  context,
 }) => {
   const f = await fixture("none");
-  await f.user.set({ uid: f.uid, email: f.email });
+  await f.user.update({
+    timeTracking: {
+      provider: "threeggle",
+      revision: randomUUID(),
+      serviceId: "book-tracker-emulator",
+      accountId: "emulator-account",
+      projectId: "reading",
+    },
+  });
+  // A stored v1 writer switch beside it changes nothing.
   await f.db
     .doc("configuration/timeTracking")
-    .set({ timerWriteVersion: 1, threeggleEnabled: false });
+    .set({ threeggleEnabled: false, timerWriteVersion: 1 });
+  const dialogs: string[] = [];
+  page.on("dialog", (dialog) => {
+    dialogs.push(dialog.message());
+    return dialog.dismiss();
+  });
+  const accepts: string[] = [];
+  page.on("request", (request) => {
+    if (/\/timetracking-accept$/.test(request.url()) && !acceptWarmup(request.postData()))
+      accepts.push(request.postData() ?? "");
+  });
   try {
     await page.goto("/");
     await page.getByLabel("Email address", { exact: true }).fill(f.email);
@@ -484,18 +555,15 @@ test("explicit reader-only controls keep offline starts available after reload",
       exact: true,
     });
     await expect(start).toBeEnabled();
-    await page.reload();
-    await expect(start).toBeEnabled();
-    await context.setOffline(true);
-    // The live cached document remains sufficient when network access is lost.
     await start.click();
-    await expect(
-      page.getByRole("button", {
-        name: "Stop the reading timer for Offline reading book",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await context.setOffline(false);
+    await expect
+      .poll(() => dialogs)
+      .toEqual([
+        "New Threeggle timers are temporarily disabled. Existing timers can still be stopped.",
+      ]);
+    expect(accepts).toEqual([]);
+    expect((await f.book.get()).get("activeTimer")).toBeNull();
+    expect((await f.user.collection("timerOperations").get()).size).toBe(0);
   } finally {
     await f.cleanup();
   }
@@ -730,7 +798,7 @@ test("an idle visible reading list warms accept and prefetches context once per 
   await f.user.update({ timeTracking: connection });
   await f.db
     .doc("configuration/timeTracking")
-    .set({ threeggleEnabled: true, timerWriteVersion: 2 });
+    .set({ threeggleEnabled: true });
   // Accept is warmed with {warmup:true}; context is fetched for real (the
   // start uses the prefetched snapshot), which also warms its instance.
   const warmups: string[] = [];

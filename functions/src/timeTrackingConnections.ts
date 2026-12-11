@@ -290,10 +290,7 @@ export async function activateConnection(
         const controls = decodeTimerControls(
           (await tx.get(db.doc("configuration/timeTracking"))).data(),
         );
-        if (
-          next.provider === "threeggle" &&
-          (!controls.threeggleEnabled || controls.timerWriteVersion !== 2)
-        )
+        if (next.provider === "threeggle" && !controls.threeggleEnabled)
           throw new HttpsError(
             "failed-precondition",
             "Threeggle integration has not been enabled yet.",

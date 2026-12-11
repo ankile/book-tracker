@@ -74,10 +74,12 @@ service cloud.firestore {
                          || (connection.provider == 'toggl' && connection.accountId == 'legacy'
                              && connection.workspaceId == user.toggl.workspaceId && connection.projectId == user.toggl.projectId))));
     }
+    // configuration/timeTracking is the Threeggle kill switch only: None and
+    // Toggl starts never read it (|| short-circuits the get), and a missing
+    // document refuses Threeggle starts. A stored timerWriteVersion is ignored.
     function v2StartsEnabled(connection) {
-      let controls = get(/databases/$(database)/documents/configuration/timeTracking).data;
-      return controls.timerWriteVersion == 2
-             && (connection.provider != 'threeggle' || controls.threeggleEnabled == true);
+      return connection.provider != 'threeggle'
+             || get(/databases/$(database)/documents/configuration/timeTracking).data.threeggleEnabled == true;
     }
     function v2LocalTimer(timer, intent) {
       return timer == {'version':2,'timerId':intent.timerId,'operationId':intent.operationId,

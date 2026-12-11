@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import {
+  effectiveConnection,
   initialQueue,
   decodeQueueV2,
   claimV2,
@@ -51,7 +52,9 @@ const { activateConnection } = requireFunctions(
 ) as {
   activateConnection: (
     uid: string,
-    input: { provider: "none"; expectedRevision: string },
+    input:
+      | { provider: "none"; expectedRevision: string }
+      | { provider: "threeggle"; token: string; projectId: string; expectedRevision: string },
   ) => Promise<Connection>;
 };
 const {
@@ -121,7 +124,7 @@ before(async () => {
   delete process.env.THREEGGLE_LOCAL_MODE;
   await db
     .doc("configuration/timeTracking")
-    .set({ timerWriteVersion: 2, threeggleEnabled: true });
+    .set({ threeggleEnabled: true });
 });
 beforeEach(async () => {
   await db.recursiveDelete(user);
@@ -642,6 +645,63 @@ test("disable controls preserve stops and replay while blocking new Threeggle st
   );
   await acceptTimerIntent(uid, start, null, null);
   await db.doc("configuration/timeTracking").update({ threeggleEnabled: true });
+});
+test("a stored timerWriteVersion changes nothing; a missing controls document refuses only Threeggle", async (t) => {
+  const controls = db.doc("configuration/timeTracking");
+  t.mock.method(globalThis, "fetch", async (_url: unknown, options: RequestInit) => {
+    const request = decodeTimeTrackingRequest(JSON.parse(String(options.body)));
+    assert.ok(request);
+    if (request.action === "projects")
+      return json({ apiVersion: 1, ok: true, result: { projects: [{ id: "reading", name: "Reading" }] } });
+    assert.equal(request.action, "context");
+    return json({
+      apiVersion: 1,
+      ok: true,
+      result: {
+        serviceId: "test-service",
+        accountId: "test-account",
+        actions: ["context", "projects", "entry", "operation", "start", "stop", "create_interval"],
+        serverTime: Date.now(),
+        current: null,
+        readiness: "ready",
+        limits: { maxIntervalDurationMs: 2678400000, maxOverlapReadDocuments: 256 },
+      },
+    });
+  });
+  const reconnect = async () =>
+    activateConnection(uid, {
+      provider: "threeggle",
+      token: "isolated-test-token",
+      projectId: "reading",
+      expectedRevision: effectiveConnection((await user.get()).data()).revision,
+    });
+  try {
+    await controls.delete();
+    // None (and Toggl) starts never read the controls.
+    const none: Connection = { provider: "none", revision: "none-controls" };
+    await user.update({ timeTracking: none });
+    const local: TimerIntent = { ...intent(), connection: none };
+    await acceptTimerIntent(uid, local, null, null);
+    assert.equal((await book.get()).get("activeTimer.operationId"), local.operationId);
+    await book.update({ activeTimer: null });
+    await claim.set({ version: 1, state: "idle", cleared: null });
+    await user.update({ timeTracking: connection });
+
+    await assert.rejects(reconnect(), /has not been enabled/);
+    await assert.rejects(
+      acceptTimerIntent(uid, intent(), null, null),
+      /temporarily unavailable/,
+    );
+
+    // The retired v1 value used to refuse every start and connection.
+    await controls.set({ timerWriteVersion: 1, threeggleEnabled: true });
+    const next = await reconnect();
+    const start: TimerIntent = { ...intent(), connection: next };
+    assert.ok(await acceptTimerIntent(uid, start, null, null));
+    assert.equal((await book.get()).get("activeTimer.operationId"), start.operationId);
+  } finally {
+    await controls.set({ threeggleEnabled: true });
+  }
 });
 test("legacy acknowledgements are terminal, immutable and reject retryable creates", async () => {
   const { Timestamp } = requireFunctions(

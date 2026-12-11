@@ -8,7 +8,7 @@ import {
   assertSucceeds,
 } from "@firebase/rules-unit-testing";
 import type { RulesTestEnvironment } from "@firebase/rules-unit-testing";
-import { doc, setDoc, updateDoc, getDoc, writeBatch, Timestamp } from "firebase/firestore";
+import { doc, setDoc, updateDoc, getDoc, deleteDoc, writeBatch, Timestamp } from "firebase/firestore";
 import {
   claimV2,
   idleV2,
@@ -84,7 +84,6 @@ async function seed(
         : { version: 1, state: "idle", cleared: null },
     );
     await setDoc(doc(db, "configuration", "timeTracking"), {
-      timerWriteVersion: 2,
       threeggleEnabled: true,
     });
   });
@@ -281,6 +280,35 @@ test("disabling rollout rejects local starts but still lets an existing Threeggl
   });
   await assertSucceeds(stopBatch(localTimer(intent)).commit());
   await assertFails(startBatch(makeIntent()));
+});
+test("None and Toggl local starts ignore the controls document; Threeggle's need its kill switch on", async () => {
+  const toggl: Connection = {
+    provider: "toggl",
+    revision: "toggl-revision",
+    accountId: "123",
+    workspaceId: 1,
+    projectId: 2,
+  };
+  const none: Connection = { provider: "none", revision: "none-revision" };
+  // Absent, and the production shape with the retired writer switch, at
+  // the v1 value that used to refuse every start.
+  for (const controls of [
+    null,
+    { threeggleEnabled: false, timerWriteVersion: 1 },
+    { threeggleEnabled: true, timerWriteVersion: 1 },
+  ])
+    for (const config of [none, toggl, connection]) {
+      await env.clearFirestore();
+      await seed(config);
+      await env.withSecurityRulesDisabled(async (ctx) => {
+        const ref = doc(ctx.firestore(), "configuration", "timeTracking");
+        await (controls === null ? deleteDoc(ref) : setDoc(ref, controls));
+      });
+      const start = startBatch(makeIntent(config));
+      if (config.provider !== "threeggle" || controls?.threeggleEnabled)
+        await assertSucceeds(start);
+      else await assertFails(start);
+    }
 });
 test("stale connection revisions and foreign identities cannot authorize local writes", async () => {
   await seed();

@@ -199,9 +199,8 @@ export async function acceptTimerIntent(
     let queue: QueueV2 | null = null;
     if (intent.action === "start") {
       if (
-        controls.timerWriteVersion !== 2 ||
-        (intent.connection.provider === "threeggle" &&
-          !controls.threeggleEnabled)
+        intent.connection.provider === "threeggle" &&
+        !controls.threeggleEnabled
       )
         throw new HttpsError(
           "failed-precondition",

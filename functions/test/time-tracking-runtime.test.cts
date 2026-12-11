@@ -151,7 +151,7 @@ function intent(action: "start" | "stop", remote: TimerIntent["remote"] = null):
 function baseDocs(): Record<string, Data | undefined> {
   return {
     [`users/${uid}`]: {uid, timeTracking: connection},
-    "configuration/timeTracking": {threeggleEnabled: true, timerWriteVersion: 2},
+    "configuration/timeTracking": {threeggleEnabled: true},
     [`secrets:timeTrackingTokens/${uid}/revisions/revision-a`]: {apiToken: "toggl-token"},
   };
 }
@@ -207,6 +207,20 @@ test("accept reads its five documents in one getAll and never a quota counter", 
     Object.keys(store.docs).filter((path) => path.includes("functionQuotas")),
     [],
   );
+});
+
+test("a Toggl start is accepted with the controls absent or holding the retired v1 writer switch", async (t) => {
+  for (const controls of [undefined, {threeggleEnabled: false, timerWriteVersion: 1}]) {
+    installStore(t, {
+      ...baseDocs(),
+      "configuration/timeTracking": controls,
+      [`users/${uid}/books/book`]: {title: "The Book", activeTimer: null},
+      [`users/${uid}/timerLifecycle/current`]: {version: 2, state: "idle", cleared: null},
+    });
+    const claimed = await queueModule.acceptTimerIntent(uid, intent("start"), null, null);
+    assert.equal(claimed?.status, "processing", JSON.stringify(controls));
+    t.mock.restoreAll();
+  }
 });
 
 test("a queued stop claims, persists and records with one getAll each, recording without a user read", async (t) => {
@@ -778,7 +792,7 @@ test("an online Threeggle stop from a clock running behind sends the tap on the 
   };
   const store = installStore(t, {
     [`users/${uid}`]: {uid, timeTracking: threeggleConnection},
-    "configuration/timeTracking": {threeggleEnabled: true, timerWriteVersion: 2},
+    "configuration/timeTracking": {threeggleEnabled: true},
     [`secrets:timeTrackingTokens/${uid}/revisions/revision-t`]: {apiToken: "threeggle-token"},
     [`users/${uid}/books/book`]: {title: "The Book", activeTimer: timer},
     [`users/${uid}/timerLifecycle/current`]: claimV2("book", timer),

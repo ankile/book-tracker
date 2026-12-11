@@ -1,10 +1,9 @@
 // Decides whether the legacy (v1) Toggl timer functions can be deleted:
 // toggl-start, toggl-stop, toggl-clearstopping and the toggl-syncqueue
 // trigger. Only stored v1 state can still route through them, because the
-// client sends every new timer through the v2 callables while
-// configuration/timeTracking keeps timerWriteVersion 2 (the release
-// runbook forbids resetting it). toggl-v1-audit.ts feeds this from a
-// read-only scan.
+// client sends every new timer through the v2 callables (the v1 writer and
+// its timerWriteVersion switch are retired). toggl-v1-audit.ts feeds this
+// from a read-only scan.
 import { wireRecord } from './shared/time-tracking-api.ts';
 
 export interface StoredDoc {

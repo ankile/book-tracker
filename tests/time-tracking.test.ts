@@ -16,6 +16,8 @@ import {
   claimV2,
   idleV2,
   sameConnection,
+  decodeTimerControls,
+  timerStartBlock,
 } from "../shared/timeTracking.ts";
 import type {
   Connection,
@@ -297,4 +299,32 @@ test("a stop is moved onto the server's clock beyond the tolerance only, its sta
   assert.equal(clockCorrection(CLOCK_TOLERANCE_MS + 1), CLOCK_TOLERANCE_MS + 1);
   assert.equal(clockCorrection(-CLOCK_TOLERANCE_MS - 1), -CLOCK_TOLERANCE_MS - 1);
   assert.throws(() => correctedStop({ ...local, action: "start", end: null }, behind));
+});
+
+test("timer controls hold only the Threeggle kill switch; a stored timerWriteVersion is ignored", () => {
+  // A missing document leaves Threeggle off, nothing else.
+  assert.deepEqual(decodeTimerControls(undefined), { threeggleEnabled: false });
+  for (const threeggleEnabled of [true, false]) {
+    assert.deepEqual(decodeTimerControls({ threeggleEnabled }), { threeggleEnabled });
+    // Production still stores the retired writer switch, at 2; any value of
+    // it, the v1 one included, decodes to the same controls.
+    for (const timerWriteVersion of [1, 2, null])
+      assert.deepEqual(
+        decodeTimerControls({ threeggleEnabled, timerWriteVersion }),
+        { threeggleEnabled },
+      );
+  }
+  for (const bad of [null, {}, { timerWriteVersion: 2 }, { threeggleEnabled: "true" }, { threeggleEnabled: true, other: 1 }])
+    assert.throws(() => decodeTimerControls(bad), /Invalid timer controls/, JSON.stringify(bad));
+});
+
+test("only a Threeggle start waits on the controls or the kill switch", () => {
+  const on = decodeTimerControls({ threeggleEnabled: true, timerWriteVersion: 1 });
+  const off = decodeTimerControls(undefined);
+  for (const provider of ["none", "toggl"] as const)
+    for (const controls of [null, on, off])
+      assert.equal(timerStartBlock(provider, controls), null, `${provider} ${JSON.stringify(controls)}`);
+  assert.equal(timerStartBlock("threeggle", null), "loading");
+  assert.equal(timerStartBlock("threeggle", off), "disabled");
+  assert.equal(timerStartBlock("threeggle", on), null);
 });
