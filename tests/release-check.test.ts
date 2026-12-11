@@ -7,7 +7,11 @@ import test from 'node:test';
 
 import {RELEASE_HEADER, RENDERED_FOR_RELEASE_HEADER} from '../cloudflare/worker.ts';
 import {
+  EXPIRY_SLACK_MS,
   immutableAssetPaths,
+  MIN_PRIMED_MS,
+  primeForActivation,
+  PRIME_ATTEMPTS,
   primeStagedRelease,
   PROPAGATION_TIMEOUT_MS,
   releaseTreeProblems,
@@ -426,11 +430,15 @@ test('verification fails when it reads the edge after the primed staged entries 
 const STAGED = `${RELEASE}-staged`;
 
 // The live edge as pages:activate reads it: each rendered path answers
-// with the given worker release, rendered-for echo and Age, read by read.
+// with the given worker release, rendered-for echo and Age, read by read
+// (null: no Age header, a miss). By default each path's first read misses
+// and stores the entry, and its second hits it (Age 0), as on this edge.
 function liveEdge(answers: {
   release?: string | null;
   renderedFor?: string | null;
-  ages?: number[];
+  ages?: Array<number | null>;
+  // The profile's own Ages, when they differ from the sitemap's.
+  profileAges?: Array<number | null>;
   status?: number;
   sitemap?: string;
 }, clock?: {at: number}): typeof fetch & {requests: string[]} {
@@ -449,8 +457,10 @@ function liveEdge(answers: {
     const renderedFor = answers.renderedFor === undefined ? STAGED : answers.renderedFor;
     if (release !== null) headers[RELEASE_HEADER] = release;
     if (renderedFor !== null) headers[RENDERED_FOR_RELEASE_HEADER] = renderedFor;
-    const age = answers.ages?.[read];
-    if (age !== undefined) headers.age = String(age);
+    const ages = (path === '/profiles/lars' ? answers.profileAges : undefined) ?? answers.ages ?? [null, 0];
+    const age = ages[read];
+    if (age === undefined) throw new Error(`no Age scripted for read ${read + 1} of ${path}`);
+    if (age !== null) headers.age = String(age);
     const body = path === '/sitemap.xml' ? answers.sitemap ?? SITEMAP : shellFor('B2');
     return new Response(body, {status: answers.status ?? 200, headers});
   }) as typeof fetch & {requests: string[]};
@@ -462,7 +472,10 @@ test('activation primes the sitemap and its first profile through the staged wor
   const clock = {at: T0};
   const fetchImpl = liveEdge({}, clock);
   const primed = await primeStagedRelease(fetchImpl, STAGED, endpoints.site, () => clock.at);
-  assert.deepEqual(primed, {problems: [], profilePath: '/profiles/lars', primedUntil: T0 + RENDERED_EDGE_TTL_MS});
+  // The sitemap's miss, sent at T0, stored its entry after T0; its hit,
+  // sent 100 ms later with Age 0, may have found one stored up to a
+  // second earlier (Age truncates): the earliest counts.
+  assert.deepEqual(primed, {problems: [], profilePath: '/profiles/lars', primedUntil: T0 + 100 - 1_000 + RENDERED_EDGE_TTL_MS});
   assert.deepEqual(fetchImpl.requests, [
     `${endpoints.site}/sitemap.xml`,
     `${endpoints.site}/sitemap.xml`,
@@ -471,8 +484,85 @@ test('activation primes the sitemap and its first profile through the staged wor
   ]);
   // An entry already cached (Age) expires sooner: the earliest counts.
   const aged = await primeStagedRelease(liveEdge({ages: [0, 40]}), STAGED, endpoints.site, () => T0);
-  assert.equal(aged.primedUntil, T0 + RENDERED_EDGE_TTL_MS - 40_000);
+  assert.equal(aged.primedUntil, T0 + RENDERED_EDGE_TTL_MS - 41_000);
   await assert.rejects(primeStagedRelease(liveEdge({ages: [-1]}), STAGED, endpoints.site, () => T0), /answered Age -1/);
+  await assert.rejects(primeStagedRelease(liveEdge({ages: [null, 1.5]}), STAGED, endpoints.site, () => T0), /answered Age 1\.5/);
+});
+
+// On this edge a miss carries no Age header and a hit does (age: 0 right
+// after the store). A second read without one was not served from the
+// edge cache: nothing is primed, and verification would pass vacuously.
+test('activation refuses when the second read of a path is not an edge cache hit', async () => {
+  const prime = async (answers: Parameters<typeof liveEdge>[0]) => primeStagedRelease(liveEdge(answers), STAGED, endpoints.site, () => T0);
+  const uncached = await prime({ages: [null, null]});
+  assert.deepEqual(uncached.problems, [
+    `the edge did not cache /sitemap.xml: its second read through ${STAGED} carried no Age header, so it was ` +
+      'not served from the edge cache and nothing is primed for `npm run release:verify` to prove against',
+  ]);
+  assert.equal(uncached.profilePath, null);
+  // The profile's own second read counts too.
+  const profile = await prime({profileAges: [null, null]});
+  assert.equal(profile.problems.length, 1, profile.problems.join('\n'));
+  assert.match(profile.problems[0], /^the edge did not cache \/profiles\/lars: its second read/);
+  // A first read without Age is the miss that stores the entry.
+  assert.deepEqual((await prime({ages: [null, 0]})).problems, []);
+  assert.deepEqual((await prime({ages: [12, 12]})).problems, []);
+});
+
+// A crawler that read /sitemap.xml through the staged worker minutes
+// before activation left an entry that expires soon after the switch,
+// before release:verify reads the edge. Activation waits it out and primes
+// a fresh one.
+test('activation waits out a staged entry that would expire before verification, then primes again', async () => {
+  const run = async (ages: Array<number | null>) => {
+    const clock = fakeClock();
+    const sleeps: number[] = [];
+    const lines: string[] = [];
+    const timed = {now: clock.now, sleep: async (ms: number) => { sleeps.push(ms); await clock.sleep(ms); }};
+    const fetchImpl = liveEdge({ages});
+    const primed = await primeForActivation(fetchImpl, STAGED, endpoints.site, timed, (line) => lines.push(line));
+    return {primed, sleeps, lines, reads: fetchImpl.requests.length, clock};
+  };
+
+  // Fresh entries: no wait.
+  const fresh = await run([null, 0]);
+  assert.deepEqual(fresh.sleeps, []);
+  assert.deepEqual(fresh.primed, {problems: [], profilePath: '/profiles/lars', primedUntil: T0 - 1_000 + RENDERED_EDGE_TTL_MS});
+
+  // The boundary: an entry 119 s old lasts the three minutes; one a
+  // second older does not.
+  assert.equal(RENDERED_EDGE_TTL_MS - 120_000, MIN_PRIMED_MS);
+  assert.deepEqual((await run([119, 119])).sleeps, []);
+  const short = await run([120, 120, null, 0]);
+  assert.deepEqual(short.sleeps, [MIN_PRIMED_MS - 1_000 + EXPIRY_SLACK_MS]);
+  assert.equal(short.reads, 8);
+  assert.match(short.lines.join('\n'), /expire in 179 s, under the 180 s verification needs; waiting 184 s and priming again/);
+  assert.deepEqual(short.primed, {
+    problems: [],
+    profilePath: '/profiles/lars',
+    primedUntil: short.clock.at - 1_000 + RENDERED_EDGE_TTL_MS,
+  });
+
+  // 4m50s old: ten seconds left, then fresh.
+  const stale = await run([290, 290, null, 0]);
+  assert.deepEqual(stale.sleeps, [9_000 + EXPIRY_SLACK_MS]);
+  assert.deepEqual(stale.primed.problems, []);
+  assert.ok(stale.primed.primedUntil - stale.clock.at >= MIN_PRIMED_MS);
+
+  // Never fresh: refused after PRIME_ATTEMPTS primings.
+  const stuck = await run(Array(2 * PRIME_ATTEMPTS).fill(290));
+  assert.equal(stuck.sleeps.length, PRIME_ATTEMPTS - 1);
+  assert.equal(stuck.reads, 4 * PRIME_ATTEMPTS);
+  assert.deepEqual(stuck.primed.problems, [
+    `the staged entries primed for /sitemap.xml and /profiles/lars last only 9 s more after ${PRIME_ATTEMPTS} attempts, ` +
+      'under the 180 s `npm run release:verify` needs; run `npm run pages:activate && npm run release:verify` again',
+  ]);
+
+  // A refusal is not waited on.
+  const clock = fakeClock();
+  const refused = await primeForActivation(liveEdge({release: RELEASE}), STAGED, endpoints.site, clock, () => {});
+  assert.match(refused.problems.join(), /this release is already active/);
+  assert.equal(clock.at, T0);
 });
 
 test('activation refuses unless the live edge is this release\'s staged deploy', async () => {
@@ -505,7 +595,11 @@ test('activation checks the second read of each path too', async () => {
     const path = String(input).slice(endpoints.site.length);
     return new Response(path === '/sitemap.xml' ? SITEMAP : '', {
       status: 200,
-      headers: {[RELEASE_HEADER]: STAGED, [RENDERED_FOR_RELEASE_HEADER]: path === '/profiles/lars' && reads === 4 ? RELEASE : STAGED},
+      headers: {
+        [RELEASE_HEADER]: STAGED,
+        [RENDERED_FOR_RELEASE_HEADER]: path === '/profiles/lars' && reads === 4 ? RELEASE : STAGED,
+        ...(reads % 2 === 0 ? {age: '0'} : {}),
+      },
     });
   }) as typeof fetch;
   const primed = await primeStagedRelease(fetchImpl, STAGED, endpoints.site, () => T0);

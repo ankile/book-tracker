@@ -165,8 +165,13 @@ test('a failed or malformed index read stops the release', async () => {
   await assert.rejects(harness(scripted({body: '<html>'}), [REFUSED]).run, SyntaxError);
 });
 
-test('the release waits on the indexes after the backend deploy and before activation', async () => {
+// The client pages:deploy publishes queries the new indexes at once, so
+// they are deployed (with the rules) and READY before the site goes live.
+test('the release deploys the indexes and waits on them before it publishes the site', async () => {
   const scripts = (JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as {scripts: Record<string, string>}).scripts;
   assert.equal(scripts['release:indexes'], 'node release-indexes.ts');
-  assert.match(scripts.release, /npm run deploy:backend && npm run release:indexes && npm run pages:activate/);
+  assert.match(scripts.release, /npm run deploy:firestore && npm run release:indexes && npm run pages:deploy && /);
+  assert.match(scripts['deploy:firestore'], / firebase deploy --only firestore --force$/);
+  const steps = scripts.release.split(' && ');
+  assert.equal(steps.filter((step) => /deploy|activate/.test(step))[0], 'npm run deploy:firestore');
 });

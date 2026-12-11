@@ -75,18 +75,27 @@ test('the assembly writes HEAD\'s staged key into the worker', async () => {
 
 // pages:activate, in a scratch repository holding the committed script.
 // The live edge is a fake loaded before the script (FAKE_EDGE_RELEASE: the
-// worker release it serves through and renders for).
+// worker release it serves through and renders for). Each path's first
+// read misses and stores the entry; later ones hit it (Age 0). With
+// FAKE_EDGE_AGED, the first two reads of each path hit an entry another
+// reader stored 299 s earlier, which expires as activation reads it.
 const FAKE_EDGE = `
 const release = process.env.FAKE_EDGE_RELEASE;
+const aged = process.env.FAKE_EDGE_AGED === '1';
+const reads = new Map();
 globalThis.fetch = async (input) => {
   const url = new URL(String(input));
   if (url.origin !== 'https://book.ankile.com') throw new Error('unexpected request ' + url);
-  globalThis.edgeReads = (globalThis.edgeReads ?? 0) + 1;
+  const read = (reads.get(url.pathname) ?? 0) + 1;
+  reads.set(url.pathname, read);
   process.stderr.write('edge read ' + url.pathname + '\\n');
   const body = url.pathname === '/sitemap.xml'
     ? '<urlset><url><loc>https://book.ankile.com/profiles/ada</loc></url></urlset>'
     : '<html></html>';
-  return new Response(body, {headers: {'X-Release': release, 'X-Rendered-For-Release': release}});
+  const headers = {'X-Release': release, 'X-Rendered-For-Release': release};
+  if (aged && read <= 2) headers.age = '299';
+  else if (read > (aged ? 3 : 1)) headers.age = '0';
+  return new Response(body, {headers});
 };
 `;
 
@@ -106,13 +115,13 @@ test('activation switches only HEAD\'s staged worker to the final key, and only 
     const head = git('rev-parse', 'HEAD');
     const workerFile = join(dir, '.pages-dist/_worker.js');
     const primingFile = join(dir, '.release-priming.json');
-    const activate = (edgeRelease: string) => {
+    const activate = (edgeRelease: string, aged = false) => {
       try {
         const out = execFileSync(process.execPath, ['--import', './fake-edge.mjs', 'cloudflare/activate.ts'], {
           cwd: dir,
           encoding: 'utf8',
           stdio: 'pipe',
-          env: {...process.env, FAKE_EDGE_RELEASE: edgeRelease},
+          env: {...process.env, FAKE_EDGE_RELEASE: edgeRelease, FAKE_EDGE_AGED: aged ? '1' : '0'},
         });
         return {ok: true, out};
       } catch (error) {
@@ -132,29 +141,51 @@ test('activation switches only HEAD\'s staged worker to the final key, and only 
       await assert.rejects(readFile(primingFile, 'utf8'), {code: 'ENOENT'});
     }
 
-    const before = Date.now();
-    const activated = activate(stagedRelease(head));
+    // The staged entries the edge holds expire as activation reads them:
+    // it waits them out (the slack, five seconds) and primes fresh ones.
+    const started = Date.now();
+    const activated = activate(stagedRelease(head), true);
     assert.equal(activated.ok, true, activated.out);
+    assert.match(activated.out, /expire in 0 s, under the 180 s verification needs; waiting 5 s and priming again/);
+    assert.ok(Date.now() - started >= 5_000, String(Date.now() - started));
     assert.match(activated.out, new RegExp(`${head}-staged -> ${head}`));
     const after = await readFile(workerFile, 'utf8');
     assert.equal(releaseOf(after), head);
     assert.equal(after, withRelease(source, head));
     // What release:verify reads: the primed profile and how long the
-    // staged entries stay, at most the edge TTL from the priming reads.
+    // staged entries stay, at most the edge TTL from the fresh priming
+    // reads after the wait (less the second an Age 0 hit may already be
+    // old), not from the expiring entries.
     const priming = JSON.parse(await readFile(primingFile, 'utf8')) as {release: string; profilePath: string; primedUntil: number};
     assert.equal(priming.release, head);
     assert.equal(priming.profilePath, '/profiles/ada');
-    assert.ok(priming.primedUntil >= before + 300_000 && priming.primedUntil <= Date.now() + 300_000, String(priming.primedUntil));
+    assert.ok(priming.primedUntil >= started + 5_000 - 1_000 + 300_000 && priming.primedUntil <= Date.now() + 300_000, String(priming.primedUntil));
     // Not published: outside the upload directory, and ignored by git.
     assert.equal(git('status', '--porcelain'), '');
 
-    // Already active, assembled from another commit, or never assembled
-    // with a key: refused before the edge is read, the file untouched.
-    for (const release of [head, stagedRelease(COMMIT), 'unreleased']) {
+    // The upload after a switch failed: the worker file carries the final
+    // key while the live edge still serves the staged one. A rerun primes
+    // again and leaves the worker for the upload.
+    await rm(primingFile);
+    const resumed = activate(stagedRelease(head));
+    assert.equal(resumed.ok, true, resumed.out);
+    assert.match(resumed.out, new RegExp(`worker release ${head} -> ${head}`));
+    assert.equal(await readFile(workerFile, 'utf8'), withRelease(source, head));
+    assert.equal((JSON.parse(await readFile(primingFile, 'utf8')) as {release: string}).release, head);
+    // But not once the final worker is live: already active.
+    await rm(primingFile);
+    const active = activate(head);
+    assert.equal(active.ok, false);
+    assert.match(active.out, /this release is already active/);
+    await assert.rejects(readFile(primingFile, 'utf8'), {code: 'ENOENT'});
+
+    // Assembled from another commit, or never assembled with a key:
+    // refused before the edge is read, the file untouched.
+    for (const release of [stagedRelease(COMMIT), COMMIT, 'unreleased']) {
       await writeFile(workerFile, withRelease(source, release));
       const refused = activate(stagedRelease(head));
       assert.equal(refused.ok, false, release);
-      assert.match(refused.out, new RegExp(`carries release ${release}, not HEAD's staged ${head}-staged`));
+      assert.match(refused.out, new RegExp(`carries release ${release}, neither HEAD's staged ${head}-staged nor its final ${head}`));
       assert.doesNotMatch(refused.out, /edge read/);
       assert.equal(releaseOf(await readFile(workerFile, 'utf8')), release);
     }

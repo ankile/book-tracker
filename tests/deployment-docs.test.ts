@@ -85,16 +85,36 @@ test('the README documents the current routine release without completed migrati
     'npm run validate',
     'artifact checks compare',
     'npm run release',
-    'npm run release:guard',
-    'release:appcheck',
+    'npm run release:guard -- --firestore-indexes',
+    'npm run release:appcheck',
+    'npm run deploy:firestore',
+    'firebase-tools@15.24.0',
+    'npm run release:indexes',
     'npm run pages:deploy',
     'npm run deploy:backend',
-    'firebase-tools@15.24.0',
     'npm run pages:activate',
     'npm run release:verify',
     'None\n   of them asks a question',
     'npm run release:guard',
   ]);
+  // The step list, the order table and the script table follow the
+  // release script, step for step.
+  const scripts = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
+  const steps = scripts.release.split(' && ').map((step) => step.replace(/^npm run /, ''));
+  assert.equal(steps.length, 8);
+  const stepList = section(deployment, '7. Release with `npm run release`', 'None\n   of them asks a question');
+  assertOrdered(stepList.replace(/\s+/g, ' '), steps.map((step) => `\`npm run ${step}\``));
+  const orderTable = section(deployment, 'The order follows what each side needs of the other', 'A release ships only what is committed');
+  assertOrdered(orderTable, steps.map((step) => `\`${step}\``));
+  const scriptRow = readme.split('\n').find((line) => line.startsWith('| `npm run release` |'));
+  assert.ok(scriptRow);
+  assertOrdered(scriptRow, steps.map((step) => `\`${step}\``));
+  // Each recovery command resumes at the step that stopped.
+  assert.ok(deployment.includes('npm run deploy:backend && npm run pages:activate && npm run release:verify'), 'the post-pages:deploy recovery command');
+  assert.match(deployment, /accepts that worker while the live edge still\s+serves the staged one/);
+  assert.match(deployment, /stops before `pages:deploy` uploads the site[\s\S]*run `npm run release` again from the same commit/);
+  assert.match(deployment, /waits them out and primes again/);
+  assert.match(deployment, /second read of a path carries no `Age` header/);
   assert.match(deployment, /refuses a working tree with\s+staged, unstaged or untracked changes/i);
   assert.match(deployment, /carries the live release's bundle files into the upload/i);
   // No purge and no Cloudflare API token: the edge reads through a
@@ -285,12 +305,21 @@ test('the progress migration traverses phantom users and logs its transaction pa
   assert.ok(appliedLog > transaction, 'apply mode must log the transaction-applied patch');
 });
 
-test('the release script guards, sets App Check, deploys both sides, activates the edge key, then verifies', async () => {
+// The new client needs the new rules and indexes, so they go first and the
+// site waits for the indexes; the renderer's shell needs the new bundle, so
+// the functions follow the site. The index guard runs before anything is
+// deployed: stopping after pages:deploy would leave the new client live
+// against the old rules.
+test('the release script guards, sets App Check, deploys rules and indexes, waits, deploys both sides, activates the edge key, then verifies', async () => {
   const scripts = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
   assert.equal(
     scripts.release,
-    'npm run release:guard && npm run release:appcheck && npm run pages:deploy && npm run deploy:backend && ' +
-      'npm run release:indexes && npm run pages:activate && npm run release:verify',
+    'npm run release:guard -- --firestore-indexes && npm run release:appcheck && npm run deploy:firestore && ' +
+      'npm run release:indexes && npm run pages:deploy && npm run deploy:backend && npm run pages:activate && npm run release:verify',
+  );
+  assert.equal(
+    scripts['deploy:firestore'],
+    'npm run release:guard -- --firestore-indexes && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only firestore --force',
   );
   assert.equal(scripts['release:appcheck'], 'node release-appcheck.ts');
   assert.equal(scripts['pages:deploy'], 'npm run release:guard && npm run test:artifacts && npm run pages:assemble && npm run pages:upload');
