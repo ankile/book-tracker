@@ -62,11 +62,6 @@ final class Reporter {
     private let queueKey = "queuedReports"
     private var flushing = false
 
-    /// Sign-outs not yet delivered, with the secret each must be sent with.
-    /// Kept in memory only, so the secret never reaches storage after the
-    /// Keychain lets go of it; one still here when the app is terminated is lost.
-    private(set) var unregisters: [Registration] = []
-
     init(
         endpoint: URL,
         session: URLSession,
@@ -110,16 +105,15 @@ final class Reporter {
     @discardableResult
     func unregister() -> Task<Void, Never> {
         guard let registration = identity.registration else { return Task {} }
-        identity.dropRegistration()
+        identity.retireRegistration()
         queue.removeAll { $0.uid == registration.uid }
-        unregisters.append(registration)
         return Task { await flush() }
     }
 
     /// Sends pending sign-outs, then queued changes oldest first, stopping at
     /// the first request that could not be delivered.
     func flush() async {
-        guard !flushing, !(queue.isEmpty && unregisters.isEmpty) else { return }
+        guard !flushing, !(queue.isEmpty && identity.retired.isEmpty) else { return }
         flushing = true
         let end = backgroundTask.begin("liveactivity-report")
         defer {
@@ -127,14 +121,14 @@ final class Reporter {
             end()
         }
         while true {
-            if let registration = unregisters.first {
+            if let registration = identity.retired.first {
                 guard let status = await post(body(registration, change: nil)) else { return }
                 switch status {
                 case 204, 400, 401:
                     if status != 204 {
                         log.error("report endpoint answered \(status) to an unregister; dropping it")
                     }
-                    unregisters.removeFirst()
+                    identity.forgetRetired(registration)
                 default:
                     log.error("report endpoint answered \(status), will retry")
                     return

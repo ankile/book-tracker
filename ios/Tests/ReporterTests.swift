@@ -232,7 +232,7 @@ final class ReporterTests: XCTestCase {
         XCTAssertNotNil(identity.registration)
     }
 
-    func testUnregisterSendsTheSecretTheKeychainNoLongerHolds() async {
+    func testUnregisterDropsTheRegistrationAtOnceAndSendsItsSecret() async {
         identity.register(uid: "u1", secret: "s1")
         StubProtocol.outcomes = [.status(204)]
         let sent = reporter.unregister()
@@ -245,23 +245,24 @@ final class ReporterTests: XCTestCase {
         XCTAssertEqual(body["deviceId"] as? String, identity.deviceId)
         XCTAssertEqual(body["unregister"] as? Bool, true)
         XCTAssertNil(body["activities"])
-        XCTAssertEqual(reporter.unregisters, [])
+        XCTAssertEqual(identity.retired, [])
     }
 
-    func testUndeliveredUnregisterIsRetriedFromMemoryOnly() async {
+    func testUndeliveredUnregisterWaitsInTheKeychainAndSurvivesARelaunch() async {
         identity.register(uid: "u1", secret: "s1")
         await reporter.unregister().value
-        XCTAssertEqual(reporter.unregisters, [Registration(uid: "u1", secret: "s1")])
-        XCTAssertFalse(stored("s1"))
+        XCTAssertEqual(identity.retired, [Registration(uid: "u1", secret: "s1")])
+        XCTAssertFalse(stored("s1"), "never in UserDefaults")
 
-        // A relaunched app has nothing to send.
-        await makeReporter().flush()
-        XCTAssertEqual(StubProtocol.bodies.count, 1)
-
+        // A relaunched app reads it back from the Keychain and sends it.
+        identity = DeviceIdentity(store: store)
+        reporter = makeReporter()
         StubProtocol.outcomes = [.status(204)]
         await reporter.flush()
         XCTAssertEqual(StubProtocol.bodies.map { $0["unregister"] as? Bool }, [true, true])
-        XCTAssertEqual(reporter.unregisters, [])
+        XCTAssertEqual(StubProtocol.bodies[1]["secret"] as? String, "s1")
+        XCTAssertEqual(identity.retired, [])
+        XCTAssertNil(store.items["retired"])
     }
 
     func testUnregisterDropsChangesQueuedForThatAccount() async {
@@ -283,7 +284,7 @@ final class ReporterTests: XCTestCase {
         identity.register(uid: "u1", secret: "s2")
         StubProtocol.outcomes = [.status(401), .status(204)]
         await reporter.report(token).value
-        XCTAssertEqual(reporter.unregisters, [])
+        XCTAssertEqual(identity.retired, [])
         XCTAssertEqual(identity.registration, Registration(uid: "u1", secret: "s2"))
         XCTAssertEqual(StubProtocol.bodies.map { $0["secret"] as? String }, ["s1", "s1", "s2"])
         XCTAssertEqual(reporter.queue, [])
@@ -296,6 +297,6 @@ final class ReporterTests: XCTestCase {
         await reporter.report(token).value
         XCTAssertEqual(StubProtocol.bodies.map { $0["unregister"] as? Bool }, [nil, true])
         XCTAssertEqual(reporter.queue, [])
-        XCTAssertEqual(reporter.unregisters, [])
+        XCTAssertEqual(identity.retired, [])
     }
 }
