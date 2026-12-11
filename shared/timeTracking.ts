@@ -111,10 +111,7 @@ export type OperationAck = {
   action: TimerIntent["action"];
   acceptedAt: number;
 };
-export type TimerControls = {
-  threeggleEnabled: boolean;
-  timerWriteVersion: 1 | 2;
-};
+export type TimerControls = { threeggleEnabled: boolean };
 
 export type TimerInterval = { start: string; end: string };
 
@@ -565,23 +562,33 @@ export function operationAck(intent: TimerIntent, now: number): OperationAck {
     acceptedAt: now,
   };
 }
+// configuration/timeTracking is the Threeggle kill switch: false refuses new
+// Threeggle starts and connections, and a missing document means false. None
+// and Toggl timers never depend on it. Production still stores
+// timerWriteVersion, the retired v1/v2 writer switch: it is accepted with any
+// value and ignored, until migrate-retire-timer-write-version.ts deletes it.
 export function decodeTimerControls(value: unknown): TimerControls {
-  if (value === undefined)
-    return { threeggleEnabled: false, timerWriteVersion: 1 };
+  if (value === undefined) return { threeggleEnabled: false };
   const d = record(
     value,
-    ["threeggleEnabled", "timerWriteVersion"],
+    wireRecord(value) && Object.hasOwn(value, "timerWriteVersion")
+      ? ["threeggleEnabled", "timerWriteVersion"]
+      : ["threeggleEnabled"],
     "timer controls",
   );
-  if (
-    typeof d.threeggleEnabled !== "boolean" ||
-    (d.timerWriteVersion !== 1 && d.timerWriteVersion !== 2)
-  )
-    fail("timer controls");
-  return {
-    threeggleEnabled: d.threeggleEnabled,
-    timerWriteVersion: d.timerWriteVersion,
-  };
+  if (typeof d.threeggleEnabled !== "boolean") fail("timer controls");
+  return { threeggleEnabled: d.threeggleEnabled };
+}
+// Why a new timer cannot start: "loading" while the controls are unknown
+// (null; an empty offline cache is not an answer), "disabled" when the kill
+// switch is off. Only a Threeggle start waits on the controls.
+export function timerStartBlock(
+  provider: Provider,
+  controls: TimerControls | null,
+): "loading" | "disabled" | null {
+  if (provider !== "threeggle") return null;
+  if (controls === null) return "loading";
+  return controls.threeggleEnabled ? null : "disabled";
 }
 export function sameConnection(a: Connection, b: Connection): boolean {
   return (

@@ -91,7 +91,7 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
     .set({ version: 1, state: "idle", cleared: null });
   await db
     .doc("configuration/timeTracking")
-    .set({ timerWriteVersion: 2, threeggleEnabled: true });
+    .set({ threeggleEnabled: true });
   const connection = await activateConnection(uid, {
     provider: "threeggle",
     expectedRevision: "legacy",

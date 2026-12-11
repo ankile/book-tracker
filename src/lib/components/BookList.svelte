@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {correctedStop, effectiveConnection, runningElapsed} from "../../../shared/timeTracking.ts";
+  import {correctedStop, effectiveConnection, runningElapsed, timerStartBlock} from "../../../shared/timeTracking.ts";
   import type {TimerControls, TimerInterval, TimerV2} from "../../../shared/timeTracking.ts";
   import {isTimerV2, stopTimerIntent, pendingOperation, submitTimerOperation, watchTimerControls, waitForTimerStop} from "../firebase/timeTracking.ts";
   import {startTimerV2} from "../firebase/timerStart.ts";
@@ -128,12 +128,13 @@
   });
   let userLoaded = $derived(userDoc !== undefined && userDoc !== null);
   let connection = $derived(userDoc ? effectiveConnection(userDoc) : {provider: "none" as const, revision: "legacy"});
-  let timerControls = $state<TimerControls>({threeggleEnabled:false,timerWriteVersion:1});
-  let controlsLoaded=$state(false);
+  // null until loaded; only Threeggle starts wait on it (timerStartBlock).
+  let timerControls = $state<TimerControls | null>(null);
   $effect(() => {
     if (finished) return; // timer UI never renders on the finished list
-    return watchTimerControls(value => {timerControls=value;controlsLoaded=true;},error => alert(error.message));
+    return watchTimerControls(value => {timerControls=value;},error => alert(error.message));
   });
+  let startBlock = $derived(timerStartBlock(connection.provider, timerControls));
 
   let anyTimerRunning = $derived(books.some((b) => b.activeTimer));
 
@@ -146,8 +147,8 @@
     if (anyTimerRunning) forgetTimerContext();
   });
   $effect(() => {
-    if (finished || !userLoaded || !controlsLoaded || timerControls.timerWriteVersion !== 2 || connection.provider === "none") return;
-    const prefetchContext = connection.provider === "threeggle" && timerControls.threeggleEnabled && !anyTimerRunning;
+    if (finished || !userLoaded || startBlock === "loading" || connection.provider === "none") return;
+    const prefetchContext = connection.provider === "threeggle" && startBlock === null && !anyTimerRunning;
     const warm = () => { if (document.visibilityState === "visible") warmTimerCallables(prefetchContext); };
     warm();
     document.addEventListener("visibilitychange", warm);
@@ -195,22 +196,16 @@
   }
 
   async function startTimer(book: Book): Promise<void> {
-    if (timerPending || !controlsLoaded) return;
-    if (timerControls.timerWriteVersion === 2) {
-      if (connection.provider === "threeggle" && !timerControls.threeggleEnabled) { alert("New Threeggle timers are temporarily disabled. Existing timers can still be stopped."); return; }
-      busy = true;
-      try {
-        await startTimerV2({
-          uid: userId, bookId: book.id, title: book.title, connection,
-          confirmSwitch: (description) => confirm(`Threeggle is tracking “${description}”. Stop that timer and start reading “${book.title}”?`),
-          starting: markTimerPending,
-        });
-      } catch (error) { alert(errorMessage(error)); } finally { busy=false; }
-      return;
-    }
-    // The v1 Toggl writer is retired; the release runbook keeps
-    // configuration/timeTracking at timerWriteVersion 2.
-    throw new Error('Timers need timerWriteVersion 2: the v1 Toggl writer is retired.');
+    if (timerPending || startBlock === "loading") return;
+    if (startBlock === "disabled") { alert("New Threeggle timers are temporarily disabled. Existing timers can still be stopped."); return; }
+    busy = true;
+    try {
+      await startTimerV2({
+        uid: userId, bookId: book.id, title: book.title, connection,
+        confirmSwitch: (description) => confirm(`Threeggle is tracking “${description}”. Stop that timer and start reading “${book.title}”?`),
+        starting: markTimerPending,
+      });
+    } catch (error) { alert(errorMessage(error)); } finally { busy=false; }
   }
 
   async function stopTimer(book: Book): Promise<void> {
@@ -637,7 +632,7 @@
     <button
       type="button"
       class="action-button timer-button"
-      disabled={busy || timerPending || anyTimerRunning || !userLoaded || !controlsLoaded}
+      disabled={busy || timerPending || anyTimerRunning || !userLoaded || startBlock === "loading"}
       aria-label={`Start a reading timer for ${book.title}`}
       onclick={() => startTimer(book)}>
       <Icon data={play} {scale} style="color: #198754;" />
@@ -853,7 +848,7 @@
             <button
               type="button"
               class="mobile-action-button start-button"
-              disabled={busy || timerPending || anyTimerRunning || !userLoaded || !controlsLoaded}
+              disabled={busy || timerPending || anyTimerRunning || !userLoaded || startBlock === "loading"}
               aria-label={`Start a reading timer for ${book.title}`}
               onclick={() => startTimer(book)}>
               <Icon data={play} scale={0.9} />

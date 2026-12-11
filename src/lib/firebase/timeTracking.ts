@@ -71,7 +71,7 @@ export function watchTimerControls(
     doc(db, "configuration", "timeTracking"),
     { includeMetadataChanges: true },
     (snap) => {
-      // An empty cache is not a server decision to use the legacy writer.
+      // An empty cache is not a server decision that Threeggle is off.
       // Wait for confirmation, or use a real configuration cached earlier.
       if (!snap.exists() && snap.metadata.fromCache) return;
       next(decodeTimerControls(snap.data()));

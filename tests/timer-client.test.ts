@@ -756,6 +756,19 @@ test('the finished list opens no timer-controls listener and renders in pages', 
   assert.match(source, /let shownBooks = \$derived\(finished \? books\.slice\(0, finishedShown\) : books\);/);
 });
 
+test('the reading list gates starts on the timer controls only through timerStartBlock', () => {
+  // Rendering needs Svelte, so this reads the source: a None or Toggl start
+  // must not wait on configuration/timeTracking (timerStartBlock's own
+  // cases are in time-tracking.test.ts), and the Threeggle refusal alerts.
+  const source = readFileSync('src/lib/components/BookList.svelte', 'utf8');
+  assert.match(source, /let startBlock = \$derived\(timerStartBlock\(connection\.provider, timerControls\)\);/);
+  // Declaration, watcher, derived gate: nothing else reads the controls.
+  assert.equal(source.match(/\btimerControls\b/g)?.length, 3);
+  assert.match(source, /if \(timerPending \|\| startBlock === "loading"\) return;\n\s*if \(startBlock === "disabled"\) \{ alert\("New Threeggle timers are temporarily disabled\./);
+  // Both start buttons, desktop and mobile.
+  assert.equal(source.match(/anyTimerRunning \|\| !userLoaded \|\| startBlock === "loading"\}/g)?.length, 2);
+});
+
 // --- Refusals worth a banner are recent ------------------------------------
 
 test('recovery leaves a refusal older than a day in the recovery list without a banner', async () => {

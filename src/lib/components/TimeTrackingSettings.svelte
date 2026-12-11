@@ -56,10 +56,7 @@
   let { uid, userDoc }: { uid: string; userDoc: UserDocument } = $props();
   let connection = $derived(effectiveConnection(userDoc));
   let selected = $state<Provider>("none");
-  let controls = $state<TimerControls>({
-    threeggleEnabled: false,
-    timerWriteVersion: 1,
-  });
+  let controls = $state<TimerControls>({ threeggleEnabled: false });
   let token = $state("");
   let projectId = $state("");
   let projects = $state<{ id: string; name: string }[]>([]);
@@ -559,16 +556,11 @@
         </p>{/if}
     {/if}
   {/if}
-  {#if controls.timerWriteVersion !== 2}<p>
-      Connection changes will be available after the timer update is enabled.
-      Existing timers and recovery remain available.
-    </p>{/if}
   <div class="actions">
     <button
       type="button"
       class="primary-button"
       disabled={busy ||
-        controls.timerWriteVersion !== 2 ||
         (selected !== "none" && !token) ||
         (selected === "threeggle" && !projectId)}
       onclick={() => connect()}>Save choice</button
