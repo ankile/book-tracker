@@ -178,11 +178,15 @@ test('/me edits the profile through profileWrites.ts with only the changed field
     assert.doesNotMatch(call, /myProfile\.(?:public|links|givenName|familyName)|isDiscoverable|\.\.\.names/, call);
   }
   // A save diffs the names against the latest profile snapshot, never the
-  // seed, and a snapshot moves the names the user has not edited.
+  // seed, and renames only when the slug differs from that snapshot's.
   assert.match(me, /const editedNames = myProfile\s*\?\s*changedNames\(\{ givenName: myProfile\.givenName, familyName: myProfile\.familyName \}, names\)/);
   assert.equal(me.match(/edits: editedNames,/g)?.length, 2);
-  assert.match(me, /profileServerNames = \{ givenName: profileGivenName, familyName: profileFamilyName \};/);
-  assert.match(me, /const form = followServerNames\(\s*\{ givenName: profileGivenName, familyName: profileFamilyName \},\s*profileServerNames,\s*latest,\s*\);\s*profileGivenName = form\.givenName;\s*profileFamilyName = form\.familyName;\s*profileServerNames = latest;/);
+  assert.match(me, /\} else if \(chosenSlug === myProfile\.username\) \{\s*await Database\.updateProfile\(/);
+  // The form is seeded from the first snapshot (or the default slug), and
+  // a later snapshot moves every field the user has not edited, the slug
+  // included.
+  assert.match(me, /const latest = profileFormOf\(profile, defaultProfileSlug\(username\)\);\s*if \(!profileFormSeeded\) \{\s*profileGivenName = latest\.givenName;\s*profileFamilyName = latest\.familyName;\s*profileSlug = latest\.slug;\s*profileServerForm = latest;/);
+  assert.match(me, /const form = followServerProfile\(\s*\{ givenName: profileGivenName, familyName: profileFamilyName, slug: profileSlug \},\s*profileServerForm,\s*latest,\s*\);\s*profileGivenName = form\.givenName;\s*profileFamilyName = form\.familyName;\s*profileSlug = form\.slug;\s*profileServerForm = latest;/);
   assert.match(me, /persistProfileWithFeedback\(\{ isPublic: input\.checked \}, !input\.checked\)/);
   assert.match(me, /persistProfileWithFeedback\(\{ removeLink: myProfile\.links\[index\] \}\)/);
 });

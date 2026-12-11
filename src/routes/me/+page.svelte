@@ -42,7 +42,9 @@
   import { wordEstimatesFor } from '$lib/firebase/wordEstimates.svelte.ts';
   import { LINK_TYPES, MAX_PROFILE_LINKS } from '$lib/utils/links.ts';
   import { acceptReportedWrite } from '$lib/utils/offlineWrite.ts';
-  import { changedNames, followServerNames, type ProfileEdits, type ProfileNames } from '$lib/firebase/profileWrites.ts';
+  import {
+    changedNames, defaultProfileSlug, followServerProfile, profileFormOf, type ProfileEdits, type ProfileForm,
+  } from '$lib/firebase/profileWrites.ts';
   import { FirebaseError } from 'firebase/app';
   import type { Author } from '$lib/interfaces/author.ts';
   import type { Book } from '$lib/interfaces/book.ts';
@@ -263,36 +265,38 @@
   let profileFamilyName = $state('');
   let profileSlug = $state('');
   let profileFormSeeded = $state(false);
-  // The names of the last profile snapshot the form saw. A later snapshot
-  // (another device renamed) moves each name the user has not edited, so
-  // the form shows what the server has; a save then writes the names that
-  // differ from the latest snapshot (saveProfile), so saving the slug or one
-  // name cannot write back a name another device changed, and a name the
-  // user typed back is written.
-  let profileServerNames: ProfileNames = { givenName: '', familyName: '' };
+  // The last profile snapshot the form saw, as an untouched form shows it
+  // (profileFormOf). A later snapshot moves each field the user has not
+  // edited (followServerProfile), so the form shows what the server has:
+  // another device's new names or slug, or the profile itself when the
+  // form was seeded from a cached "no profile". A save then writes the
+  // names that differ from the latest snapshot and renames only when the
+  // slug differs from it (saveProfile), so it cannot write back a name or
+  // slug another device changed, and a name the user typed back is written.
+  let profileServerForm: ProfileForm = { givenName: '', familyName: '', slug: '' };
   $effect(() => {
     const profile = myProfile;
     if (profile === undefined || !$user) return;
     untrack(() => {
+      const latest = profileFormOf(profile, defaultProfileSlug(username));
       if (!profileFormSeeded) {
-        profileGivenName = profile?.givenName ?? '';
-        profileFamilyName = profile?.familyName ?? '';
-        profileServerNames = { givenName: profileGivenName, familyName: profileFamilyName };
-        profileSlug = profile?.username
-          ?? username.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 30);
+        profileGivenName = latest.givenName;
+        profileFamilyName = latest.familyName;
+        profileSlug = latest.slug;
+        profileServerForm = latest;
         profileFormSeeded = true;
         return;
       }
       if (profile === null) return;
-      const latest = { givenName: profile.givenName, familyName: profile.familyName };
-      const form = followServerNames(
-        { givenName: profileGivenName, familyName: profileFamilyName },
-        profileServerNames,
+      const form = followServerProfile(
+        { givenName: profileGivenName, familyName: profileFamilyName, slug: profileSlug },
+        profileServerForm,
         latest,
       );
       profileGivenName = form.givenName;
       profileFamilyName = form.familyName;
-      profileServerNames = latest;
+      profileSlug = form.slug;
+      profileServerForm = latest;
     });
   });
 

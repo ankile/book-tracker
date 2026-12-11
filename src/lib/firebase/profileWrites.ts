@@ -112,6 +112,45 @@ export function followServerNames(
   };
 }
 
+// What the /me form edits: the names and the slug (username).
+export interface ProfileForm extends ProfileNames {
+  slug: string;
+}
+
+// The slug offered before a profile exists: the email prefix in the slug
+// charset.
+export function defaultProfileSlug(emailPrefix: string): string {
+  return emailPrefix.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 30);
+}
+
+// What an untouched form shows for a profile snapshot. No profile yet
+// (null): no names and the default slug, so that a profile arriving later
+// (a cached "none" the server then contradicts) replaces the default.
+export function profileFormOf(
+  profile: Pick<Profile, 'givenName' | 'familyName' | 'username'> | null,
+  defaultSlug: string,
+): ProfileForm {
+  return profile === null
+    ? { givenName: '', familyName: '', slug: defaultSlug }
+    : { givenName: profile.givenName, familyName: profile.familyName, slug: profile.username };
+}
+
+// The form once a new profile snapshot arrives: the names as
+// followServerNames moves them, and the slug the same way. A slug left as
+// the previous snapshot had it follows the new one, so a save neither
+// renames the profile back to a slug another device moved it from nor
+// renames it to the default; a slug being edited keeps what the user typed.
+export function followServerProfile(
+  form: ProfileForm,
+  previous: ProfileForm,
+  latest: ProfileForm,
+): ProfileForm {
+  return {
+    ...followServerNames(form, previous, latest),
+    slug: form.slug === previous.slug ? latest.slug : form.slug,
+  };
+}
+
 export function profileGoneError(username: string): Error {
   return new Error(`The profile "${username}" no longer exists; reload the page before changing it.`);
 }

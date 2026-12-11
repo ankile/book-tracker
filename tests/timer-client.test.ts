@@ -468,13 +468,15 @@ test('a hung accept warm-up holds a real accept for a bounded wait only', async 
   assert.equal(accepts().length, 1, 'and is sent once the wait runs out');
 });
 
-test('a warm-up answered with a malformed clock still settles the wait, and its error still surfaces', async (t) => {
-  // node:test fails the running test on an unhandled rejection; this test
-  // expects exactly one, so it takes the listeners for its duration.
+test('a warm-up answered with a malformed clock still settles the wait, and shows its error in the app', async (t) => {
+  // A malformed clock is a server bug the owner should see: it goes to the
+  // error banner (addError). The process listeners are swapped out so an
+  // unhandled rejection is counted here rather than failing the run
+  // somewhere else.
   const runner = process.listeners('unhandledRejection');
   process.removeAllListeners('unhandledRejection');
-  const surfaced: unknown[] = [];
-  process.on('unhandledRejection', (reason) => surfaced.push(reason));
+  const unhandled: unknown[] = [];
+  process.on('unhandledRejection', (reason) => unhandled.push(reason));
   t.after(() => {
     process.removeAllListeners('unhandledRejection');
     for (const listener of runner) process.on('unhandledRejection', listener);
@@ -488,8 +490,9 @@ test('a warm-up answered with a malformed clock still settles the wait, and its 
   await start(toggl).done;
   assert.equal(accepts().length, 1, 'the accept after the bad warm-up was sent');
   assert.equal(knownClockOffset(), null, 'the malformed sample was not kept');
-  assert.equal(surfaced.length, 1);
-  assert.match(String(surfaced[0]), /Invalid server clock/);
+  assert.deepEqual(get(errors).map((error: { message: string }) => error.message),
+    ['The timer server sent an invalid clock reply (TypeError: Invalid server clock.).']);
+  assert.deepEqual(unhandled, [], 'nothing reaches the global rejection handlers');
 });
 
 // --- Replay ---------------------------------------------------------------

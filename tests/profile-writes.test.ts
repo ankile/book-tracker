@@ -3,7 +3,9 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
 import { arrayRemove, serverTimestamp } from 'firebase/firestore';
-import { changedNames, followServerNames, profileEditFields, type ProfileEdits } from '../src/lib/firebase/profileWrites.ts';
+import {
+  changedNames, defaultProfileSlug, followServerNames, followServerProfile, profileEditFields, profileFormOf, type ProfileEdits,
+} from '../src/lib/firebase/profileWrites.ts';
 
 // The rules suite re-implements the client's profile batches by hand; it
 // cannot notice when db.ts stops sending the batch the rules expect. This
@@ -223,4 +225,46 @@ test('a name another device changed is followed when untouched, and written when
   const editing = followServerNames({ givenName: 'Ada', familyName: 'Lovelac' }, seeded, latest);
   assert.deepEqual(editing, { givenName: 'Ada', familyName: 'Lovelac' });
   assert.deepEqual(changedNames(latest, { ...editing, familyName: 'Lovelace' }), { familyName: 'Lovelace' });
+});
+
+// The same for the given name, which moves on its own line.
+test('a given name another device changed is followed when untouched, and kept while edited', () => {
+  const seeded = { givenName: 'Ada', familyName: 'Lovelace' };
+  const latest = { givenName: 'Augusta', familyName: 'Lovelace' };
+  assert.deepEqual(followServerNames(seeded, seeded, latest), latest);
+  assert.deepEqual(
+    followServerNames({ givenName: 'Ad', familyName: 'Lovelace' }, seeded, latest),
+    { givenName: 'Ad', familyName: 'Lovelace' },
+  );
+});
+
+// /me renames the profile when the form's slug differs from the latest
+// snapshot's username (saveProfile); these follow the form as the page's
+// snapshot effect moves it.
+const profile = (username: string) => ({ givenName: 'Ada', familyName: 'Lovelace', username });
+
+test('a slug another device changed is followed when untouched, so a save does not rename it back', () => {
+  const seeded = profileFormOf(profile('ada'), 'ada-l');
+  const latest = profileFormOf(profile('lovelace'), 'ada-l');
+  // A name edit on this device in the meantime.
+  const form = followServerProfile({ ...seeded, familyName: 'Byron' }, seeded, latest);
+  assert.equal(form.slug, 'lovelace', 'the save updates profiles/lovelace, not a rename back to ada');
+  assert.equal(form.familyName, 'Byron');
+});
+
+test('a profile that arrives after a cached "no profile" replaces the default slug', () => {
+  assert.equal(defaultProfileSlug('Ada.Lovelace+books'), 'ada-lovelace-books');
+  const seeded = profileFormOf(null, defaultProfileSlug('ada.lovelace'));
+  assert.deepEqual(seeded, { givenName: '', familyName: '', slug: 'ada-lovelace' });
+  const latest = profileFormOf(profile('ada'), defaultProfileSlug('ada.lovelace'));
+  assert.deepEqual(followServerProfile(seeded, seeded, latest), latest, 'a save renames nothing');
+});
+
+test('a slug being edited keeps what the user typed when a snapshot arrives', () => {
+  const seeded = profileFormOf(profile('ada'), 'ada-l');
+  const latest = profileFormOf(profile('lovelace'), 'ada-l');
+  assert.equal(followServerProfile({ ...seeded, slug: 'countess' }, seeded, latest).slug, 'countess');
+  // And a slug typed before a cached "no profile" was contradicted.
+  const none = profileFormOf(null, 'ada-l');
+  assert.equal(followServerProfile({ ...none, slug: 'countess' }, none, latest).slug, 'countess');
 });
