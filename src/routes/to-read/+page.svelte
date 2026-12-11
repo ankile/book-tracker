@@ -3,7 +3,7 @@
   // reactive stages: the recent daily budget from session history, an
   // effort map keyed by row that rank changes never invalidate, and the
   // cumulative schedule for the order on screen, which is all a drag
-  // recomputes. This route owns the history and plan listeners.
+  // recomputes. This route owns the recent-reading and plan listeners.
   import { user } from '$lib/firebase/auth.ts';
   import { Database, type PlanEntryWrite, type SnapshotState } from '$lib/firebase/db.ts';
   import type { Author } from '$lib/interfaces/author.ts';
@@ -12,6 +12,7 @@
   import type { PlanEntry, PlanSnapshot, PlannedEntry, ReadingPlanSettings } from '$lib/interfaces/readingPlan.ts';
   import {
     RANK_STEP,
+    budgetQueryStart,
     dailyBudget,
     planMaterialize,
     planMove,
@@ -29,7 +30,7 @@
   import EstimateModal from '$lib/components/plan/EstimateModal.svelte';
 
   // Refreshed auth objects for the same account must not restart the
-  // page-owned listeners, especially the full reading history.
+  // page-owned listeners.
   const userId = $derived($user?.uid);
 
   let allBooks = $state<Book[] | undefined>(undefined);
@@ -50,27 +51,6 @@
   });
   const authorMap = $derived(authorList === undefined ? null : new Map(authorList.map((author) => [author.id, author])));
 
-  let allSessions = $state<BookUpdate[] | undefined>(undefined);
-  $effect(() => {
-    if (!userId) return;
-    return Database.getAllReadingSessions(userId).subscribe((sessions) => (allSessions = sessions));
-  });
-  let historyState = $state<SnapshotState | undefined>(undefined);
-  $effect(() => {
-    if (!userId) return;
-    return Database.getReadingHistoryState(userId).subscribe((state) => (historyState = state));
-  });
-  let plan = $state<PlanSnapshot<PlanEntry[]> | undefined>(undefined);
-  $effect(() => {
-    if (!userId) return;
-    return Database.getReadingPlan(userId).subscribe((snapshot) => (plan = snapshot));
-  });
-  let settings = $state<ReadingPlanSettings | null | undefined>(undefined);
-  $effect(() => {
-    if (!userId) return;
-    return Database.getReadingPlanSettings(userId).subscribe((value) => (settings = value));
-  });
-
   // The clock: once a minute and on resume, so the reading-day boundary
   // and a day change while the tab was hidden both rebuild the window.
   let now = $state(new Date());
@@ -85,8 +65,35 @@
     };
   });
 
+  // Only the daily budget reads sessions here, so the page listens to the
+  // reading sessions its window can count, not the full history. The
+  // query is re-anchored when the reading day changes, not every tick.
+  const windowStart = $derived(budgetQueryStart(now).getTime());
+  let recentSessions = $state<BookUpdate[] | undefined>(undefined);
+  $effect(() => {
+    if (!userId) return;
+    const since = new Date(windowStart);
+    return Database.getRecentReadingSessions(userId, since).subscribe((sessions) => (recentSessions = sessions));
+  });
+  let historyState = $state<SnapshotState | undefined>(undefined);
+  $effect(() => {
+    if (!userId) return;
+    const since = new Date(windowStart);
+    return Database.getRecentReadingState(userId, since).subscribe((state) => (historyState = state));
+  });
+  let plan = $state<PlanSnapshot<PlanEntry[]> | undefined>(undefined);
+  $effect(() => {
+    if (!userId) return;
+    return Database.getReadingPlan(userId).subscribe((snapshot) => (plan = snapshot));
+  });
+  let settings = $state<ReadingPlanSettings | null | undefined>(undefined);
+  $effect(() => {
+    if (!userId) return;
+    return Database.getReadingPlanSettings(userId).subscribe((value) => (settings = value));
+  });
+
   // Stage 1: the measured budget, or the reader's scenario in its place.
-  const budget = $derived(dailyBudget(allSessions ?? [], now));
+  const budget = $derived(dailyBudget(recentSessions ?? [], now));
   const scenario = $derived(settings?.dailyMinutesOverride ?? null);
   const effectiveBudget = $derived({
     minutesPerDay: scenario ?? budget.minutesPerDay,
@@ -209,7 +216,7 @@
     void Database.setReadingPlanScenario({ userId, dailyMinutesOverride: value });
   }
 
-  const loading = $derived(allBooks === undefined || plan === undefined || allSessions === undefined);
+  const loading = $derived(allBooks === undefined || plan === undefined || recentSessions === undefined);
 </script>
 
 <style>

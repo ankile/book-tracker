@@ -12,7 +12,7 @@
   import ProfileLinks from '$lib/components/ProfileLinks.svelte';
   import StatCard from '$lib/components/StatCard.svelte';
   import StatGrid from '$lib/components/StatGrid.svelte';
-  import { Database, type BookSharingSettings } from '$lib/firebase/db.ts';
+  import { Database, type BookSharingSettings, type SnapshotState } from '$lib/firebase/db.ts';
   import TimeTrackingSettings from '$lib/components/TimeTrackingSettings.svelte';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
@@ -26,6 +26,7 @@
     computeBooksByYear,
     aggregateSessionsByDay,
     buildProfilePayload,
+    profileInputsConfirmed,
     profilePayloadEqual,
     USERNAME_PATTERN,
   } from '$lib/utils/stats.ts';
@@ -131,9 +132,11 @@
   // over ~3.5k session docs.
   const timelines = $derived(buildBookTimelines(allSessions ?? []));
   const months = $derived(monthlyAggregates(allSessions ?? []));
+  // Computed once here: the records tiles and the published profile both
+  // read them.
+  const momentum = $derived(computeMomentum(allSessions ?? [], new Date()));
+  const superlatives = $derived(computeSuperlatives(allSessions ?? [], analyticsBooks, timelines));
   const profileRecords = $derived.by((): ProfileRecords | null => {
-    const momentum = computeMomentum(allSessions ?? [], new Date());
-    const superlatives = computeSuperlatives(allSessions ?? [], analyticsBooks, timelines);
     if (!superlatives) return null;
     return {
       momentum,
@@ -207,18 +210,18 @@
   let bookSharing = $state<BookSharingSettings | null | undefined>(undefined);
   let bookSharingSeeded = false;
   $effect(() => {
-    const userId = $user?.uid;
-    if (!userId) {
+    const uid = userId;
+    if (!uid) {
       bookSharing = undefined;
       return;
     }
-    const sharingStore = Database.getBookSharingSettings(userId);
+    const sharingStore = Database.getBookSharingSettings(uid);
     return sharingStore.subscribe((data) => {
       bookSharing = data;
       if (data === null && !bookSharingSeeded) {
         bookSharingSeeded = true;
         void Database.setBookSharing({
-          userId, enabled: true, timeZone: browserTimeZone(), existing: false,
+          userId: uid, enabled: true, timeZone: browserTimeZone(), existing: false,
         }).catch((error: unknown) => { profileError = errorMessage(error); });
       }
     });
@@ -527,12 +530,42 @@
     return error instanceof Error ? error.message : String(error);
   }
 
-  // Keep the published doc in step with live stats: whenever this page
-  // recomputes and the public copy differs, overwrite it. The equality
-  // check excludes updatedAt, so the listener echo of our own write reads
-  // as clean and the effect settles instead of looping.
+  // Snapshot state of every listener the published doc is built from: the
+  // books, the sessions and the author catalog feed the stats, and the
+  // profile itself supplies names, links and visibility.
+  let booksState = $state<SnapshotState | undefined>(undefined);
+  let sessionsState = $state<SnapshotState | undefined>(undefined);
+  let authorsState = $state<SnapshotState | undefined>(undefined);
+  let profileState = $state<SnapshotState | undefined>(undefined);
   $effect(() => {
-    if (!$user || !myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined) return;
+    if (!userId) return;
+    return Database.getAllBooksState(userId).subscribe((state) => (booksState = state));
+  });
+  $effect(() => {
+    if (!userId) return;
+    return Database.getReadingHistoryState(userId).subscribe((state) => (sessionsState = state));
+  });
+  $effect(() => {
+    if (!userId) return;
+    return Database.getAuthorsState().subscribe((state) => (authorsState = state));
+  });
+  $effect(() => {
+    if (!userId) return;
+    return Database.getMyProfileState(userId).subscribe((state) => (profileState = state));
+  });
+  const syncInputsConfirmed = $derived(
+    profileInputsConfirmed([booksState, sessionsState, authorsState, profileState]),
+  );
+
+  // Keep the published doc in step with live stats: whenever this page
+  // recomputes and the public copy differs, overwrite it — but only from
+  // server-confirmed inputs (profileInputsConfirmed), never from a cache
+  // that may be behind the copy already published. The equality check
+  // excludes updatedAt, so the listener echo of our own write reads as
+  // clean and the effect settles instead of looping.
+  $effect(() => {
+    if (!userId || !syncInputsConfirmed) return;
+    if (!myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined) return;
     const payload = buildProfilePayload(analyticsBooks, sessionDays, profileRecords);
     if (profilePayloadEqual(myProfile, payload)) return;
     void persistProfileWithFeedback();
@@ -1375,7 +1408,7 @@
     </StatGrid>
 
     <ReadingHeatmap days={sessionDays} />
-    <SuperlativesRow sessions={allSessions ?? []} books={analyticsBooks} {timelines} />
+    <SuperlativesRow {momentum} {superlatives} />
     <SpeedSection sessions={allSessions ?? []} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
     <ClockSection sessions={allSessions ?? []} />
     <CadenceSection {months} />

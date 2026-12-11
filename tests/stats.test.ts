@@ -8,6 +8,7 @@ import {
   buildProfilePayload,
   computeBooksByYear,
   computeStats,
+  profileInputsConfirmed,
   profilePayloadEqual,
   USERNAME_PATTERN,
 } from "../src/lib/utils/stats.ts";
@@ -235,4 +236,17 @@ test("username pattern matches the rules' charset", () => {
   assert.equal(USERNAME_PATTERN.test("Lars"), false);
   assert.equal(USERNAME_PATTERN.test("a".repeat(31)), false);
   assert.equal(USERNAME_PATTERN.test("has space"), false);
+});
+
+test("the profile sync waits until every input is server-confirmed", () => {
+  const server = { fromCache: false, hasPendingWrites: false };
+  const pending = { fromCache: false, hasPendingWrites: true };
+  const cached = { fromCache: true, hasPendingWrites: false };
+  assert.equal(profileInputsConfirmed([server, pending, server, server]), true);
+  // One cache-only input is enough to hold the sync: a stale library or
+  // history would overwrite newer published stats.
+  assert.equal(profileInputsConfirmed([server, cached, server, server]), false);
+  assert.equal(profileInputsConfirmed([cached, server, server, server]), false);
+  // No snapshot yet, or the listener stopped and its data is retained.
+  assert.equal(profileInputsConfirmed([server, server, undefined, server]), false);
 });

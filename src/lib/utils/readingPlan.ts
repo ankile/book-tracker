@@ -50,6 +50,15 @@ export interface DailyBudget {
   todayMinutes: number;
 }
 
+// The earliest createdAt dailyBudget can count, for the windowed query that
+// feeds it: local midnight one day before the window's first reading day.
+// The window starts at that day's 3 a.m. boundary, so the spare day only
+// guards against a daylight-saving shift; sessions before the window are
+// ignored anyway.
+export function budgetQueryStart(now: Date): Date {
+  return addDays(readingDayOf(now), -(PLAN_WINDOW_DAYS + 1));
+}
+
 // Only 'reading' updates carry time; page corrections add none. Sessions
 // on every book count, finished or not: the budget measures the reader,
 // not the queue.

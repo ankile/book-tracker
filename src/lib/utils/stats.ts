@@ -213,6 +213,18 @@ export function buildProfilePayload<T extends YearBookView>(
   };
 }
 
+// Whether every listener behind the published profile has data the server
+// confirmed. A first snapshot usually comes from the local cache, which on
+// a device that has been away can be days behind: publishing from it would
+// overwrite newer public stats, and offline the stale write would queue and
+// land first on reconnect. undefined (no snapshot yet, or the listener
+// stopped) is not confirmed either.
+export function profileInputsConfirmed(
+  states: readonly ({ fromCache: boolean } | undefined)[],
+): boolean {
+  return states.every((state) => state !== undefined && !state.fromCache);
+}
+
 export function profilePayloadEqual(
   published: unknown,
   payload: ProfilePayload,

@@ -14,11 +14,12 @@ export async function load(): Promise<void> {
   await auth.authStateReady();
   const user = auth.currentUser;
   if (!user || user.uid !== ADMIN_UID) error(404, 'Not Found');
-  // The verified flag was set by the Admin SDK, so a long-lived local
-  // session may still hold the stale value; reload fetches the current one.
-  await user.reload();
+  // Two independent round trips, run together. The verified flag was set by
+  // the Admin SDK, so a long-lived local session may still hold the stale
+  // value; reload fetches the current one (authStateReady reloads only on a
+  // fresh page load, not on a client-side navigation here). The ID token is
+  // refreshed too: the callable gate checks the email_verified claim inside
+  // the token, which can lag the account flag by up to an hour.
+  await Promise.all([user.reload(), user.getIdToken(true)]);
   if (!user.emailVerified) error(404, 'Not Found');
-  // Refresh the ID token too: the callable gate checks the email_verified
-  // claim inside the token, which can lag the account flag by up to an hour.
-  await user.getIdToken(true);
 }
