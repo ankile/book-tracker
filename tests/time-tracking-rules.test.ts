@@ -384,6 +384,27 @@ test("an offline stop's acknowledgement may carry its clock offsets as integers,
   );
   await assertSucceeds(stopBatch(localTimer(intent), { clear: true }).commit());
 });
+// The web SDK stores -0 as a double, so `is int` refuses it while 0 passes.
+// The client never writes -0 (timerClock.ts and validation.ts add 0); this
+// pins why it must not.
+test("a -0 clock offset is refused as a double, while 0 is taken", async () => {
+  for (const key of ["clockOffset", "startClockOffset"]) {
+    for (const [value, accepted] of [[-0, false], [0, true]] as const) {
+      await seed();
+      const intent = makeIntent();
+      await assertSucceeds(startBatch(intent));
+      const commit = stopBatch(localTimer(intent), { [key]: value }).commit();
+      await (accepted ? assertSucceeds(commit) : assertFails(commit));
+    }
+  }
+  for (const [value, accepted] of [[-0, false], [0, true]] as const) {
+    await seed();
+    const intent = makeIntent();
+    const clock = { timerId: intent.timerId, startClockOffset: value, installId: randomUUID() };
+    const commit = startBatch(intent, false, localTimer(intent), clock);
+    await (accepted ? assertSucceeds(commit) : assertFails(commit));
+  }
+});
 test("a local start keeps its clock beside the timer on the book, and its stop clears it", async () => {
   const install = randomUUID();
   for (const startClockOffset of [7_200_000, -30_000]) {

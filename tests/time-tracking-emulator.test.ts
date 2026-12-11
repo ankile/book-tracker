@@ -85,6 +85,7 @@ const {
   retryAsNewExport,
   acknowledgeLegacyTogglFailure,
   acknowledgeRecoveredReading,
+  clearReviewedTimer,
 } = requireFunctions("./lib/timeTrackingRecovery") as {
   retryTimerOperation: (uid: string, id: string) => Promise<void>;
   retryAsNewExport: (
@@ -95,6 +96,7 @@ const {
   ) => Promise<void>;
   acknowledgeLegacyTogglFailure: (uid: string, id: string) => Promise<void>;
   acknowledgeRecoveredReading: (uid: string, id: string) => Promise<void>;
+  clearReviewedTimer: (uid: string, intent: TimerIntent) => Promise<void>;
 };
 const db = getFirestore(),
   secrets = getFirestore("secrets"),
@@ -1395,6 +1397,37 @@ function skewedStop(now: number) {
   };
   return { stop, readFrom, readTo };
 }
+// A reviewed clear ends the timer, and its start clock goes with it, as a
+// device's own stop batch clears both.
+test("clearing a reviewed local timer clears its start clock with it", async () => {
+  const started = intent();
+  const timer: TimerV2 = {
+    version: 2,
+    timerId: started.timerId,
+    operationId: started.operationId,
+    connection,
+    state: "local",
+    start: started.start,
+    claimedAt: Date.parse(started.start),
+    remote: null,
+    queueId: null,
+    errorCode: null,
+  };
+  await book.set({
+    title: "Private reading title",
+    activeTimer: timer,
+    activeTimerClock: { timerId: timer.timerId, startClockOffset: -60_000, installId: randomUUID() },
+  });
+  await claim.set(claimV2("book", timer));
+  const clear: TimerIntent = { ...intent(), action: "clear", timerId: timer.timerId, start: timer.start };
+  await clearReviewedTimer(uid, clear);
+  const cleared = await book.get();
+  assert.equal(cleared.get("activeTimer"), null);
+  assert.equal(cleared.get("activeTimerClock"), null);
+  assert.equal((await claim.get()).get("state"), "idle");
+  readAsReleased(cleared.ref.path, cleared.data() ?? {});
+});
+
 test("an offline stop's acknowledged clocks put its exported interval on the server's clock", async (t) => {
   const sent = recordIntervals(t);
   const { stop, readFrom, readTo } = skewedStop(Date.now());

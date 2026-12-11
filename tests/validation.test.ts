@@ -84,3 +84,14 @@ test('current-page validation returns the normalized page', () => {
   assert.equal(validateCurrentPage({ inputPages: -1, pageCount: 300 }).valid, false);
   assert.equal(validateCurrentPage({ inputPages: 301, pageCount: 300 }).valid, false);
 });
+
+test('a typed or bound -0 becomes 0: Firestore would store -0 as a double the rules refuse', () => {
+  for (const input of ['-0', -0]) {
+    const page = validateCurrentPage({ inputPages: input, pageCount: 300 });
+    assert.ok(page.valid && Object.is(page.page, 0), `current page from ${String(input)}`);
+    const pages = validateBookPages({ pageCount: 300, currentPage: input });
+    assert.ok(pages.valid && Object.is(pages.currentPage, 0), `new book page from ${String(input)}`);
+    const reading = validateReading({ inputTime: 5, inputPages: input, previousPage: 0, pageCount: 300 });
+    assert.ok(reading.valid && Object.is(reading.pages, 0) && Object.is(reading.pages - 0, 0), `reading from ${String(input)}`);
+  }
+});

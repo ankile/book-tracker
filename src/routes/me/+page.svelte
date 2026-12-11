@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { user, signOut } from '$lib/firebase/auth.ts';
   import { ADMIN_UID } from '$lib/admin-uid.ts';
   import { page } from '$app/state';
@@ -41,7 +42,7 @@
   import { wordEstimatesFor } from '$lib/firebase/wordEstimates.svelte.ts';
   import { LINK_TYPES, MAX_PROFILE_LINKS } from '$lib/utils/links.ts';
   import { acceptReportedWrite } from '$lib/utils/offlineWrite.ts';
-  import { changedNames, type ProfileEdits } from '$lib/firebase/profileWrites.ts';
+  import { changedNames, followServerNames, type ProfileEdits, type ProfileNames } from '$lib/firebase/profileWrites.ts';
   import { FirebaseError } from 'firebase/app';
   import type { Author } from '$lib/interfaces/author.ts';
   import type { Book } from '$lib/interfaces/book.ts';
@@ -262,19 +263,37 @@
   let profileFamilyName = $state('');
   let profileSlug = $state('');
   let profileFormSeeded = $state(false);
-  // The names the form showed before the user typed: a save writes a name
-  // only when it differs from these, so saving one field (or the slug)
-  // cannot write back a name another device changed meanwhile.
-  let profileNamesShown = { givenName: '', familyName: '' };
+  // The names of the last profile snapshot the form saw. A later snapshot
+  // (another device renamed) moves each name the user has not edited, so
+  // the form shows what the server has; a save then writes the names that
+  // differ from the latest snapshot (saveProfile), so saving the slug or one
+  // name cannot write back a name another device changed, and a name the
+  // user typed back is written.
+  let profileServerNames: ProfileNames = { givenName: '', familyName: '' };
   $effect(() => {
-    if (!profileFormSeeded && myProfile !== undefined && $user) {
-      profileGivenName = myProfile?.givenName ?? '';
-      profileFamilyName = myProfile?.familyName ?? '';
-      profileNamesShown = { givenName: profileGivenName, familyName: profileFamilyName };
-      profileSlug = myProfile?.username
-        ?? username.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 30);
-      profileFormSeeded = true;
-    }
+    const profile = myProfile;
+    if (profile === undefined || !$user) return;
+    untrack(() => {
+      if (!profileFormSeeded) {
+        profileGivenName = profile?.givenName ?? '';
+        profileFamilyName = profile?.familyName ?? '';
+        profileServerNames = { givenName: profileGivenName, familyName: profileFamilyName };
+        profileSlug = profile?.username
+          ?? username.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 30);
+        profileFormSeeded = true;
+        return;
+      }
+      if (profile === null) return;
+      const latest = { givenName: profile.givenName, familyName: profile.familyName };
+      const form = followServerNames(
+        { givenName: profileGivenName, familyName: profileFamilyName },
+        profileServerNames,
+        latest,
+      );
+      profileGivenName = form.givenName;
+      profileFamilyName = form.familyName;
+      profileServerNames = latest;
+    });
   });
 
   let profileError = $state('');
@@ -314,7 +333,9 @@
     profileError = '';
     profileSaved = false;
     const names = { givenName: chosenGiven, familyName: chosenFamily };
-    const editedNames = changedNames(profileNamesShown, names);
+    const editedNames = myProfile
+      ? changedNames({ givenName: myProfile.givenName, familyName: myProfile.familyName }, names)
+      : {};
     try {
       if (!myProfile) {
         // Born private: the page is only ever opened to the world by the
@@ -338,7 +359,6 @@
       profileGivenName = chosenGiven;
       profileFamilyName = chosenFamily;
       profileSlug = chosenSlug;
-      profileNamesShown = names;
       profileSaved = true;
       setTimeout(() => (profileSaved = false), 2000);
     } catch (error) {

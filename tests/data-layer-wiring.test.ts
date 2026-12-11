@@ -177,10 +177,12 @@ test('/me edits the profile through profileWrites.ts with only the changed field
   for (const call of calls) {
     assert.doesNotMatch(call, /myProfile\.(?:public|links|givenName|familyName)|isDiscoverable|\.\.\.names/, call);
   }
-  assert.match(me, /const editedNames = changedNames\(profileNamesShown, names\);/);
+  // A save diffs the names against the latest profile snapshot, never the
+  // seed, and a snapshot moves the names the user has not edited.
+  assert.match(me, /const editedNames = myProfile\s*\?\s*changedNames\(\{ givenName: myProfile\.givenName, familyName: myProfile\.familyName \}, names\)/);
   assert.equal(me.match(/edits: editedNames,/g)?.length, 2);
-  assert.match(me, /profileNamesShown = \{ givenName: profileGivenName, familyName: profileFamilyName \};/);
-  assert.match(me, /profileNamesShown = names;/);
+  assert.match(me, /profileServerNames = \{ givenName: profileGivenName, familyName: profileFamilyName \};/);
+  assert.match(me, /const form = followServerNames\(\s*\{ givenName: profileGivenName, familyName: profileFamilyName \},\s*profileServerNames,\s*latest,\s*\);\s*profileGivenName = form\.givenName;\s*profileFamilyName = form\.familyName;\s*profileServerNames = latest;/);
   assert.match(me, /persistProfileWithFeedback\(\{ isPublic: input\.checked \}, !input\.checked\)/);
   assert.match(me, /persistProfileWithFeedback\(\{ removeLink: myProfile\.links\[index\] \}\)/);
 });

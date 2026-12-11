@@ -1098,6 +1098,72 @@ test("an accepted local start keeps its device's offset and install beside the t
   }
 });
 
+// A request may carry -0, which JSON.parse keeps. Stored as is, the Admin
+// SDK would write a double, and a device stopping the timer copies the
+// start's offset into an acknowledgement the rules type as int.
+test("an accepted local start stores a -0 clock estimate as 0", async (t) => {
+  const none: Connection = {provider: "none", revision: "none-revision"};
+  const start: TimerIntent = {...intent("start"), connection: none, start: new Date(Date.now() - 1000).toISOString()};
+  const store = installStore(t, {
+    [`users/${uid}`]: {uid, timeTracking: none},
+    "configuration/timeTracking": {threeggleEnabled: true},
+    [`users/${uid}/books/book`]: {title: "The Book", activeTimer: null},
+    [`users/${uid}/timerLifecycle/current`]: {version: 2, state: "idle", cleared: null},
+  });
+  await deployed.timetracking.accept.run({intent: start, expectedRunning: null, sentAt: Date.now() - 1000, clockOffset: -0, installId: install}, verified);
+  const offset = (store.docs[`users/${uid}/books/book`] as Data & {activeTimerClock: {startClockOffset: number}}).activeTimerClock.startClockOffset;
+  assert.ok(Object.is(offset, 0), Object.is(offset, -0) ? "-0" : String(offset));
+});
+
+// Readers match activeTimerClock on timerId, so one left behind is
+// harmless, but every server write that ends a timer clears it with the
+// timer, as the client's own stop batch does.
+test("a synced stop and a terminal remote start clear activeTimerClock with the timer", async (t) => {
+  const stale = {timerId: randomUUID(), startClockOffset: -HOUR, installId: randomUUID()};
+  {
+    const {docs, stop} = runningTimer();
+    const stopping: TimerV2 = {
+      ...(docs[`users/${uid}/books/book`]?.activeTimer as TimerV2),
+      state: "stopping",
+      operationId: stop.operationId,
+      queueId: stop.operationId,
+    };
+    const store = installStore(t, {
+      ...docs,
+      [`users/${uid}/books/book`]: {title: "The Book", activeTimer: stopping, activeTimerClock: stale},
+      [`users/${uid}/timerLifecycle/current`]: claimV2("book", stopping),
+      [`users/${uid}/timeTrackingQueue/${stop.operationId}`]: {...initialQueue(stop, Date.now()), rowCounted: true},
+      ...ackDoc(stop),
+    });
+    t.mock.method(global, "fetch", async (_url: string, init: RequestInit) =>
+      init.method === "GET" ? json({id: 77, start: stop.start, duration: -1}) : json({id: 77, start: stop.start, duration: 600}));
+    await queueModule.processTimerQueue(uid, stop.operationId);
+    assert.equal(store.docs[`users/${uid}/timeTrackingQueue/${stop.operationId}`]?.status, "synced");
+    const book = store.docs[`users/${uid}/books/book`] as Data;
+    assert.equal(book.activeTimer, null);
+    assert.equal(book.activeTimerClock, null, "the synced stop clears the start clock");
+    t.mock.reset();
+  }
+  {
+    const store = installStore(t, {
+      ...baseDocs(),
+      [`users/${uid}/books/book`]: {title: "The Book", activeTimer: null},
+      [`users/${uid}/timerLifecycle/current`]: {version: 2, state: "idle", cleared: null},
+    });
+    const start = intent("start");
+    const claimed = await queueModule.acceptTimerIntent(uid, start, null, queueModule.NO_REQUEST_CLOCK);
+    assert.ok(claimed);
+    // One left behind by a released client's earlier timer.
+    (store.docs[`users/${uid}/books/book`] as Data).activeTimerClock = stale;
+    t.mock.method(global, "fetch", async () => new Response("", {status: 400}));
+    await queueModule.processTimerQueue(uid, start.operationId, {...claimed, token: "toggl-token"});
+    assert.equal(store.docs[`users/${uid}/timeTrackingQueue/${start.operationId}`]?.status, "terminal");
+    const book = store.docs[`users/${uid}/books/book`] as Data;
+    assert.equal(book.activeTimer, null);
+    assert.equal(book.activeTimerClock, null, "the failed start clears the start clock");
+  }
+});
+
 test("an accepted remote start keeps no start clock: its start is the provider's", async (t) => {
   const store = installStore(t, {
     ...baseDocs(),

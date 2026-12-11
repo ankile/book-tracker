@@ -974,14 +974,14 @@ export async function processTimerQueue(
           tx.update(bookRef, { activeTimer: remote });
           tx.set(p.claim, claimV2(book.id, remote));
         } else {
-          tx.update(bookRef, { activeTimer: null });
+          tx.update(bookRef, { activeTimer: null, activeTimerClock: null });
           tx.set(p.claim, idleV2(book.id, timer));
         }
       } else if (
         item.intent.action === "start" &&
         outcome.status === "terminal"
       ) {
-        tx.update(bookRef, { activeTimer: null });
+        tx.update(bookRef, { activeTimer: null, activeTimerClock: null });
         tx.set(p.claim, idleV2(book.id, timer));
       } else {
         const stalled: TimerV2 = {
