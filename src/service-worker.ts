@@ -74,6 +74,15 @@ serviceWorker.addEventListener('install', (event) => {
   event.waitUntil(precache());
 });
 
+// Activation, whether after the last old page closed or on SKIP_WAITING from
+// one page handing over, deletes the previous release's cache and claims
+// every open page. The installed iPhone app has one window, so the page that
+// asked is the only one. A second browser tab still running the previous
+// release is now served by this worker, which neither caches nor answers
+// that release's lazy route chunks: they pass through to the network, and
+// load only because Pages still serves them (cloudflare/carry-over.ts keeps
+// one release back in every upload). A tab two releases behind gets Pages'
+// HTML fallback for its chunks and needs a reload.
 serviceWorker.addEventListener('activate', (event) => {
   event.waitUntil(
     caches

@@ -137,6 +137,42 @@ test('a persisted session Auth rejects falls back to sign-in, never to the signe
   }
 });
 
+test('a cold launch to an admin URL draws the app shell before Auth answers, then gates the console', async ({ browser }) => {
+  const reader = await seedReader(randomUUID());
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  try {
+    await signIn(page, reader.email, reader.title);
+
+    // Held until released; unroute would answer the held requests itself.
+    const held: Route[] = [];
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(ACCOUNT_LOOKUP, async (route) => {
+      held.push(route);
+      await released;
+      await route.continue();
+    });
+    await page.goto('/admin');
+
+    // The operator gate no longer runs in a load function, which held back
+    // every layout (root included) and left the screen blank.
+    const navigation = page.getByRole('navigation', { name: 'Primary navigation' });
+    await expect(navigation.getByRole('button', { name: '+ Add book', exact: true })).toBeDisabled();
+    await expect(page.getByText('Opening your library…')).toBeAttached();
+    await expect.poll(() => held.length).toBeGreaterThan(0);
+
+    release();
+    // A reader who is not the operator gets the not-found text, inside the app.
+    await expect(page.getByRole('heading', { name: '404', exact: true })).toBeVisible();
+    await expect(page.getByText('Not Found', { exact: true })).toBeVisible();
+    await expect(navigation.getByRole('button', { name: '+ Add book', exact: true })).toBeEnabled();
+  } finally {
+    await context.close();
+    await reader.cleanup();
+  }
+});
+
 test('an anonymous public profile loads without Auth, App Check or Firestore', async ({ browser }) => {
   const context = await browser.newContext();
   const page = await context.newPage();

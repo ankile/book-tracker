@@ -112,19 +112,17 @@ import {
   type EditionRead,
 } from './wordEstimateReads.ts';
 import { reloadOnFirestoreAssertion } from './firestoreRecovery.ts';
+import { ownsCacheOutright } from './cacheOwnership.ts';
 
 // Persistent local cache makes the app work offline: snapshots serve from
 // IndexedDB and writes queue locally, syncing when connectivity returns.
-// The installed iPhone app (navigator.standalone) only ever has one window,
-// and its storage is separate from Safari's, so it skips multi-tab primary
-// election — the part of the cache most exposed to WebKit IndexedDB
-// failures — and takes ownership outright, which also lets a reloaded page
-// take over from the one it replaces. Browser tabs keep multi-tab sync.
-const standalone = typeof navigator !== 'undefined'
-  && (navigator as Navigator & { standalone?: boolean }).standalone === true;
+// The installed iPhone/iPad app takes single-tab ownership of the cache;
+// browser tabs and Mac web apps keep multi-tab sync (cacheOwnership.ts).
+const singleWindow = typeof navigator !== 'undefined'
+  && ownsCacheOutright(navigator as Navigator & { standalone?: boolean });
 const db = initializeFirestore(app, {
   localCache: persistentLocalCache({
-    tabManager: standalone
+    tabManager: singleWindow
       ? persistentSingleTabManager({ forceOwnership: true })
       : persistentMultipleTabManager(),
   }),

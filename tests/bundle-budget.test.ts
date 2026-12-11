@@ -6,7 +6,7 @@ import { gzipSync } from 'node:zlib';
 
 // Vite's build manifest: every chunk with its static imports, so the code a
 // route loads before it can render is the static closure of its entries.
-interface ManifestChunk { file: string; imports?: string[]; isEntry?: boolean; name?: string }
+interface ManifestChunk { file: string; imports?: string[]; dynamicImports?: string[]; isEntry?: boolean; name?: string; src?: string }
 const manifest: Record<string, ManifestChunk> = JSON.parse(
   readFileSync('.svelte-kit/output/client/.vite/manifest.json', 'utf8')
 );
@@ -15,7 +15,7 @@ const routeNodes = Object.fromEntries(
     .map(([, route, node]) => [route, `.svelte-kit/generated/client-optimized/nodes/${node}.js`])
 );
 
-function staticClosure(keys: string[]): string[] {
+function staticClosureKeys(keys: string[]): Set<string> {
   const seen = new Set<string>();
   const visit = (key: string) => {
     const chunk = manifest[key];
@@ -25,8 +25,16 @@ function staticClosure(keys: string[]): string[] {
     for (const imported of chunk.imports ?? []) visit(imported);
   };
   keys.forEach(visit);
-  return [...seen].map((key) => join('public', manifest[key].file));
+  return seen;
 }
+
+function staticClosure(keys: string[]): string[] {
+  return [...staticClosureKeys(keys)].map((key) => join('public', manifest[key].file));
+}
+
+// A chunk's stable name: its source path, or for a merged chunk (keyed by
+// content hash) the name Rollup gave it.
+const label = (key: string) => manifest[key].src ?? `chunk:${manifest[key].name}`;
 
 const entryKeys = Object.keys(manifest).filter((key) => manifest[key].file.startsWith('_app/immutable/entry/'));
 const rootLayout = '.svelte-kit/generated/client-optimized/nodes/0.js';
@@ -159,4 +167,29 @@ test('an anonymous public profile visit loads neither Auth nor App Check', () =>
   // firebase/profileDecoders.ts, which imports nothing from Firestore.
   const bytes = gzipTotal(files);
   assert.ok(bytes <= 75 * 1024, `Public profile route is ${(bytes / 1024).toFixed(1)} KiB`);
+});
+
+test('the public profile route can reach only its known dynamic imports', () => {
+  // The static closure above bounds what loads before the page renders; a
+  // dynamic import run on every visit would load just the same but escape it.
+  // SvelteKit's router (app.js) holds one lazy import per route node plus
+  // the error template and loads only the matched route's. Beyond those the
+  // closure may reach exactly two, both conditional: the root layout's
+  // AppShell (signed-in routes only) and the profile page's Database owner
+  // fallback (an owner whose profile the renderer did not inline). A new
+  // entry here is code a profile visit can load: check it is conditional
+  // before adding it.
+  const appRouter = '.svelte-kit/generated/client-optimized/app.js';
+  const closure = staticClosureKeys([...entryKeys, rootLayout, routeNodes['/profiles/[username]']]);
+  const fromRouter = new Set<string>();
+  const fromApp = new Set<string>();
+  for (const key of closure) {
+    for (const imported of manifest[key].dynamicImports ?? []) {
+      (key === appRouter ? fromRouter : fromApp).add(label(imported));
+    }
+  }
+  for (const imported of fromRouter) {
+    assert.match(imported, /^\.svelte-kit\/generated\/(?:client-optimized\/nodes\/\d+|shared\/error-template)\.js$/);
+  }
+  assert.deepEqual([...fromApp].sort(), ['chunk:db', 'src/lib/components/AppShell.svelte']);
 });
