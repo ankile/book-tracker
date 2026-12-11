@@ -24,9 +24,11 @@ let stopLaunchHandover = () => {};
 // same tick). `waiting` is a live attribute: it fills in when an install
 // finishes, without a new lookup.
 let registration: ServiceWorkerRegistration | undefined;
-// Set once another worker has taken control of this page since it loaded:
-// another tab handed over to a new release, and this page still runs the
-// old one. Nothing is left waiting, yet a full load lands on the new release.
+// Set once a new worker has replaced the one that controlled this page:
+// another tab (or a launch handover the page held) handed over to a new
+// release, and this page still runs the old one. Nothing is left waiting,
+// yet a full load lands on the new release. A first install's worker
+// claiming a page nothing controlled is the page's own release, not a new one.
 let controllerReplaced = false;
 
 // An installed app kept in memory never reloads by itself, and the service
@@ -48,8 +50,10 @@ export function checkForUpdatesOnResume(): () => void {
       })
     );
   };
+  let controlled = Boolean(navigator.serviceWorker?.controller);
   const onControllerChange = () => {
-    controllerReplaced = true;
+    if (controlled) controllerReplaced = true;
+    controlled = true;
   };
   document.addEventListener('visibilitychange', onVisibilityChange);
   navigator.serviceWorker?.addEventListener('controllerchange', onControllerChange);
@@ -81,7 +85,8 @@ export function loadNewReleaseOnNavigate(navigation: {
   willUnload: boolean;
   cancel(): void;
 }): void {
-  if (!updated.current || navigation.willUnload || navigation.to === null) return;
+  // A replaced controller is itself a newer release, before any version check says so.
+  if (!(updated.current || controllerReplaced) || navigation.willUnload || navigation.to === null) return;
   if (navigation.type !== 'link' || navigation.to.url.pathname === navigation.from?.url.pathname) return;
   const container = navigator.serviceWorker;
   const waiting = registration?.waiting ?? null;

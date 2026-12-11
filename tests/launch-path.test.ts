@@ -187,7 +187,7 @@ function fakeServiceWorker(options: { waiting: boolean; activates: boolean; cont
     // install finishes.
     finishInstall: () => { registration.waiting = makeWaiting(); },
     container: {
-      controller: options.controlled === false ? null : {},
+      controller: (options.controlled === false ? null : {}) as object | null,
       ready: Promise.resolve(registration),
       getRegistration: async () => registration,
       addEventListener: (type: string, listener: () => void) => { if (type === 'controllerchange') listeners.add(listener); },
@@ -402,7 +402,11 @@ function launchWorker(options: { waiting?: boolean; activates?: boolean; control
     messages,
     registration,
     startInstall,
-    takeControl: () => { for (const listener of controllerListeners) listener(); },
+    // The waiting worker activates and takes control, as the browser does.
+    takeControl: () => {
+      registration.waiting = null;
+      for (const listener of controllerListeners) listener();
+    },
     container: {
       controller: options.controlled === false ? null : {},
       ready: Promise.resolve(registration),
@@ -602,9 +606,12 @@ test('a stop filed before the launch handover starts keeps it from starting', as
 });
 
 test('a stop filed while the new worker is taking over keeps the page: no reload under the stop flow', async () => {
-  const { holdLaunchRelease, loadNewReleaseAtLaunch: launch } = await freshAppUpdate('held-in-flight');
+  const {
+    checkForUpdatesOnResume: resume, holdLaunchRelease, loadNewReleaseAtLaunch: launch, loadNewReleaseOnNavigate: onNavigate,
+  } = await freshAppUpdate('held-in-flight');
   const worker = launchWorker({ waiting: true, activates: false });
   const browser = launchBrowser(worker.container);
+  const unmount = resume();
   launch();
   await settle();
   assert.deepEqual(worker.messages, ['book-tracker:skip-waiting'], 'the handover is in flight');
@@ -613,6 +620,48 @@ test('a stop filed while the new worker is taking over keeps the page: no reload
   worker.takeControl();
   await settle();
   assert.equal(browser.reloads(), 0);
+  // The page now runs the old release under the new worker. No version
+  // check has run (updated.current is false), yet the next link tap loads
+  // the new release.
+  updatedState.current = false;
+  const nav = navigation('https://book.test/finished');
+  onNavigate(nav);
+  assert.equal(nav.cancelled(), 1);
+  await settle(0);
+  assert.equal(browser.location.href, 'https://book.test/finished');
+  unmount();
+});
+
+test('a first install claiming the page is its own release: link taps stay client-side', async () => {
+  const { checkForUpdatesOnResume: resume, loadNewReleaseOnNavigate: onNavigate } = await freshAppUpdate('first-install');
+  const worker = fakeServiceWorker({ waiting: false, activates: false, controlled: false });
+  const browser = installBrowser(worker.container);
+  const unmount = resume();
+  await settle(0);
+  // The first worker claims the page (clients.claim).
+  worker.container.controller = {};
+  worker.takeControl();
+  // A newer release ships while its worker is still installing: the
+  // current worker would answer a full load with this same release.
+  updatedState.current = true;
+  try {
+    const nav = navigation('https://book.test/finished');
+    onNavigate(nav);
+    assert.equal(nav.cancelled(), 0);
+    await settle(0);
+    assert.equal(browser.location.href, 'https://book.test/');
+    // Later another tab hands over to that release: this page's worker is
+    // now replaced, and the next tap loads the new release.
+    worker.takeControl();
+    const later = navigation('https://book.test/me');
+    onNavigate(later);
+    assert.equal(later.cancelled(), 1);
+    await settle(0);
+    assert.equal(browser.location.href, 'https://book.test/me');
+  } finally {
+    updatedState.current = false;
+  }
+  unmount();
 });
 
 test('a page whose worker another tab replaced loads the new release on the next link tap', async () => {
