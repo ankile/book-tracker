@@ -1,0 +1,332 @@
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { registerHooks } from 'node:module';
+import test from 'node:test';
+import { FirebaseError } from 'firebase/app';
+import { get } from 'svelte/store';
+import { TIME_TRACKING_ACTIONS } from '../shared/time-tracking-api.ts';
+import type { Connection } from '../shared/timeTracking.ts';
+
+// The real client timer modules (timerStart, timerWarmup, timeTracking,
+// timer-recovery) run against the fixture's callables and server documents.
+const fixture = new URL('./fixtures/timer-client-mocks.ts', import.meta.url).href;
+const mocked = [
+  '/src/lib/firebase/functions.ts',
+  '/src/lib/firebase/auth.ts',
+  '/src/lib/firebase/db.ts',
+  '/src/lib/firebase/timerOutbox.ts',
+];
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'firebase/firestore') return { url: fixture, shortCircuit: true };
+    const resolved = nextResolve(specifier, context);
+    if (mocked.some((path) => resolved.url.endsWith(path))) return { url: fixture, shortCircuit: true };
+    return resolved;
+  },
+});
+
+class Target extends EventTarget {
+  visibilityState: 'visible' | 'hidden' = 'visible';
+}
+const windowTarget = Object.assign(new EventTarget(), {
+  setInterval: (fn: () => void, ms: number) => setInterval(fn, ms),
+  clearInterval: (id: ReturnType<typeof setInterval>) => clearInterval(id),
+});
+const documentTarget = new Target();
+Object.defineProperty(globalThis, 'window', { value: windowTarget, configurable: true });
+Object.defineProperty(globalThis, 'document', { value: documentTarget, configurable: true });
+Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurable: true });
+
+const mocks = await import(fixture);
+const { state, reset, userStore, booksStore } = mocks;
+const { startTimerV2 } = await import('../src/lib/firebase/timerStart.ts');
+const { warmTimerCallables, forgetTimerContext, CONTEXT_FRESH_MS } = await import('../src/lib/firebase/timerWarmup.ts');
+const { startTimerRecovery, recoveryNeeded } = await import('../src/lib/timer-recovery.ts');
+const { errors, clearErrors } = await import('../src/lib/stores/errors.ts');
+
+const settle = async () => {
+  for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
+const threeggle: Connection = {
+  provider: 'threeggle', revision: 'rev-1', serviceId: 'svc', accountId: 'acct', projectId: 'proj',
+};
+const toggl: Connection = {
+  provider: 'toggl', revision: 'legacy', accountId: 'legacy', workspaceId: 1, projectId: 2,
+};
+const entry = (key: string, description: string) => ({
+  key, version: `${key}-v1`, description, projectId: null, startTime: 1_700_000_000_000, endTime: null,
+});
+type Entry = ReturnType<typeof entry>;
+const contextAnswer = (current: Entry | null) => ({
+  context: {
+    serviceId: 'svc', accountId: 'acct', actions: [...TIME_TRACKING_ACTIONS], serverTime: 1_700_000_000_000,
+    current, readiness: 'ready', limits: { maxIntervalDurationMs: 2678400000, maxOverlapReadDocuments: 256 },
+  },
+  projects: [],
+});
+type AcceptData = { intent: { operationId: string }; expectedRunning: unknown };
+// An accept the server took: its acknowledgement, and Threeggle's receipt.
+function serverAccepts(receipt: (operationId: string) => unknown) {
+  state.handlers.set('accept', (data: unknown) => {
+    const { intent } = data as AcceptData & { intent: Record<string, unknown> };
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    state.docs.set(`users/reader/timerOperations/${intent.operationId}`, { intent });
+    const response = receipt(intent.operationId as string);
+    if (response !== undefined) state.docs.set(`users/reader/timeTrackingResults/${intent.operationId}`, { response });
+    return { accepted: true, operationId: intent.operationId };
+  });
+}
+const runningChanged = (current: Entry | null) => (requestId: string) => ({
+  apiVersion: 1, ok: false, requestId,
+  error: { code: 'running_changed', message: 'The running activity changed.', details: { current } },
+});
+const started = (requestId: string) => ({
+  apiVersion: 1, ok: true, requestId,
+  result: { disposition: 'started', entry: entry('reading', 'Reading'), previousEntry: null },
+});
+const accepts = () => state.calls.filter((call: { name: string; data: unknown }) =>
+  call.name === 'accept' && !(call.data as { warmup?: true }).warmup) as { data: AcceptData }[];
+const callsNamed = (name: string) => state.calls.filter((call: { name: string }) => call.name === name);
+
+function start(connection: Connection, answers: boolean[] = []) {
+  const prompts: string[] = [];
+  const done = startTimerV2({
+    uid: 'reader', bookId: 'book-1', title: 'Dune', connection,
+    confirmSwitch: (description: string) => {
+      prompts.push(description);
+      const answer = answers.shift();
+      if (answer === undefined) throw new Error('Unexpected switch prompt.');
+      return answer;
+    },
+    starting: () => {},
+  });
+  return { prompts, done };
+}
+
+test.beforeEach(() => {
+  reset();
+  forgetTimerContext();
+  clearErrors();
+});
+
+test('a start sent during the accept warm-up waits for it instead of booting a second instance', async () => {
+  const warm = deferred<unknown>();
+  state.handlers.set('accept', (data: unknown) =>
+    (data as { warmup?: true }).warmup ? warm.promise : { accepted: true });
+  // Far from every earlier warm-up, so this one fires.
+  warmTimerCallables(false, Date.now() + 3_600_000);
+  const { done } = start(toggl);
+  await settle();
+  assert.equal(callsNamed('accept').length, 1, 'only the warm-up is in flight');
+  warm.resolve({ warm: true });
+  await done;
+  await settle();
+  assert.equal(accepts().length, 1, 'the real accept follows the settled warm-up');
+});
+
+test('a fresh prefetched context answers the tap without a second context call', async () => {
+  const context = deferred<unknown>();
+  state.handlers.set('context', () => context.promise);
+  serverAccepts(started);
+  warmTimerCallables(true);
+  const { done, prompts } = start(threeggle);
+  await settle();
+  assert.equal(accepts().length, 0, 'the tap waits for the in-flight prefetch');
+  context.resolve(contextAnswer(null));
+  await done;
+  assert.equal(callsNamed('context').length, 1);
+  assert.deepEqual(prompts, []);
+  assert.equal(accepts()[0].data.expectedRunning, null);
+});
+
+test('a snapshot older than the freshness bound is fetched again on the tap', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  serverAccepts(started);
+  warmTimerCallables(true, Date.now() - CONTEXT_FRESH_MS - 1);
+  await start(threeggle).done;
+  assert.equal(callsNamed('context').length, 2);
+});
+
+test('a running activity asks before switching and sends what the reader confirmed', async () => {
+  state.handlers.set('context', () => contextAnswer(entry('work', 'Deep work')));
+  serverAccepts(started);
+  const { done, prompts } = start(threeggle, [true]);
+  await done;
+  assert.deepEqual(prompts, ['Deep work']);
+  assert.deepEqual(accepts().map((call) => call.data.expectedRunning), [{ key: 'work', version: 'work-v1' }]);
+
+  reset();
+  state.handlers.set('context', () => contextAnswer(entry('work', 'Deep work')));
+  await start(threeggle, [false]).done;
+  assert.equal(accepts().length, 0, 'declining starts nothing');
+});
+
+test('a stale snapshot that missed a running activity re-prompts with what Threeggle reports', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  let refusals = 1;
+  serverAccepts((id) => (refusals-- > 0 ? runningChanged(entry('work', 'Deep work'))(id) : started(id)));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  warmTimerCallables(true);
+  const { done, prompts } = start(threeggle, [true]);
+  await done;
+  assert.deepEqual(prompts, ['Deep work'], 'the refusal asks before switching');
+  const sent = accepts();
+  assert.deepEqual(sent.map((call) => call.data.expectedRunning), [null, { key: 'work', version: 'work-v1' }]);
+  assert.deepEqual(callsNamed('acknowledge').map((call: { data: unknown }) => call.data),
+    [{ operationId: sent[0].data.intent.operationId, remoteChecked: true }],
+    'the refused start leaves no recovery row');
+});
+
+test('declining the re-prompt after a refused start starts nothing more', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  serverAccepts(runningChanged(entry('work', 'Deep work')));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  await start(threeggle, [false]).done;
+  assert.equal(accepts().length, 1);
+});
+
+test('a snapshot showing an activity that has since stopped starts without asking again', async () => {
+  state.handlers.set('context', () => contextAnswer(entry('work', 'Deep work')));
+  let refusals = 1;
+  serverAccepts((id) => (refusals-- > 0 ? runningChanged(null)(id) : started(id)));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  const { done, prompts } = start(threeggle, [true]);
+  await done;
+  assert.deepEqual(prompts, ['Deep work']);
+  assert.deepEqual(accepts().map((call) => call.data.expectedRunning), [{ key: 'work', version: 'work-v1' }, null]);
+});
+
+for (const code of ['functions/unavailable', 'functions/deadline-exceeded', 'functions/internal']) {
+  test(`an unreachable Threeggle context (${code}) starts a local timer like an offline tap`, async () => {
+    state.handlers.set('context', () => { throw new FirebaseError(code, 'Threeggle is down.'); });
+    await start(threeggle).done;
+    assert.equal(accepts().length, 0);
+    assert.equal(state.batches.length, 1, 'the durable local start was written');
+    const timer = (state.batches[0] as [string, string, { activeTimer?: { state: string } }][])
+      .find(([op, path]) => op === 'update' && path === 'users/reader/books/book-1')?.[2].activeTimer;
+    assert.equal(timer?.state, 'local');
+    assert.match(get(errors)[0].message, /could not be reached/);
+  });
+}
+
+test('a context refusal that is not about reachability still fails the start', async () => {
+  state.handlers.set('context', () => {
+    throw new FirebaseError('functions/failed-precondition', 'Repair your Threeggle credential in settings.');
+  });
+  await assert.rejects(start(threeggle).done, /Repair your Threeggle credential/);
+  assert.equal(state.batches.length, 0);
+});
+
+test('recovery is needed for saved operations, a connection, or a version 2 timer only', () => {
+  assert.equal(recoveryNeeded(0, null, []), false);
+  assert.equal(recoveryNeeded(0, {}, [{ activeTimer: null }]), false);
+  assert.equal(recoveryNeeded(1, null, []), true);
+  assert.equal(recoveryNeeded(0, { toggl: { workspaceId: 1, projectId: 2 } }, []), true);
+  assert.equal(recoveryNeeded(0, { timeTracking: threeggle }, []), true);
+  const v2 = {
+    version: 2, timerId: 't', operationId: 'o', connection: { provider: 'none', revision: 'legacy' }, state: 'local',
+    start: '2026-12-10T08:00:00.000Z', claimedAt: 0, remote: null, queueId: null, errorCode: null,
+  } as const;
+  assert.equal(recoveryNeeded(0, null, [{ activeTimer: v2 }]), true);
+});
+
+// Recovery holds a five-minute interval; stop it even when an assertion
+// fails, or the test process never exits.
+async function recovering(check: () => Promise<void>): Promise<void> {
+  const stop = startTimerRecovery('reader');
+  try {
+    await check();
+  } finally {
+    stop();
+    documentTarget.visibilityState = 'visible';
+  }
+}
+
+test('recovery skips an unconnected reader with nothing saved and runs for a connected one', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  userStore.set(null);
+  booksStore.set([]);
+  await recovering(settle);
+  assert.equal(callsNamed('sweep').length, 0);
+
+  userStore.set({ timeTracking: threeggle });
+  await recovering(settle);
+  assert.equal(callsNamed('sweep').length, 1);
+});
+
+test('recovery waits while hidden and runs when the app returns to the foreground', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  documentTarget.visibilityState = 'hidden';
+  await recovering(async () => {
+    await settle();
+    assert.equal(callsNamed('sweep').length, 0, 'a hidden tab does not sweep');
+    documentTarget.visibilityState = 'visible';
+    documentTarget.dispatchEvent(new Event('visibilitychange'));
+    await settle();
+    assert.equal(callsNamed('sweep').length, 1, 'returning to the foreground recovers at once');
+  });
+});
+
+for (const last of ['profile', 'books'] as const) {
+  test(`recovery starts once the profile and books first load (${last} last)`, async () => {
+    state.handlers.set('sweep', () => ({ processed: 0 }));
+    userStore.set(undefined);
+    booksStore.set(undefined);
+    await recovering(async () => {
+      await settle();
+      assert.equal(callsNamed('sweep').length, 0, 'nothing is known yet');
+      if (last === 'profile') {
+        booksStore.set([]);
+        userStore.set({ timeTracking: threeggle });
+      } else {
+        userStore.set({ timeTracking: threeggle });
+        booksStore.set([]);
+      }
+      await settle();
+      assert.equal(callsNamed('sweep').length, 1);
+    });
+  });
+}
+
+// Source checks: functions.ts reads import.meta.env at load, and BookList is
+// a component, so neither runs in node.
+const functionsSource = readFileSync('src/lib/firebase/functions.ts', 'utf8');
+
+test('callables the UI awaits on a tap carry the ten-second deadline', () => {
+  assert.match(functionsSource, /export const INTERACTIVE_TIMEOUT_MS = 10_000;/);
+  for (const name of [
+    'timetracking-context', 'timetracking-accept', 'timetracking-inspect',
+    'catalog-workreaders', 'catalog-search', 'booksapi-lookupisbn',
+  ]) {
+    assert.match(functionsSource, new RegExp(`\\(fns, '${name}', interactive\\)`), name);
+  }
+  assert.match(functionsSource, /\(fns, 'timetracking-sweep', \{ timeout: SWEEP_TIMEOUT_MS \}\)/);
+});
+
+test('only admin code imports the admin callables and their decoders', () => {
+  assert.doesNotMatch(functionsSource, /adminCatalog/);
+  const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? files(join(dir, entry.name)) : [join(dir, entry.name)]);
+  const importers = files('src').filter((file) =>
+    /\.(ts|svelte)$/.test(file) && /firebase\/adminFunctions\.ts/.test(readFileSync(file, 'utf8')));
+  assert.ok(importers.length > 0);
+  for (const file of importers) {
+    assert.match(file, /^src\/(routes\/admin\/|lib\/components\/admin\/|lib\/admin\.ts$)/, file);
+  }
+});
+
+test('the finished list opens no timer-controls listener and renders in pages', () => {
+  const source = readFileSync('src/lib/components/BookList.svelte', 'utf8');
+  assert.match(source, /if \(finished\) return; \/\/ timer UI never renders on the finished list\n\s*return watchTimerControls\(/);
+  assert.match(source, /\{#each shownBooks as book \(book\.id\)\}/);
+  assert.match(source, /let shownBooks = \$derived\(finished \? books\.slice\(0, finishedShown\) : books\);/);
+});

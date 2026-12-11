@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { adminReview } from '$lib/firebase/functions.ts';
+  import { adminReview } from '$lib/firebase/adminFunctions.ts';
 
   // One button that marks (or unmarks) works or authors reviewed through
   // the admin.review callable. Ids beyond one call's page go as further

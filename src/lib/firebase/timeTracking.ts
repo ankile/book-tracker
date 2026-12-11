@@ -10,6 +10,7 @@ import { FirebaseError } from "firebase/app";
 import { db } from "./db.ts";
 import { auth } from "./auth.ts";
 import { timerAccept, timerClear, timerReplace } from "./functions.ts";
+import { acceptWarmupSettled } from "./timerWarmup.ts";
 import {
   listOutbox,
   putOutbox,
@@ -38,7 +39,10 @@ import {
   decodeTimeTrackingResponse,
   wireRecord,
 } from "../../../shared/time-tracking-api.ts";
-import type { TimeTrackingContext } from "../../../shared/time-tracking-api.ts";
+import type {
+  TimeTrackingContext,
+  TimeTrackingEntry,
+} from "../../../shared/time-tracking-api.ts";
 import { addError } from "../stores/errors.ts";
 
 export function isTimerV2(timer: unknown): timer is TimerV2 {
@@ -186,6 +190,9 @@ async function sendRow(row: OutboxRecord): Promise<void> {
   belongs(row.uid);
   if (row.method === "batch") return commitLocal(row);
   if (row.method === "accept") {
+    // A call sent while the warm-up is in flight would boot a second
+    // instance; the warm one answers sooner.
+    await acceptWarmupSettled();
     await timerAccept({
       intent: row.intent,
       expectedRunning: row.expectedRunning,
@@ -427,6 +434,27 @@ export async function reconcileTimerOutbox(uid: string): Promise<void> {
       if (await accepted(row)) await removeOutbox(uid, row.id);
     }
   });
+}
+// Threeggle refuses a start whose expectedRunning no longer matches its
+// running activity, atomically and with that activity in the receipt. The
+// accept callable records the receipt before it returns, so a start it
+// accepted reads it here: the running activity when the start was refused
+// as running_changed, otherwise null.
+export async function refusedStart(
+  uid: string,
+  operationId: string,
+): Promise<{ current: TimeTrackingEntry | null } | null> {
+  belongs(uid);
+  const result = await getDocFromServer(
+    doc(db, "users", uid, "timeTrackingResults", operationId),
+  );
+  if (!result.exists() || result.get("response") === undefined) return null;
+  const response = decodeTimeTrackingResponse(result.get("response"));
+  if (response.ok || response.error.code !== "running_changed") return null;
+  const details = response.error.details;
+  if (details === undefined || !("current" in details))
+    throw new Error("Threeggle refused the start without its running activity.");
+  return { current: details.current };
 }
 export function pendingOperation(
   uid: string,
