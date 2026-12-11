@@ -83,6 +83,16 @@ export interface ProfileNames {
   familyName: string;
 }
 
+// What a save makes of the form's fields (saveProfile): a slug is
+// trimmed and lower-cased, a name trimmed, its runs of whitespace joined
+// and capped at 50 characters.
+export function profileSlugInput(slug: string): string {
+  return slug.trim().toLowerCase();
+}
+export function profileNameInput(name: string): string {
+  return name.trim().replace(/\s+/g, ' ').slice(0, 50);
+}
+
 // The names a save writes: those that differ from the latest profile this
 // device has (its listener's last snapshot). Diffing against what the form
 // was seeded with instead would drop a name the user typed back after
@@ -98,17 +108,19 @@ export function changedNames(
 }
 
 // The form's names once a new profile snapshot arrives. A name the user
-// has not edited (still the previous snapshot's) follows the new one, so
-// the form shows what the server has and a save leaves it alone; a name
-// being edited keeps what the user typed.
+// has not edited (one a save would make the previous snapshot's) follows
+// the new one, so the form shows what the server has and a save leaves it
+// alone; a name being edited keeps what the user typed. Compared as a save
+// would write them: a stray space must not keep a stale name that a save
+// would then write over another device's.
 export function followServerNames(
   form: ProfileNames,
   previous: ProfileNames,
   latest: ProfileNames,
 ): ProfileNames {
   return {
-    givenName: form.givenName === previous.givenName ? latest.givenName : form.givenName,
-    familyName: form.familyName === previous.familyName ? latest.familyName : form.familyName,
+    givenName: profileNameInput(form.givenName) === previous.givenName ? latest.givenName : form.givenName,
+    familyName: profileNameInput(form.familyName) === previous.familyName ? latest.familyName : form.familyName,
   };
 }
 
@@ -135,19 +147,28 @@ export function profileFormOf(
     : { givenName: profile.givenName, familyName: profile.familyName, slug: profile.username };
 }
 
-// The form once a new profile snapshot arrives: the names as
-// followServerNames moves them, and the slug the same way. A slug left as
-// the previous snapshot had it follows the new one, so a save neither
-// renames the profile back to a slug another device moved it from nor
-// renames it to the default; a slug being edited keeps what the user typed.
+// The form, and the snapshot form it now follows, once a new profile
+// snapshot arrives: the names as followServerNames moves them, and the
+// slug the same way. A slug a save would leave as the previous snapshot
+// had it follows the new one, so a save neither renames the profile back
+// to a slug another device moved it from nor renames it to the default; a
+// slug being edited keeps what the user typed. A profile that is gone
+// (null: deleted on this device or another) moves nothing: the form keeps
+// its values for a new profile, and still follows the last snapshot.
 export function followServerProfile(
   form: ProfileForm,
   previous: ProfileForm,
-  latest: ProfileForm,
-): ProfileForm {
+  profile: Pick<Profile, 'givenName' | 'familyName' | 'username'> | null,
+  defaultSlug: string,
+): { form: ProfileForm; previous: ProfileForm } {
+  if (profile === null) return { form, previous };
+  const latest = profileFormOf(profile, defaultSlug);
   return {
-    ...followServerNames(form, previous, latest),
-    slug: form.slug === previous.slug ? latest.slug : form.slug,
+    form: {
+      ...followServerNames(form, previous, latest),
+      slug: profileSlugInput(form.slug) === previous.slug ? latest.slug : form.slug,
+    },
+    previous: latest,
   };
 }
 

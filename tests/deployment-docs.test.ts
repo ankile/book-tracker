@@ -127,7 +127,7 @@ test('the README documents the current routine release without completed migrati
   assert.match(order, /a later step can still stop a release once the\s+Firestore rules and indexes are live/);
   assert.match(deployment, /`pages:check`, `pages:deploy` and `pages:activate` use the\s+operator's own wrangler login/);
   assert.match(deployment, /waits until every entry it read\s+has expired, not only the short one, and primes again/);
-  assert.match(deployment, /first read hits an entry that expires before its\s+second read is a short priming too/);
+  assert.match(deployment, /first read\s+hits and whose second read misses \(the entry expired or was evicted, or\s+another edge location answered\) is a short priming too/);
   assert.match(deployment, /refuses when neither read of a path\s+carries an `Age` header/);
   assert.match(deployment, /refuses a working tree with\s+staged, unstaged or untracked changes/i);
   assert.match(deployment, /carries the live release's bundle files into the upload/i);
@@ -341,9 +341,12 @@ test('the release script guards, checks the Pages artifacts and login, sets App 
   // The artifact check and a read that needs the operator's wrangler login
   // to reach the Pages account, before anything is deployed. A bare
   // `wrangler whoami` exits 0 when logged out, so it would not stop anything.
+  // Its stdin is closed: wrangler is interactive only when stdin is a TTY,
+  // and an interactive wrangler without a login opens its browser login and
+  // waits instead of failing.
   assert.equal(
     scripts['pages:check'],
-    'npm run test:artifacts && CLOUDFLARE_ACCOUNT_ID=a4fbfab9b7c5684af44072de53f22b88 npm exec --yes --package wrangler@4.127.1 -- wrangler pages project list',
+    'npm run test:artifacts && CLOUDFLARE_ACCOUNT_ID=a4fbfab9b7c5684af44072de53f22b88 npm exec --yes --package wrangler@4.127.1 -- wrangler pages project list < /dev/null',
   );
   // One wrangler version and one account for every Pages step.
   const wranglers = Object.values(scripts).flatMap((script) => [...script.matchAll(/wrangler@[^\s]+/g)].map((match) => match[0]));

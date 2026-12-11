@@ -163,10 +163,13 @@ export async function primeStagedRelease(
         // sent, and no later than it arrived.
         primedUntil = Math.min(primedUntil, sentAt + RENDERED_EDGE_TTL_MS);
         clearedBy = Math.max(clearedBy, receivedAt + RENDERED_EDGE_TTL_MS);
-        // After a first read that hit: that entry expired before this read,
-        // so the edge does cache the path, but no entry it holds now is
-        // proven. The hit's bound below already lies before this read, so
-        // the priming is short and activation primes again.
+        // After a first read that hit: that entry left the edge before this
+        // read (it expired, was evicted, or another edge location answered),
+        // so the edge does cache the path, but no hit has proven the entry
+        // this miss stored. The hit's own bound may still lie minutes ahead
+        // when the entry was evicted early, so the priming is made short
+        // here, whatever that Age said, and activation primes again.
+        if (firstHit) primedUntil = Math.min(primedUntil, sentAt);
       } else {
         // A hit: the entry was stored no earlier than Age before the read
         // was sent, plus the second Age truncates, and no later than Age

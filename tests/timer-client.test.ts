@@ -491,7 +491,7 @@ test('a warm-up answered with a malformed clock still settles the wait, and show
   assert.equal(accepts().length, 1, 'the accept after the bad warm-up was sent');
   assert.equal(knownClockOffset(), null, 'the malformed sample was not kept');
   assert.deepEqual(get(errors).map((error: { message: string }) => error.message),
-    ['The timer server sent an invalid clock reply (TypeError: Invalid server clock.).']);
+    ['The timer server sent an invalid clock reply: TypeError: Invalid server clock.']);
   assert.deepEqual(unhandled, [], 'nothing reaches the global rejection handlers');
 });
 

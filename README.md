@@ -309,7 +309,7 @@ The order follows what each side needs of the other:
 | Step | Why it comes here |
 | --- | --- |
 | `release:guard -- --firestore-indexes` | An uncommitted tree, a misdirecting Functions dotenv file, index drift, a missing Firebase CLI login and a network failure stop the release before anything is deployed. |
-| `pages:check` | Stale generated artifacts and a missing or wrong wrangler login stop it before anything is deployed too, instead of inside `pages:deploy` after the rules are live. `pages:deploy` runs the check again, so it is safe on its own. |
+| `pages:check` | Stale generated artifacts and a missing or wrong wrangler login stop it before anything is deployed too, instead of inside `pages:deploy` after the rules are live. The login check runs with its input closed, so a missing login fails instead of opening wrangler's browser login and waiting. `pages:deploy` runs the check again, so it is safe on its own. |
 | `release:appcheck` | A configuration change that every client works with. |
 | `deploy:firestore`, then `release:indexes` | The new client needs the new rules (its timer batches write fields the old rules refuse) and the new composite indexes (a query on an index still building fails). The new rules must accept the released client anyway, because a device keeps its bundle until it navigates, so they go first, and the site waits until every index is `READY`. |
 | `pages:deploy` | The site goes live with the worker's staged key. |
@@ -457,8 +457,10 @@ then expire before `release:verify` reads the edge. When they last less
 than three minutes more, `pages:activate` waits until every entry it read
 has expired, not only the short one, and primes again, so both paths miss
 together and its own reads store fresh entries. After three short primings
-it refuses. A path whose first read hits an entry that expires before its
-second read is a short priming too. It refuses when neither read of a path
+it refuses. Each wait lasts up to about five minutes (the edge's TTL plus
+a few seconds), so a refusal can take about ten. A path whose first read
+hits and whose second read misses (the entry expired or was evicted, or
+another edge location answered) is a short priming too. It refuses when neither read of a path
 carries an `Age` header: the edge served neither from its cache, so
 nothing is primed.
 

@@ -26,7 +26,7 @@
     "check:service-worker": "tsc --noEmit -p tsconfig.service-worker.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "pages:assemble": "node cloudflare/assemble.ts",
-    "pages:check": "npm run test:artifacts && CLOUDFLARE_ACCOUNT_ID=a4fbfab9b7c5684af44072de53f22b88 npm exec --yes --package wrangler@4.127.1 -- wrangler pages project list",
+    "pages:check": "npm run test:artifacts && CLOUDFLARE_ACCOUNT_ID=a4fbfab9b7c5684af44072de53f22b88 npm exec --yes --package wrangler@4.127.1 -- wrangler pages project list < /dev/null",
     "pages:deploy": "npm run release:guard && npm run pages:check && npm run pages:assemble && npm run pages:upload",
     "pages:upload": "cd .pages-dist && CLOUDFLARE_ACCOUNT_ID=a4fbfab9b7c5684af44072de53f22b88 npm exec --yes --package wrangler@4.127.1 -- wrangler pages deploy . --project-name book-tracker --branch main",
     "pages:activate": "npm run release:guard && node cloudflare/activate.ts && npm run pages:upload",

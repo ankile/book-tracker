@@ -185,8 +185,9 @@ test('/me edits the profile through profileWrites.ts with only the changed field
   // The form is seeded from the first snapshot (or the default slug), and
   // a later snapshot moves every field the user has not edited, the slug
   // included.
-  assert.match(me, /const latest = profileFormOf\(profile, defaultProfileSlug\(username\)\);\s*if \(!profileFormSeeded\) \{\s*profileGivenName = latest\.givenName;\s*profileFamilyName = latest\.familyName;\s*profileSlug = latest\.slug;\s*profileServerForm = latest;/);
-  assert.match(me, /const form = followServerProfile\(\s*\{ givenName: profileGivenName, familyName: profileFamilyName, slug: profileSlug \},\s*profileServerForm,\s*latest,\s*\);\s*profileGivenName = form\.givenName;\s*profileFamilyName = form\.familyName;\s*profileSlug = form\.slug;\s*profileServerForm = latest;/);
+  assert.match(me, /if \(!profileFormSeeded\) \{\s*const seeded = profileFormOf\(profile, defaultProfileSlug\(username\)\);\s*profileGivenName = seeded\.givenName;\s*profileFamilyName = seeded\.familyName;\s*profileSlug = seeded\.slug;\s*profileServerForm = seeded;\s*profileFormSeeded = true;\s*return;\s*\}\s*const next = followServerProfile\(\s*\{ givenName: profileGivenName, familyName: profileFamilyName, slug: profileSlug \},\s*profileServerForm,\s*profile,\s*defaultProfileSlug\(username\),\s*\);\s*profileGivenName = next\.form\.givenName;\s*profileFamilyName = next\.form\.familyName;\s*profileSlug = next\.form\.slug;\s*profileServerForm = next\.previous;/);
+  // A save writes what these make of the fields, which the follow compares by.
+  assert.match(me, /const chosenSlug = profileSlugInput\(profileSlug\);\s*const chosenGiven = profileNameInput\(profileGivenName\);\s*const chosenFamily = profileNameInput\(profileFamilyName\);/);
   assert.match(me, /persistProfileWithFeedback\(\{ isPublic: input\.checked \}, !input\.checked\)/);
   assert.match(me, /persistProfileWithFeedback\(\{ removeLink: myProfile\.links\[index\] \}\)/);
 });

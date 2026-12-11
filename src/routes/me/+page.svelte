@@ -43,7 +43,7 @@
   import { LINK_TYPES, MAX_PROFILE_LINKS } from '$lib/utils/links.ts';
   import { acceptReportedWrite } from '$lib/utils/offlineWrite.ts';
   import {
-    changedNames, defaultProfileSlug, followServerProfile, profileFormOf, type ProfileEdits, type ProfileForm,
+    changedNames, defaultProfileSlug, followServerProfile, profileFormOf, profileNameInput, profileSlugInput, type ProfileEdits, type ProfileForm,
   } from '$lib/firebase/profileWrites.ts';
   import { FirebaseError } from 'firebase/app';
   import type { Author } from '$lib/interfaces/author.ts';
@@ -278,25 +278,25 @@
     const profile = myProfile;
     if (profile === undefined || !$user) return;
     untrack(() => {
-      const latest = profileFormOf(profile, defaultProfileSlug(username));
       if (!profileFormSeeded) {
-        profileGivenName = latest.givenName;
-        profileFamilyName = latest.familyName;
-        profileSlug = latest.slug;
-        profileServerForm = latest;
+        const seeded = profileFormOf(profile, defaultProfileSlug(username));
+        profileGivenName = seeded.givenName;
+        profileFamilyName = seeded.familyName;
+        profileSlug = seeded.slug;
+        profileServerForm = seeded;
         profileFormSeeded = true;
         return;
       }
-      if (profile === null) return;
-      const form = followServerProfile(
+      const next = followServerProfile(
         { givenName: profileGivenName, familyName: profileFamilyName, slug: profileSlug },
         profileServerForm,
-        latest,
+        profile,
+        defaultProfileSlug(username),
       );
-      profileGivenName = form.givenName;
-      profileFamilyName = form.familyName;
-      profileSlug = form.slug;
-      profileServerForm = latest;
+      profileGivenName = next.form.givenName;
+      profileFamilyName = next.form.familyName;
+      profileSlug = next.form.slug;
+      profileServerForm = next.previous;
     });
   });
 
@@ -316,9 +316,9 @@
     ) {
       throw new Error('Profile saving requires an authenticated user and loaded library data.');
     }
-    const chosenSlug = profileSlug.trim().toLowerCase();
-    const chosenGiven = profileGivenName.trim().replace(/\s+/g, ' ').slice(0, 50);
-    const chosenFamily = profileFamilyName.trim().replace(/\s+/g, ' ').slice(0, 50);
+    const chosenSlug = profileSlugInput(profileSlug);
+    const chosenGiven = profileNameInput(profileGivenName);
+    const chosenFamily = profileNameInput(profileFamilyName);
     if (!USERNAME_PATTERN.test(chosenSlug)) {
       profileError = 'Profile slug: 3–30 characters, lowercase letters, numbers, and dashes.';
       return;

@@ -500,9 +500,11 @@ test('activation primes the sitemap and its first profile through the staged wor
 });
 
 // On this edge a miss carries no Age header and a hit does (age: 0 right
-// after the store). A second read without one was not served from the
-// edge cache: nothing is primed, and verification would pass vacuously.
-test('activation refuses when the second read of a path is not an edge cache hit', async () => {
+// after the store). A second read without one, after a first that missed,
+// was not served from the edge cache: nothing is primed, and verification
+// would pass vacuously. (After a first read that hit, it is a short priming
+// instead; see below.)
+test('activation refuses when neither read of a path is an edge cache hit', async () => {
   const prime = async (answers: Parameters<typeof liveEdge>[0]) => primeStagedRelease(liveEdge(answers), STAGED, endpoints.site, () => T0);
   const uncached = await prime({ages: [null, null]});
   assert.deepEqual(uncached.problems, [
@@ -596,6 +598,14 @@ test('activation primes again when a path\'s first read hits an entry that expir
   // The sitemap's second read, a miss that arrived at T0 + 200, stored the
   // entry that lasts longest of those read: one stored no later than then.
   assert.equal(short.clearedBy, T0 + 200 + RENDERED_EDGE_TTL_MS);
+  // A young hit, then a miss: the edge dropped the entry early or another
+  // location answered. No hit followed the miss's store, so the priming is
+  // short whatever the first Age said.
+  const evicted = await primeStagedRelease(liveEdge({ages: [5, null], profileAges: [5, 5]}), STAGED, endpoints.site, () => T0);
+  assert.deepEqual(evicted.problems, []);
+  assert.ok(evicted.primedUntil <= T0, String(evicted.primedUntil - T0));
+  const evictedProfile = await primeStagedRelease(liveEdge({profileAges: [5, null]}), STAGED, endpoints.site, () => T0);
+  assert.ok(evictedProfile.primedUntil <= T0, String(evictedProfile.primedUntil - T0));
   // Two misses still refuse: the edge cached nothing.
   assert.match((await primeStagedRelease(liveEdge({ages: [null, null]}), STAGED, endpoints.site, () => T0)).problems.join(), /did not cache/);
 

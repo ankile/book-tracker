@@ -4,7 +4,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { arrayRemove, serverTimestamp } from 'firebase/firestore';
 import {
-  changedNames, defaultProfileSlug, followServerNames, followServerProfile, profileEditFields, profileFormOf, type ProfileEdits,
+  changedNames, defaultProfileSlug, followServerNames, followServerProfile, profileEditFields, profileFormOf, profileNameInput, profileSlugInput, type ProfileEdits,
 } from '../src/lib/firebase/profileWrites.ts';
 
 // The rules suite re-implements the client's profile batches by hand; it
@@ -245,11 +245,36 @@ const profile = (username: string) => ({ givenName: 'Ada', familyName: 'Lovelace
 
 test('a slug another device changed is followed when untouched, so a save does not rename it back', () => {
   const seeded = profileFormOf(profile('ada'), 'ada-l');
-  const latest = profileFormOf(profile('lovelace'), 'ada-l');
   // A name edit on this device in the meantime.
-  const form = followServerProfile({ ...seeded, familyName: 'Byron' }, seeded, latest);
-  assert.equal(form.slug, 'lovelace', 'the save updates profiles/lovelace, not a rename back to ada');
-  assert.equal(form.familyName, 'Byron');
+  const next = followServerProfile({ ...seeded, familyName: 'Byron' }, seeded, profile('lovelace'), 'ada-l');
+  assert.equal(next.form.slug, 'lovelace', 'the save updates profiles/lovelace, not a rename back to ada');
+  assert.equal(next.form.familyName, 'Byron');
+  assert.deepEqual(next.previous, profileFormOf(profile('lovelace'), 'ada-l'), 'the next snapshot is followed from this one');
+});
+
+// A save trims and lower-cases the slug and trims the names, so a field
+// that differs from the snapshot only in that way is untouched: it follows
+// another device's change instead of writing the stale value back over it.
+test('a field a save would leave as the snapshot has it follows, stray spaces and capitals included', () => {
+  assert.equal(profileSlugInput('  Ada-L '), 'ada-l');
+  assert.equal(profileNameInput('  Ada   King '), 'Ada King');
+  assert.equal(profileNameInput('x'.repeat(60)), 'x'.repeat(50));
+  const seeded = profileFormOf(profile('ada'), 'ada-l');
+  const typed = { givenName: ' Ada', familyName: 'Lovelace  ', slug: 'Ada ' };
+  const next = followServerProfile(typed, seeded, { givenName: 'Augusta', familyName: 'King', username: 'lovelace' }, 'ada-l');
+  assert.deepEqual(next.form, { givenName: 'Augusta', familyName: 'King', slug: 'lovelace' });
+});
+
+// Deleted on this device or another: the snapshot says there is no
+// profile. The form keeps what it shows (a later create uses it), and a
+// profile made after that is followed from the last one this form knew.
+test('a profile that is gone moves nothing in the form', () => {
+  const seeded = profileFormOf(profile('ada'), 'ada-l');
+  const form = { ...seeded, familyName: 'Byron' };
+  const gone = followServerProfile(form, seeded, null, 'ada-l');
+  assert.deepEqual(gone, { form, previous: seeded });
+  const untouched = followServerProfile(seeded, seeded, null, 'ada-l');
+  assert.deepEqual(untouched.form, seeded, 'no blanked names, no default slug');
 });
 
 test('a profile that arrives after a cached "no profile" replaces the default slug', () => {
@@ -257,14 +282,13 @@ test('a profile that arrives after a cached "no profile" replaces the default sl
   const seeded = profileFormOf(null, defaultProfileSlug('ada.lovelace'));
   assert.deepEqual(seeded, { givenName: '', familyName: '', slug: 'ada-lovelace' });
   const latest = profileFormOf(profile('ada'), defaultProfileSlug('ada.lovelace'));
-  assert.deepEqual(followServerProfile(seeded, seeded, latest), latest, 'a save renames nothing');
+  assert.deepEqual(followServerProfile(seeded, seeded, profile('ada'), defaultProfileSlug('ada.lovelace')).form, latest, 'a save renames nothing');
 });
 
 test('a slug being edited keeps what the user typed when a snapshot arrives', () => {
   const seeded = profileFormOf(profile('ada'), 'ada-l');
-  const latest = profileFormOf(profile('lovelace'), 'ada-l');
-  assert.equal(followServerProfile({ ...seeded, slug: 'countess' }, seeded, latest).slug, 'countess');
+  assert.equal(followServerProfile({ ...seeded, slug: 'countess' }, seeded, profile('lovelace'), 'ada-l').form.slug, 'countess');
   // And a slug typed before a cached "no profile" was contradicted.
   const none = profileFormOf(null, 'ada-l');
-  assert.equal(followServerProfile({ ...none, slug: 'countess' }, none, latest).slug, 'countess');
+  assert.equal(followServerProfile({ ...none, slug: 'countess' }, none, profile('lovelace'), 'ada-l').form.slug, 'countess');
 });

@@ -105,7 +105,7 @@ export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): 
         () => {},
       )
       .catch((error: unknown) =>
-        addError(`The timer server sent an invalid clock reply (${String(error)}).`),
+        addError(`The timer server sent an invalid clock reply: ${String(error)}`),
       );
   }
   // The real context call also boots and warms its instance.
