@@ -1,14 +1,13 @@
 <script lang="ts">
   import 'bootstrap/dist/css/bootstrap.min.css';
+  import '$lib/launch-timing.ts';
+  import { onMount } from 'svelte';
+  import { browser } from '$app/environment';
+  import { beforeNavigate } from '$app/navigation';
   import { page } from '$app/state';
-  import { user } from '$lib/firebase/auth.ts';
-  import Navbar from '$lib/components/Navbar.svelte';
   import Footer from '$lib/components/Footer.svelte';
-  import EmailVerificationBanner from '$lib/components/EmailVerificationBanner.svelte';
-  import Login from '$lib/components/Login.svelte';
-  import LaunchScreen from '$lib/components/LaunchScreen.svelte';
   import ErrorBanner from '$lib/components/ErrorBanner.svelte';
-  import { addError } from '$lib/stores/errors.ts';
+  import { checkForUpdatesOnResume, loadNewReleaseOnNavigate } from '$lib/app-update.ts';
   import type { Snippet } from 'svelte';
 
   let { children }: { children: Snippet } = $props();
@@ -16,59 +15,22 @@
   // /profiles/<username> is the shareable public page: no auth gate and no
   // launch screen (the page doesn't need the session, so there is nothing
   // to wait for). It gets a minimal header instead of the app navbar —
-  // just a "Go to app" link to /, which the gate below resolves to the
-  // login screen when signed out and Reading when signed in.
+  // just a "Go to app" link to /, which the gate resolves to the login
+  // screen when signed out and Reading when signed in.
   const publicRoute = $derived(page.route.id?.startsWith('/profiles') ?? false);
 
-  // Auth may publish a refreshed user object without changing accounts.
-  // Only an actual uid change should restart shared subscriptions.
-  const userId = $derived($user?.uid);
-  const emailVerified = $derived($user?.emailVerified ?? false);
-
-  // Recovery belongs to the signed-in app, including direct Settings loads.
-  $effect(() => {
-    if (!userId || !emailVerified || publicRoute) return;
-    let cancelled = false;
-    let stopRecovery: (() => void) | undefined;
-    void import('$lib/timer-recovery.ts').then(({ startTimerRecovery }) => {
-      if (!cancelled) stopRecovery = startTimerRecovery(userId);
-    }).catch(() => {
-      if (!cancelled) addError('Timer recovery could not load. Reload to retry.');
-    });
-    return () => {
-      cancelled = true;
-      stopRecovery?.();
-    };
+  // Every other route runs inside AppShell: Auth, App Check, the navbar and
+  // the sign-in gate. It is a separate chunk so the public page never loads
+  // it; the import starts as soon as a non-public route is shown. Until it
+  // resolves nothing is drawn over app.html's launch background, which is
+  // the launch screen's own.
+  let appShell: Promise<typeof import('$lib/components/AppShell.svelte')> | undefined = $state();
+  $effect.pre(() => {
+    if (browser && !publicRoute) appShell ??= import('$lib/components/AppShell.svelte');
   });
 
-  // Paint the requested page before loading route code and shared app data.
-  // History and catalog listeners are owned by their consuming pages.
-  $effect(() => {
-    if (!userId || publicRoute) return;
-
-    let cancelled = false;
-    let stopPrefetch: (() => void) | undefined;
-    const start = async () => {
-      const { startAppPrefetch } = await import('$lib/app-prefetch.ts');
-      if (cancelled) return;
-      stopPrefetch = startAppPrefetch(userId);
-    };
-
-    let cancelStart: () => void;
-    if (typeof window.requestIdleCallback === 'function') {
-      const idleId = window.requestIdleCallback(start, { timeout: 1500 });
-      cancelStart = () => window.cancelIdleCallback(idleId);
-    } else {
-      const timeoutId = window.setTimeout(start, 0);
-      cancelStart = () => window.clearTimeout(timeoutId);
-    }
-
-    return () => {
-      cancelled = true;
-      cancelStart();
-      stopPrefetch?.();
-    };
-  });
+  onMount(checkForUpdatesOnResume);
+  beforeNavigate(loadNewReleaseOnNavigate);
 </script>
 
 <style>
@@ -111,6 +73,10 @@
     background: rgba(255, 255, 255, 0.1);
   }
 
+  .load-failed {
+    padding: 3rem 1.5rem;
+  }
+
   .app-view {
     display: flex;
     flex-direction: column;
@@ -137,22 +103,16 @@
     </main>
     <Footer publicView />
   </div>
-{:else if $user === undefined}
-  <LaunchScreen />
-{:else}
-  <div class="app-view">
-    {#if $user}
-      <Navbar />
-      <EmailVerificationBanner />
+{:else if appShell}
+  {#await appShell then { default: AppShell }}
+    <AppShell>
+      {@render children()}
+    </AppShell>
+  {:catch error}
+    <div class="app-view">
       <main>
-        {@render children()}
+        <p class="load-failed">The app could not load ({error instanceof Error ? error.message : String(error)}). <a href="/" data-sveltekit-reload>Reload</a></p>
       </main>
-      <Footer />
-    {:else}
-      <main>
-        <Login />
-      </main>
-      <Footer publicView />
-    {/if}
-  </div>
+    </div>
+  {/await}
 {/if}

@@ -1,9 +1,31 @@
 <script lang="ts">
+  import type { Component, ComponentProps } from 'svelte';
   import { user } from '$lib/firebase/auth.ts';
+  import { addError } from '$lib/stores/errors.ts';
   import NavLink from './NavLink.svelte';
-  import NewBookModal from './NewBookModal.svelte';
+  import type NewBookModalComponent from './NewBookModal.svelte';
+
+  // pending: drawn while Auth restores a persisted session. Links work (the
+  // page they open waits for the session like any other), but nothing that
+  // acts on the user is offered until Auth has said who it is.
+  let { pending = false }: { pending?: boolean } = $props();
 
   let addBookModal = $state(false);
+  // The add-book dialog and its catalog, lookup and write code load on first
+  // open instead of with every page (the service worker has them cached).
+  let NewBookModal = $state<Component<ComponentProps<typeof NewBookModalComponent>>>();
+
+  function openAddBook() {
+    addBookModal = true;
+    if (NewBookModal !== undefined) return;
+    import('./NewBookModal.svelte').then((module) => {
+      NewBookModal = module.default;
+    }).catch((error: unknown) => {
+      console.error(error);
+      addBookModal = false;
+      addError('Add book could not load. Reload to retry.');
+    });
+  }
 </script>
 
 <style>
@@ -72,9 +94,14 @@
     white-space: nowrap;
   }
 
-  .add-book:hover {
+  .add-book:hover:not(:disabled) {
     background: white;
     border-color: white;
+  }
+
+  .add-book:disabled {
+    cursor: default;
+    opacity: 0.6;
   }
 
   .brand:focus-visible,
@@ -147,12 +174,12 @@
       <NavLink to="/me">{#snippet children()}Dashboard{/snippet}</NavLink>
     </div>
 
-    <button class="add-book" type="button" onclick={() => (addBookModal = true)}>
+    <button class="add-book" type="button" disabled={pending} onclick={openAddBook}>
       + Add book
     </button>
   </div>
 </nav>
 
-{#if $user}
+{#if $user && NewBookModal}
   <NewBookModal open={addBookModal} onclose={() => (addBookModal = false)} userId={$user.uid} />
 {/if}

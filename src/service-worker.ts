@@ -5,7 +5,11 @@ const serviceWorker = self;
 const CACHE_PREFIX = 'book-tracker-';
 const CACHE = `${CACHE_PREFIX}${version}`;
 const APP_SHELL = '/';
+const IMMUTABLE_PREFIX = '/_app/immutable/';
 const PRECACHE_ASSETS = [...new Set([...build, ...files, APP_SHELL])];
+// Sent by src/lib/app-update.ts when the page is about to load the new
+// version anyway (a navigation after `updated` turned true).
+const SKIP_WAITING = 'book-tracker:skip-waiting';
 
 const BYPASS_PATHS = [
   '/api',
@@ -15,8 +19,53 @@ const BYPASS_PATHS = [
   '/firebase'
 ];
 
+// The client-rendered routes (every src/routes page except /profiles/**,
+// which the profile renderer serves with an inline profile and a crawler
+// snapshot). A navigation here is answered from this worker's own cached
+// shell without touching the network: a cold launch from the home screen
+// paints from cache however weak the signal is. tests/pwa.test.ts walks
+// src/routes so a new route cannot silently fall back to network-first.
+// Anything else — /profiles/**, /sitemap.xml, static files, unknown paths —
+// stays network-first.
+const APP_ROUTE = /^\/(?:|to-read|finished|me|authors|isbns|books\/[^/]+|admin(?:\/[^/]+)*)$/;
+
+// The shell and this worker's chunks are one unit: the shell is cached by the
+// same install that caches the chunks it references, so it can only ever
+// load chunks this cache holds. A new release reaches the page through the
+// worker update lifecycle (src/lib/app-update.ts), never by refreshing the
+// shell in place, which would pair a new shell with old chunks.
+function shellAssetPaths(html: string): string[] {
+  return [...new Set(html.match(/\/_app\/immutable\/[^"'`\s)]+/g) ?? [])];
+}
+
+async function precache(): Promise<void> {
+  const cache = await caches.open(CACHE);
+  // Hashed chunks may come from the HTTP cache (same bytes, and on a first
+  // visit the page just downloaded them). The shell and static files are
+  // revalidated: an HTTP-cached shell from an older release would reference
+  // chunks this worker never cached.
+  await cache.addAll(
+    PRECACHE_ASSETS.map((path) => (path.startsWith(IMMUTABLE_PREFIX) ? path : new Request(path, { cache: 'no-cache' })))
+  );
+  const shell = await cache.match(APP_SHELL);
+  if (shell === undefined) throw new Error('App shell missing from the precache after addAll.');
+  const missing = shellAssetPaths(await shell.text()).filter((path) => !PRECACHE_ASSETS.includes(path));
+  // A shell from a different deployment than this worker's build list (a
+  // release landing mid-install). Failing the install keeps the previous
+  // worker and its consistent cache; the browser retries on its next update
+  // check.
+  if (missing.length > 0) {
+    await caches.delete(CACHE);
+    throw new Error(`App shell references assets this worker did not precache: ${missing.join(', ')}`);
+  }
+}
+
+async function cachedShell(): Promise<Response | undefined> {
+  return (await caches.open(CACHE)).match(APP_SHELL);
+}
+
 serviceWorker.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(PRECACHE_ASSETS)));
+  event.waitUntil(precache());
 });
 
 serviceWorker.addEventListener('activate', (event) => {
@@ -34,6 +83,10 @@ serviceWorker.addEventListener('activate', (event) => {
   );
 });
 
+serviceWorker.addEventListener('message', (event) => {
+  if (event.data === SKIP_WAITING) event.waitUntil(serviceWorker.skipWaiting());
+});
+
 serviceWorker.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
@@ -47,13 +100,14 @@ serviceWorker.addEventListener('fetch', (event) => {
   }
 
   if (request.mode === 'navigate') {
+    if (APP_ROUTE.test(url.pathname)) {
+      event.respondWith(cachedShell().then((cached) => cached ?? fetch(request)));
+      return;
+    }
     event.respondWith(
       fetch(request).then(
         (response) => response,
-        () =>
-          caches
-            .match(APP_SHELL)
-            .then((cached) => cached ?? Response.error())
+        () => cachedShell().then((cached) => cached ?? Response.error())
       )
     );
     return;

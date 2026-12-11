@@ -26,6 +26,7 @@ import {
   persistentLocalCache,
   persistentMultipleTabManager,
   type DocumentData,
+  persistentSingleTabManager,
   type FirestoreError,
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
@@ -85,7 +86,7 @@ import type {
   ProfileView,
 } from '../interfaces/profile.ts';
 import type { BookUpdate, ReadingSession } from '../interfaces/reading.ts';
-import { assertProfileViewFor, resolveProfileView } from '../utils/profileRead.ts';
+import { resolveProfileView } from '../utils/profileRead.ts';
 import {
   decodeCatalogAuthor,
   decodeBook,
@@ -96,7 +97,6 @@ import {
   decodeLiveQueueSweepItem,
   decodeProfile,
   decodeProfileDiscovery,
-  decodeProfileView,
   profileView,
   decodeQueueSweepBatch,
   decodeUser,
@@ -111,12 +111,25 @@ import {
   wordEstimateRefreshDue,
   type EditionRead,
 } from './wordEstimateReads.ts';
+import { reloadOnFirestoreAssertion } from './firestoreRecovery.ts';
 
 // Persistent local cache makes the app work offline: snapshots serve from
 // IndexedDB and writes queue locally, syncing when connectivity returns.
+// The installed iPhone app (navigator.standalone) only ever has one window,
+// and its storage is separate from Safari's, so it skips multi-tab primary
+// election — the part of the cache most exposed to WebKit IndexedDB
+// failures — and takes ownership outright, which also lets a reloaded page
+// take over from the one it replaces. Browser tabs keep multi-tab sync.
+const standalone = typeof navigator !== 'undefined'
+  && (navigator as Navigator & { standalone?: boolean }).standalone === true;
 const db = initializeFirestore(app, {
-  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+  localCache: persistentLocalCache({
+    tabManager: standalone
+      ? persistentSingleTabManager({ forceOwnership: true })
+      : persistentMultipleTabManager(),
+  }),
 });
+reloadOnFirestoreAssertion();
 const readingSessionWriteStore = createReadingSessionWriteStore(db);
 
 // Migration-rehearsal hook (MIGRATIONS.md): VITE_EMULATOR=1 npm run dev
@@ -468,55 +481,10 @@ function storedAuthorIds(chips: AuthorChip[]): string[] {
   return ids;
 }
 
-// Public profile projection from the publicweb function. Under `vite dev`
-// nothing serves /profiles/*.json — the path falls through to the SPA
-// shell — so other people's profiles only resolve against a deployed or
-// emulated Hosting stack; the content-type check turns that into a clear
-// error instead of a JSON parse failure.
-// The renderer inlines the profile as <script id="profile-bootstrap"> on a
-// fresh /profiles/<username> load, so the SPA hydrates synchronously instead
-// of fetching /profiles/<username>.json and flashing "Loading…". Consumed
-// once: the element is removed on read, so a client-side navigation to
-// another profile — or a return visit — falls through to the fetch and gets
-// fresh data. A malformed or mismatched block is ignored, not surfaced, so a
-// broken inline can only cost the fetch it would have replaced.
-function readInlineProfile(username: string): ProfileView | undefined {
-  if (typeof document === 'undefined') return undefined;
-  const element = document.getElementById('profile-bootstrap');
-  if (element === null) return undefined;
-  const text = element.textContent ?? '';
-  element.remove();
-  if (text.trim() === '') return undefined;
-  try {
-    const payload: unknown = JSON.parse(text);
-    return assertProfileViewFor(decodeProfileView(payload, `profiles/${username} (inline)`), username);
-  } catch {
-    return undefined;
-  }
-}
-
-async function fetchPublicProfile(username: string): Promise<ProfileView | null> {
-  // credentials: 'omit' — the CDN varies on cookie, so a first-party cookie
-  // would turn the shared cache entry into one per viewer (SEC-092).
-  const response = await fetch(`/profiles/${encodeURIComponent(username)}.json`, { credentials: 'omit' });
-  if (response.status === 404) return null;
-  if (!response.ok) {
-    throw new Error(`Public profile request failed with status ${response.status}.`);
-  }
-  const contentType = response.headers.get('Content-Type') ?? '';
-  if (!contentType.startsWith('application/json')) {
-    throw new Error(
-      `Public profile request returned ${contentType || 'no content type'}; `
-      + '/profiles/<username>.json is served by the publicweb function, not by vite dev.',
-    );
-  }
-  const payload: unknown = await response.json();
-  // Not decodeStored: that wrapper reports *this* user's own data as
-  // broken (error banner + a firestore.decode_failed row written under the
-  // viewer's uid). A stranger's malformed public profile must fail only
-  // the page it belongs to — the throw is handled by the profile route.
-  return assertProfileViewFor(decodeProfileView(payload, `profiles/${username}.json`), username);
-}
+// The public projection reads (inline bootstrap, /profiles/<username>.json)
+// live in profile-public.ts so the anonymous profile page loads without this
+// module, Firestore or Auth.
+import { fetchPublicProfile } from '../profile-public.ts';
 
 // The usernames of the signed-in user's own profile documents as last
 // confirmed by the server through the getMyProfile listener (the app
@@ -775,16 +743,6 @@ class Database {
       if (estimate !== null) estimates.set(editionId, estimate);
     });
     return estimates;
-  }
-
-  // The public projection alone (no auth). Returns null for a missing or
-  // private profile; the caller falls back to getProfile for the owner read.
-  // A fresh page load carries the profile inline, so it hydrates with no
-  // fetch (and no loading flash); a client-side navigation fetches.
-  static getPublicProfile(username: string): Promise<ProfileView | null> {
-    const inline = readInlineProfile(username);
-    if (inline !== undefined) return Promise.resolve(inline);
-    return fetchPublicProfile(username);
   }
 
   static async getOwnProfile(username: string): Promise<ProfileView | null> {

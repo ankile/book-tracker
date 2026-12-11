@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { Database } from '$lib/firebase/db.ts';
+  import { getPublicProfile } from '$lib/profile-public.ts';
   import { loadProfileProgressively } from '$lib/utils/profileRead.ts';
   import { addError } from '$lib/stores/errors.ts';
   import { formatTime } from '$lib/utils/format.ts';
@@ -28,10 +28,12 @@
     let current = true;
     profile = undefined;
     profileLoadFailed = false;
-    // Public projection first (no auth wait), owner read only as a fallback.
+    // Public projection first (no auth wait), owner read only as a fallback:
+    // Firestore and Auth load only for that fallback, so an anonymous
+    // visitor never downloads them (or runs App Check's reCAPTCHA).
     loadProfileProgressively(
-      () => Database.getPublicProfile(requestedUsername),
-      () => Database.getProfile(requestedUsername),
+      () => getPublicProfile(requestedUsername),
+      () => import('$lib/firebase/db.ts').then(({ Database }) => Database.getProfile(requestedUsername)),
       (data) => {
         if (current) profile = data;
       },
