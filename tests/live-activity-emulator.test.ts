@@ -176,7 +176,7 @@ test("a timer started elsewhere sends one start push, after the wait, only to de
   });
   await devices.syncClaimChange(uid, idle, active(timerId), NOW, deps);
   assert.deepEqual(waits, [devices.START_PUSH_DELAY_MS]);
-  assert.equal(devices.START_PUSH_DELAY_MS, 3000);
+  assert.equal(devices.START_PUSH_DELAY_MS, 6000);
   assert.equal(pushes.length, 1);
   const [push] = pushes;
   assert.equal(push.kind, "start");
@@ -242,7 +242,7 @@ test("an activity reported before its timer's write reaches the server is stored
   // The phone shows a timer it started at once, and can report it before
   // the claim write lands (always, when it started offline).
   const timerId = randomUUID();
-  for (const before of [null, idle, cleared(randomUUID())]) {
+  for (const before of [null, idle, cleared(randomUUID()), active(randomUUID())]) {
     if (before === null) await claim.delete(); else await claim.set(before);
     const phone = await device("production", {});
     assert.equal(await report({
@@ -257,7 +257,7 @@ test("an activity reported before its timer's write reaches the server is stored
 
 test("a token reported for a timer the claim says is over gets an immediate end push and is not stored", async () => {
   const timerId = randomUUID();
-  for (const over of [cleared(timerId), active(randomUUID()), claimV2("book", { ...timer(timerId), state: "outcome-unknown", errorCode: "timeout" })]) {
+  for (const over of [cleared(timerId), claimV2("book", { ...timer(timerId), state: "outcome-unknown", errorCode: "timeout" })]) {
     pushes = [];
     await claim.set(over);
     await endsLateReport(timerId);

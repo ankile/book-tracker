@@ -31,9 +31,11 @@ export function consumeStopRequests(
     // undefined books means the list has not loaded; an empty list has.
     if (running || books === undefined || request === null) return;
     const taken = request;
+    const target = stopTarget(books, taken, Date.now());
+    // Still starting: the next books snapshot tries again.
+    if (target === 'wait') return;
     running = true;
     pending.set(null);
-    const target = stopTarget(books, taken, Date.now());
     if (target !== null) await stop(target.book, target.atMs);
     await post(shell, { type: 'stopHandled', timerId: taken.timerId }).catch(() =>
       addError('The iPhone app did not take the stop. Reopen the app.'));

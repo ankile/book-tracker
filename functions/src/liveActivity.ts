@@ -33,16 +33,23 @@ const REGISTRATION_WINDOW_MS = 60 * 60 * 1000;
 
 let transport: ApnsTransport | null = null;
 function deps(): LiveActivityDeps {
+  const emulator = env.FUNCTIONS_EMULATOR === "true";
   // Created on first use, inside a handler, where the secrets are bound;
   // one per instance so its HTTP/2 sessions and signed token are reused.
-  transport ??= env.FUNCTIONS_EMULATOR === "true" ?
+  transport ??= emulator ?
     emulatorApnsTransport :
     http2ApnsTransport(() => ({
       key: apnsAuthKey.value(),
       keyId: apnsKeyId.value(),
       teamId: apnsTeamId.value(),
     }));
-  return {transport, wait: (ms) => delay(ms), now: Date.now};
+  return {
+    transport,
+    // The emulator runs triggers one at a time and has no phone to wait
+    // for: a real wait there only holds every other trigger up behind it.
+    wait: (ms) => delay(emulator ? 0 : ms),
+    now: Date.now,
+  };
 }
 
 exports.registerdevice = functions

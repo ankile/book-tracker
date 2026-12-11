@@ -7,7 +7,7 @@ import { decodeBook } from '../firebase/decoders.ts';
 import { registerLiveActivityDevice } from '../firebase/functions.ts';
 import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
-import { decodeHelloReply, decodeShellEvent, shownTimer, timerPayload } from './protocol.ts';
+import { decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
 import type { HelloReply, ShellMessage, ShownTimer } from './protocol.ts';
 import { post } from './shell.ts';
 import type { ShellHandler } from './shell.ts';
@@ -39,11 +39,22 @@ export function signedOut(shell: ShellHandler): void {
 export function startBridge(shell: ShellHandler, uid: string): () => void {
   let stopped = false;
 
-  void helloOnce(shell).then(async ({ deviceId, registeredUid }) => {
-    if (stopped || registeredUid === uid) return;
-    const { secret } = (await registerLiveActivityDevice({ deviceId })).data;
-    if (!stopped) await post(shell, { type: 'register', uid, secret });
-  }).catch(failed);
+  // Registers the shell to this account unless it already is. The shell
+  // says who it is registered to in the hello reply and in every timer
+  // reply, so a registration the backend refused is replaced without a reload.
+  let registering = false;
+  const ensureRegistered = async (registeredUid: string | null) => {
+    if (stopped || registering || registeredUid === uid) return;
+    registering = true;
+    try {
+      const { deviceId } = await helloOnce(shell);
+      const { secret } = (await registerLiveActivityDevice({ deviceId })).data;
+      if (!stopped) await post(shell, { type: 'register', uid, secret });
+    } finally {
+      registering = false;
+    }
+  };
+  void helloOnce(shell).then(({ registeredUid }) => ensureRegistered(registeredUid)).catch(failed);
 
   const onEvent = (event: Event) => {
     if (!(event instanceof CustomEvent)) throw new TypeError('booktracker-native must be a CustomEvent.');
@@ -58,7 +69,13 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
   let stopBook: Unsubscribe | undefined;
   const publish = () => {
     if (shown === undefined || (shown !== null && book === undefined)) return;
-    send(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null) });
+    // Only a visible page speaks for the timer. A snapshot that lands after
+    // the app went to the background would leave the shell holding a stale
+    // answer while it is suspended; becoming visible publishes again.
+    if (document.visibilityState !== 'visible') return;
+    void post(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null) })
+      .then((reply) => ensureRegistered(decodeTimerReply(reply).registeredUid))
+      .catch(failed);
   };
   const stopClaim = onSnapshot(doc(db, 'users', uid, 'timerLifecycle', 'current'), (snap) => {
     shown = shownTimer(snap.exists() ? snap.data() : undefined);
@@ -78,7 +95,7 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
     publish();
   }, failed);
 
-  const onVisible = () => { if (document.visibilityState === 'visible') publish(); };
+  const onVisible = () => publish();
   document.addEventListener('visibilitychange', onVisible);
 
   return () => {

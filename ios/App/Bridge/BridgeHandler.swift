@@ -1,3 +1,4 @@
+import UIKit
 import WebKit
 
 /// The `bookTracker` script message handler. Replies resolve the page's
@@ -52,7 +53,13 @@ final class BridgeHandler: NSObject, WKScriptMessageHandlerWithReply {
                 services.reporter.report(snapshot)
             }
         case .timer(_, let timer):
-            services.activities.setDesired(timer)
+            // The page keeps running for a moment after the app leaves the
+            // foreground. What it says then would be held, stale, for as long
+            // as the app is suspended.
+            if UIApplication.shared.applicationState != .background {
+                services.activities.setDesired(timer)
+            }
+            return ["registeredUid": services.identity.registration?.uid ?? NSNull()]
         case .stopHandled(let timerId):
             services.inbox.handled(timerId: timerId)
             services.activities.stopHandled(timerId: timerId)

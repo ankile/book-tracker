@@ -85,6 +85,15 @@ export function decodeHelloReply(value: unknown): HelloReply {
   };
 }
 
+// The reply to a `timer` message: who the shell is registered to now. It
+// drops its registration when the backend refuses its secret.
+export function decodeTimerReply(value: unknown): { registeredUid: string | null } {
+  if (!wireRecord(value)) fail('timer reply');
+  const { registeredUid } = value;
+  if (registeredUid !== null && (typeof registeredUid !== 'string' || registeredUid === '')) fail('registered uid');
+  return { registeredUid };
+}
+
 // The detail of a `booktracker-native` window event.
 export function decodeShellEvent(detail: unknown): StopRequest {
   if (!wireRecord(detail) || detail.v !== 1 || detail.type !== 'stop') fail('event');
@@ -98,14 +107,18 @@ export function stopAtMs(atMs: number, startedAtMs: number, nowMs: number): numb
 }
 
 // The book whose running v2 timer the request stops, and when it stops.
+// 'wait' while that timer is still starting: it cannot be stopped until its
+// start resolves, and the request keeps until then. null when no book has
+// the timer.
 export function stopTarget(
   books: readonly Book[],
   request: StopRequest,
   nowMs: number,
-): { book: Book; atMs: number } | null {
+): { book: Book; atMs: number } | 'wait' | null {
   for (const book of books) {
     const timer = book.activeTimer;
     if (timer === null || !('version' in timer) || timer.timerId !== request.timerId) continue;
+    if (timer.state === 'starting') return 'wait';
     return { book, atMs: stopAtMs(request.atMs, Date.parse(timer.start), nowMs) };
   }
   return null;

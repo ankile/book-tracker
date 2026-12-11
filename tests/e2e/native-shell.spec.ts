@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { initializeApp, deleteApp } from "firebase-admin/app";
+import { createHash, randomUUID } from "node:crypto";
+import { initializeApp, deleteApp, getApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import { test, expect, type Page } from "@playwright/test";
@@ -12,6 +12,7 @@ type Recorded = { v: number; type: string; [key: string]: unknown };
 declare global {
   interface Window {
     shellMessages: Recorded[];
+    shellRegisteredUid: string | null;
   }
 }
 
@@ -117,6 +118,7 @@ test("the shell mirrors the running timer and a lock-screen Stop opens the form 
           bookTracker: {
             postMessage: (message: unknown) => {
               window.shellMessages.push(message as Recorded);
+              if ((message as Recorded).type === "timer") return Promise.resolve({ registeredUid: uid });
               if ((message as Recorded).type !== "hello") return Promise.resolve({});
               return Promise.resolve({
                 deviceId: "6f1c2a8e-3b7d-4e0a-9c55-1d2e3f4a5b6c",
@@ -289,6 +291,7 @@ test("a Stop pending at page load stops the timer from another page", async ({
             bookTracker: {
               postMessage: (message: unknown) => {
                 window.shellMessages.push(message as Recorded);
+                if ((message as Recorded).type === "timer") return Promise.resolve({ registeredUid: uid });
                 if ((message as Recorded).type !== "hello") return Promise.resolve({});
                 return Promise.resolve({
                   deviceId: "6f1c2a8e-3b7d-4e0a-9c55-1d2e3f4a5b6c",
@@ -319,6 +322,112 @@ test("a Stop pending at page load stops the timer from another page", async ({
       .toEqual([{ v: 1, type: "stopHandled", timerId: timer.timerId }]);
     await expect.poll(async () => (await f.book.get()).get("activeTimer")).toBeNull();
   } finally {
+    await f.cleanup();
+  }
+});
+
+test("an unregistered shell is registered, a hidden page stays silent, and a dropped registration is replaced", async ({
+  page,
+}) => {
+  const f = await fixture();
+  page.on("dialog", (dialog) => dialog.dismiss());
+  const deviceId = randomUUID();
+  // The fixture's admin app is named after the uid.
+  const secrets = getFirestore(getApp(f.uid), "secrets");
+  const device = secrets.doc(`liveActivityDevices/${f.uid}/devices/${deviceId}`);
+  // A shell that tracks its registration as the real one does: null until
+  // the page sends `register`, and reported in the hello and timer replies.
+  await page.addInitScript((deviceId) => {
+    window.shellMessages = [];
+    window.shellRegisteredUid = null;
+    Object.defineProperty(window, "webkit", {
+      value: {
+        messageHandlers: {
+          bookTracker: {
+            postMessage: (message: unknown) => {
+              const recorded = message as Recorded;
+              window.shellMessages.push(recorded);
+              if (recorded.type === "register") window.shellRegisteredUid = recorded.uid as string;
+              if (recorded.type === "timer")
+                return Promise.resolve({ registeredUid: window.shellRegisteredUid });
+              if (recorded.type !== "hello") return Promise.resolve({});
+              return Promise.resolve({
+                deviceId,
+                registeredUid: window.shellRegisteredUid,
+                environment: "development",
+                pendingStop: null,
+              });
+            },
+          },
+        },
+      },
+    });
+  }, deviceId);
+  const registers = async () => (await messages(page)).filter((m) => m.type === "register");
+  const hashOf = (secret: unknown) => createHash("sha256").update(secret as string, "utf8").digest("hex");
+  try {
+    await logIn(page, f);
+    // The hello reply said "not registered": the page mints a secret
+    // through the callable and hands it to the shell.
+    await expect.poll(registers).toHaveLength(1);
+    const first = (await registers())[0];
+    expect(first).toMatchObject({ v: 1, type: "register", uid: f.uid });
+    expect(first.secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await device.get()).get("secretHash")).toBe(hashOf(first.secret));
+    await expect
+      .poll(async () => (await timerMessages(page)).at(-1))
+      .toEqual({ v: 1, type: "timer", uid: f.uid, timer: null });
+
+    // The app goes to the background; a timer then starts elsewhere.
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const sent = (await timerMessages(page)).length;
+    const startedAtMs = Date.now() - 60_000;
+    const timer = {
+      version: 2,
+      timerId: randomUUID(),
+      operationId: randomUUID(),
+      connection: (await f.user.get()).get("timeTracking"),
+      state: "local",
+      start: new Date(startedAtMs).toISOString(),
+      claimedAt: startedAtMs,
+      remote: null,
+      queueId: null,
+      errorCode: null,
+    };
+    const batch = f.db.batch();
+    batch.update(f.book, { activeTimer: timer });
+    batch.set(f.user.collection("timerLifecycle").doc("current"), {
+      version: 2, state: "active", bookId: f.book.id, timer,
+    });
+    await batch.commit();
+    // The page has the timer (its Stop button shows) but says nothing.
+    await expect(
+      page.getByRole("button", { name: "Stop the reading timer for Shell reading book", exact: true }),
+    ).toBeVisible();
+    await page.waitForTimeout(500);
+    expect(await timerMessages(page)).toHaveLength(sent);
+
+    // Meanwhile the backend refused the shell's secret and it dropped its
+    // registration. Back in the foreground the page publishes the timer,
+    // learns that from the reply, and registers again.
+    await page.evaluate(() => {
+      window.shellRegisteredUid = null;
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect
+      .poll(async () => (await timerMessages(page)).at(-1)?.timer)
+      .toMatchObject({ timerId: timer.timerId, startedAtMs });
+    await expect.poll(registers).toHaveLength(2);
+    const second = (await registers())[1];
+    expect(second.secret).not.toBe(first.secret);
+    expect((await device.get()).get("secretHash")).toBe(hashOf(second.secret));
+    expect((await messages(page)).filter((m) => m.type === "hello")).toHaveLength(1);
+  } finally {
+    await secrets.recursiveDelete(secrets.doc(`liveActivityDevices/${f.uid}`));
     await f.cleanup();
   }
 });

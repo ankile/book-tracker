@@ -1,24 +1,17 @@
 import XCTest
 @testable import BookTracker
 
-/// The start payload exactly as docs/ios-live-activity.md gives it, filled in.
+/// Decodes the pushes the backend sends, from the fixture its own tests pin
+/// (shared/live-activity-fixtures.json, bundled into this test target).
 final class ActivityPayloadTests: XCTestCase {
-    private let startPayload = """
-    {"aps": {
-      "timestamp": 1765400000,
-      "event": "start",
-      "attributes-type": "ReadingActivityAttributes",
-      "attributes": {"timerId": "t1", "bookId": "b1", "title": "Dune", "currentPage": 112, "pageCount": 412, "startedAtMs": 1765400000123},
-      "content-state": {"phase": "running", "stoppedAtMs": null},
-      "stale-date": 1765428800,
-      "alert": {"title": "Dune", "body": "Reading timer started"},
-      "input-push-token": 1
-    }}
-    """
+    private func fixture() throws -> [String: Any] {
+        let url = Bundle(for: Self.self).url(forResource: "live-activity-fixtures", withExtension: "json")!
+        return try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+    }
 
-    private func aps() throws -> [String: Any] {
-        let object = try JSONSerialization.jsonObject(with: Data(startPayload.utf8)) as! [String: Any]
-        return object["aps"] as! [String: Any]
+    private func aps(_ push: String = "start") throws -> [String: Any] {
+        let payload = (try fixture()[push] as! [String: Any])["payload"] as! [String: Any]
+        return payload["aps"] as! [String: Any]
     }
 
     private func reencode(_ value: Any) throws -> Data {
@@ -34,10 +27,10 @@ final class ActivityPayloadTests: XCTestCase {
             ReadingActivityAttributes.self, from: reencode(try aps()["attributes"]!)
         )
         XCTAssertEqual(attributes, ReadingActivityAttributes(
-            timerId: "t1", bookId: "b1", title: "Dune",
-            currentPage: 112, pageCount: 412, startedAtMs: 1_765_400_000_123
+            timerId: "11111111-1111-4111-8111-111111111111", bookId: "book-1", title: "Middlemarch",
+            currentPage: 120, pageCount: 880, startedAtMs: 1_796_893_200_500
         ))
-        XCTAssertEqual(attributes.startedAt.timeIntervalSince1970, 1_765_400_000.123, accuracy: 0.0005)
+        XCTAssertEqual(attributes.startedAt.timeIntervalSince1970, 1_796_893_200.5, accuracy: 0.0005)
     }
 
     func testDecodesStartContentState() throws {
@@ -49,10 +42,9 @@ final class ActivityPayloadTests: XCTestCase {
 
     func testDecodesEndContentState() throws {
         let state = try JSONDecoder().decode(
-            ReadingActivityAttributes.ContentState.self,
-            from: Data(#"{"phase": "stopped", "stoppedAtMs": 1765403600000}"#.utf8)
+            ReadingActivityAttributes.ContentState.self, from: reencode(try aps("end")["content-state"]!)
         )
-        XCTAssertEqual(state, .stopped(atMs: 1_765_403_600_000))
+        XCTAssertEqual(state, .stopped(atMs: 1_796_895_000_250))
     }
 
     func testStaleDateIsEightHoursAfterStart() throws {

@@ -3,6 +3,8 @@ const assert: typeof import("node:assert/strict") = require("node:assert/strict"
 const {test}: typeof import("node:test") = require("node:test");
 const {generateKeyPairSync, verify}: typeof import("node:crypto") = require("node:crypto");
 const {Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
+const {readFileSync}: typeof import("node:fs") = require("node:fs");
+const {join}: typeof import("node:path") = require("node:path");
 const protocol: typeof import("../src/liveActivityProtocol") = require("../lib/liveActivityProtocol");
 const apns: typeof import("../src/liveActivityApns") = require("../lib/liveActivityApns");
 
@@ -87,60 +89,38 @@ test("timerEnded is true only once the claim says that timer is over", () => {
   assert.equal(protocol.timerEnded(undefined, TIMER), false, "no claim");
   assert.equal(protocol.timerEnded(idle(null), TIMER), false, "idle, nothing cleared");
   assert.equal(protocol.timerEnded(idle(OTHER), TIMER), false, "idle, another timer cleared");
+  // Stopped and started again offline: the claim still names the timer before.
+  assert.equal(protocol.timerEnded(active("local", OTHER), TIMER), false, "another timer runs");
+  assert.equal(protocol.timerEnded(active("stopping", OTHER), TIMER), false, "another timer stopping");
   assert.equal(protocol.timerEnded({version: 1, state: "idle", cleared: null}, TIMER), false, "v1");
   for (const state of ["local", "starting", "remote"]) {
     assert.equal(protocol.timerEnded(active(state), TIMER), false, `shown ${state}`);
   }
-  // Over: cleared, replaced, or no longer shown.
+  // Over: cleared, or no longer shown.
   assert.equal(protocol.timerEnded(idle(TIMER), TIMER), true, "cleared");
-  assert.equal(protocol.timerEnded(active("local", OTHER), TIMER), true, "another timer runs");
   for (const state of ["stopping", "outcome-unknown"]) {
     assert.equal(protocol.timerEnded(active(state), TIMER), true, `not shown ${state}`);
   }
   assert.throws(() => protocol.timerEnded({version: 3}, TIMER));
 });
 
-test("start and end payloads match the contract field for field", () => {
-  const nowMs = Date.parse("2026-12-10T09:30:15.999Z");
-  const startedAtMs = Date.parse("2026-12-10T09:00:00.500Z");
-  assert.deepEqual(protocol.startPayload({
-    timerId: TIMER,
-    bookId: "book-1",
-    title: "Middlemarch",
-    currentPage: 120,
-    pageCount: 880,
-    startedAtMs,
-  }, nowMs), {
-    aps: {
-      "timestamp": 1796895015,
-      "event": "start",
-      "attributes-type": "ReadingActivityAttributes",
-      "attributes": {
-        timerId: TIMER,
-        bookId: "book-1",
-        title: "Middlemarch",
-        currentPage: 120,
-        pageCount: 880,
-        startedAtMs,
-      },
-      "content-state": {phase: "running", stoppedAtMs: null},
-      "stale-date": 1796922000,
-      "alert": {title: "Middlemarch", body: "Reading timer started"},
-      "input-push-token": 1,
-    },
-  });
-  const stoppedAtMs = Date.parse("2026-12-10T09:30:00.250Z");
-  assert.deepEqual(protocol.endPayload(stoppedAtMs, nowMs), {
-    aps: {
-      "timestamp": 1796895015,
-      "event": "end",
-      "content-state": {phase: "stopped", stoppedAtMs},
-      "dismissal-date": 1796895015,
-    },
-  });
-  assert.equal(apns.APNS_HOSTS.development, "api.sandbox.push.apple.com");
-  assert.equal(apns.APNS_HOSTS.production, "api.push.apple.com");
-  assert.equal(protocol.APNS_TOPIC, "com.ankile.booktracker.push-type.liveactivity");
+// One fixture for both ends of the push: this suite pins what the backend
+// sends, and ios/Tests/ActivityPayloadTests.swift decodes the same file into
+// the Swift types. A key renamed on either side fails one of them.
+test("start and end payloads are the shared fixture's, field for field", () => {
+  const fixture = JSON.parse(readFileSync(
+    join(__dirname, "..", "..", "shared", "live-activity-fixtures.json"),
+    "utf8",
+  ));
+  assert.deepEqual(
+    protocol.startPayload(fixture.start.attributes, fixture.start.nowMs),
+    fixture.start.payload,
+  );
+  assert.deepEqual(
+    protocol.endPayload(fixture.end.stoppedAtMs, fixture.end.nowMs),
+    fixture.end.payload,
+  );
+  assert.equal(fixture.start.payload.aps["attributes-type"], protocol.ATTRIBUTES_TYPE);
 });
 
 function decodeSegment(segment: string): unknown {

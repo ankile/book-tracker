@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import {
   decodeHelloReply,
   decodeShellEvent,
+  decodeTimerReply,
   shownTimer,
   stopAtMs,
   stopTarget,
@@ -129,7 +130,22 @@ test("a stop request targets the book whose v2 timer has its id", () => {
     book("target", timer),
   ];
   const target = stopTarget(books, { timerId: timer.timerId, atMs: startMs - 60_000 }, startMs + 3_600_000);
-  assert.equal(target?.book.id, "target");
-  assert.equal(target?.atMs, startMs);
+  assert.ok(target !== null && target !== "wait");
+  assert.equal(target.book.id, "target");
+  assert.equal(target.atMs, startMs);
   assert.equal(stopTarget(books, { timerId: randomUUID(), atMs: startMs }, startMs), null);
+  // A timer still starting cannot be stopped yet: the request waits.
+  const starting = timerV2("starting");
+  assert.equal(
+    stopTarget([book("starting", starting)], { timerId: starting.timerId, atMs: startMs }, startMs),
+    "wait",
+  );
+});
+
+test("the timer reply names who the shell is registered to", () => {
+  assert.deepEqual(decodeTimerReply({ registeredUid: "owner" }), { registeredUid: "owner" });
+  assert.deepEqual(decodeTimerReply({ registeredUid: null }), { registeredUid: null });
+  for (const bad of [{}, { registeredUid: "" }, { registeredUid: 7 }, null, "owner"]) {
+    assert.throws(() => decodeTimerReply(bad), TypeError);
+  }
 });

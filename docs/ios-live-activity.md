@@ -68,7 +68,7 @@ Every message carries `v: 1`. All times are integer epoch milliseconds.
 |---|---|---|---|
 | `hello` | none | `{deviceId, registeredUid, environment, pendingStop}` | Sent once per page load. `registeredUid` is the uid the stored secret belongs to, or `null`. `environment` is `"development"` or `"production"`. `pendingStop` is `{timerId, atMs}` or `null`. |
 | `register` | `uid`, `secret` | `{}` | The shell stores the secret in the Keychain and reports its tokens. |
-| `timer` | `uid`, `timer` | `{}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. Sent on every change and whenever the page becomes visible. |
+| `timer` | `uid`, `timer` | `{registeredUid}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. Sent on every change while the page is visible, and whenever it becomes visible. The reply names the uid the shell is registered to now, or `null`; the page registers again when it is not the signed-in uid. |
 | `stopHandled` | `timerId` | `{}` | The page consumed a stop request; the shell clears `pendingStop`. If the page's last `timer` message still shows that timer, the stop did not happen and the shell sets the frozen clock running again. |
 | `signedOut` | none | `{}` | The shell ends its activities, unregisters, and deletes the secret. |
 
@@ -79,10 +79,12 @@ timer it does not show, ends activities for any other timer id, and leaves a
 matching one alone. It never shows two activities for one `timerId`; if a push
 starts a duplicate it ends the newer one.
 
-The page's word is only good while the page runs. When the app goes to the
-background the shell forgets the desired timer, and until the next `timer`
-message it only removes duplicates. Otherwise an activity started by a push
-while the app is suspended would be ended against a stale "no timer".
+The page's word is only good while the page is in front. A hidden page sends
+no `timer` message, the shell ignores one that arrives while the app is in
+the background, and when the app goes to the background the shell forgets
+the desired timer. Until the next `timer` message it only removes duplicates.
+Otherwise an activity started by a push while the app is suspended would be
+ended against a stale "no timer".
 
 ### Shell → web
 
@@ -97,7 +99,8 @@ book whose timer has that `timerId`, using
 `min(Date.now(), max(atMs, timer start))` as the stop time. The Add Reading
 form opens with the minutes prefilled, exactly as an in-app stop does. If no
 book has that timer, the request is dropped. Either way the page then sends
-`stopHandled`.
+`stopHandled`. A timer that is still `starting` cannot be stopped yet: the
+request waits until its start resolves.
 
 ## Registration callable
 
@@ -110,8 +113,8 @@ book has that timer, the request is dropped. Either way the page then sends
   `secrets` database with the SHA-256 of the secret, replacing any earlier
   record for that device.
 
-The page calls it when `hello` reports a `registeredUid` other than the
-signed-in uid, then sends `register`.
+The page calls it when the `hello` reply or a `timer` reply reports a
+`registeredUid` other than the signed-in uid, then sends `register`.
 
 ## Report endpoint
 
@@ -140,10 +143,11 @@ When an `activities` entry arrives for a timer the claim says is over, the
 endpoint sends an end push to that token at once and stores nothing for it.
 This closes the gap where a push-started activity reports its token after the
 timer already stopped. A timer is over when the idle claim's `cleared.timerId`
-names it, when another timer is active, or when it is active in a state that
-is not shown. A timer the claim has not seen yet is not over: the phone shows
-a timer it started before that write reaches the server, and its entry is
-stored so the trigger does not push a second start to that phone.
+names it, or when it is the active timer in a state that is not shown. A
+timer the claim does not name is not over, and its entry is stored so the
+trigger does not push a second start to that phone. The phone shows a timer
+it started before that write reaches the server, and after an offline stop
+and start the claim can still name the timer before it.
 
 A request the shell could not deliver (offline) is retried when the network
 returns and on the next foreground.
@@ -173,10 +177,11 @@ removes `liveActivityDevices/{uid}` recursively.
 `shownTimerId` before and after the write.
 
 - Unchanged: nothing.
-- A new shown timer: wait 3 seconds, read the claim again, and stop if it no
+- A new shown timer: wait 6 seconds, read the claim again, and stop if it no
   longer shows that timer. Then read the book and send a start push to every
   device that has a `pushToStartToken` and no `activities[timerId]`. The wait
-  lets the phone that started the timer report that it already shows it.
+  lets the phone that started the timer report that it already shows it. If
+  the phone loses that race it gets a second activity, which the shell ends.
 - A timer no longer shown: send an end push to every device with an
   `updateToken` for it, and remove that `activities` entry from every device.
 
@@ -235,6 +240,29 @@ The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
   `{timerId, atMs}` to the page as described above.
 - Tapping the activity anywhere else opens the app.
 - The shell ends the activity when the page reports no running timer.
+
+## Known limits
+
+- A force-quit app may not be woken when a push starts an activity, so it
+  never reports that activity's update token and a stop on another device
+  cannot end it. It ends when the app is next opened, or goes stale 8 hours
+  after the timer started.
+- Stop opening the app from the lock screen is verified on iOS 26 only.
+- The trigger does not retry. A start or end push lost to a crash or an APNs
+  failure is not sent again; the shell corrects itself when the app is opened.
+
+## Release
+
+- Function secrets, created before the first deploy: `APNS_AUTH_KEY` (the
+  `.p8` text), `APNS_KEY_ID`, `APNS_TEAM_ID`, each readable by the functions
+  runtime service account.
+- `liveactivity-sync` is a new gen2 trigger. After its first deploy it needs
+  the same manual `run.invoker` grant as the other triggers (see
+  `functions/src/runtime.ts`), or every delivery is refused silently.
+- Deploy the functions before or with the web build. A shell that loads a
+  page whose callable does not exist yet shows a bridge error on each load.
+- The app is installed from Xcode with the Debug configuration, which uses
+  the APNs sandbox (`ios/README.md`).
 
 ## Not in this version
 

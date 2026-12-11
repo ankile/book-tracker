@@ -30,7 +30,12 @@ const secrets = getFirestore("secrets");
 
 // The phone that starts a timer reports that it already shows it; this is
 // how long the trigger gives it before pushing a start to every device.
-export const START_PUSH_DELAY_MS = 3000;
+// With a remote provider the phone learns of its own timer from the same
+// claim write that fires the trigger, and its report may meet a cold
+// instance, so the wait is generous: losing it buzzes the phone that
+// started the timer with a duplicate, while winning only delays the lock
+// screen of a phone that did not.
+export const START_PUSH_DELAY_MS = 6000;
 
 export interface LiveActivityDeps {
   transport: ApnsTransport;

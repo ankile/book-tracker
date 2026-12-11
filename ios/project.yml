@@ -94,6 +94,9 @@ targets:
     platform: iOS
     sources:
       - path: Tests
+      # The push payloads the backend's tests pin; decoded here.
+      - path: ../shared/live-activity-fixtures.json
+        buildPhase: resources
     dependencies:
       - target: BookTracker
     settings:

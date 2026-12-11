@@ -42,10 +42,11 @@ export function shownTimerId(claim: unknown): string | null {
   return null;
 }
 
-// Whether the claim says this timer is over: cleared by the idle claim,
-// replaced by another timer, or no longer in a shown state. A timer the
-// claim has not seen yet is not over: the phone shows a timer it started
-// before that write reaches the server, and may report it first.
+// Whether the claim says this timer is over: cleared by the idle claim, or
+// active in a state that is not shown. A timer the claim does not name is
+// not over. The phone shows a timer it started before that write reaches
+// the server and may report it first, and after an offline stop and start
+// the claim can still name the timer before it.
 export function timerEnded(claim: unknown, timerId: string): boolean {
   if (claim === undefined) return false;
   if (!(isRecord(claim) && claim.version === 2)) {
@@ -54,7 +55,7 @@ export function timerEnded(claim: unknown, timerId: string): boolean {
   }
   const decoded = decodeClaimV2(claim);
   if (decoded.state === "idle") return decoded.cleared?.timerId === timerId;
-  return decoded.timer.timerId !== timerId || !SHOWN_STATES.has(decoded.timer.state);
+  return decoded.timer.timerId === timerId && !SHOWN_STATES.has(decoded.timer.state);
 }
 
 function record(value: unknown, label: string): Record<string, unknown> {
