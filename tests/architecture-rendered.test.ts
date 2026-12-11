@@ -204,7 +204,7 @@ test('every rendered image in the architecture docs is recorded with all its inp
   assert.match(render, /\nsource "\$\{SCRIPT_DIR\}\/render-settings\.sh"\n/);
   assert.match(render, /\nnode docs\/architecture\/rendered\.ts place "\$\{OUT\}"\nnode docs\/architecture\/rendered\.ts\nnode docs\/architecture\/verify\.ts\n$/);
   const settings = readFileSync(join(architectureDir, RENDERER), 'utf8');
-  assert.match(settings, /\nMERMAID_CLI_VERSION="\d+\.\d+\.\d+"\nMERMAID_VERSION="\d+\.\d+\.\d+"\n/);
+  assert.match(settings, /\nMERMAID_CLI_VERSION="\d+\.\d+\.\d+"\nMERMAID_VERSION="\d+\.\d+\.\d+"\nPUPPETEER_VERSION="\d+\.\d+\.\d+"\nCHROME_VERSION="\d+\.\d+\.\d+\.\d+"\n/);
   const verify = readFileSync(join(architectureDir, 'verify.ts'), 'utf8');
   assert.match(verify, /const renderProblemList = renderProblems\(architectureDir\);\s*assert\(renderProblemList\.length === 0, renderProblemList\.join\('\\n'\)\);/);
 });

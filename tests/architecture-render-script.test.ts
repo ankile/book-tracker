@@ -17,6 +17,8 @@ const settings = readFileSync(join(repositoryRoot, 'docs/architecture/render-set
 const setting = (name: string) => new RegExp(`\\n${name}="?([^"\\n]+?)"?\\n`).exec(settings)?.[1];
 const pinnedMermaidCli = setting('MERMAID_CLI_VERSION');
 const pinnedMermaid = setting('MERMAID_VERSION');
+const pinnedPuppeteer = setting('PUPPETEER_VERSION');
+const pinnedChrome = setting('CHROME_VERSION');
 
 // npm: logs its arguments (tab-separated, one call a line) to STUB_NPM_LOG,
 // then runs what follows -- with the stand-in install's .bin first on
@@ -30,10 +32,12 @@ for ((i = 0; i < \${#args[@]}; i++)); do
 done
 PATH="\${STUB_MODULES}/.bin:\${PATH}" exec "\${args[@]:i+1}"
 `;
-// mmdc: writes placeholder bytes to its -o path, unless STUB_SKIP names
-// that file (written nothing, exit 0) or STUB_FAIL does (exit 1).
+// mmdc: logs the browser it was given to STUB_MMDC_BROWSERS, then writes
+// placeholder bytes to its -o path, unless STUB_SKIP names that file
+// (written nothing, exit 0) or STUB_FAIL does (exit 1).
 const mmdcStub = `#!/usr/bin/env bash
 set -euo pipefail
+echo "\${PUPPETEER_EXECUTABLE_PATH}" >> "\${STUB_MMDC_BROWSERS}"
 args=("$@")
 for ((i = 0; i < \${#args[@]}; i++)); do
   if [[ "\${args[i]}" == "-o" ]]; then out="\${args[i + 1]}"; fi
@@ -43,13 +47,24 @@ if [[ "\${STUB_FAIL:-}" == "\${name}" ]]; then echo "mmdc failed on \${name}" >&
 if [[ "\${STUB_SKIP:-}" == "\${name}" ]]; then exit 0; fi
 echo "<svg>stub \${name}</svg>" > "\${out}"
 `;
-// Chrome: refuses a URL that does not name the SVG beside its screenshot
+// puppeteer's CLI: \`browsers install chrome@<version>\` prints progress,
+// then the browser and where it is, as the real one does: the stand-in
+// Chrome, or STUB_INSTALLED instead of that last line.
+const puppeteerStub = `#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1 $2" == "browsers install" ]]
+echo "Downloading \${3}"
+echo "\${STUB_INSTALLED:-\${3} \${STUB_CHROME}}"
+`;
+// Chrome: --version answers STUB_CHROME_VERSION, with the trailing space
+// the real one prints. Otherwise it refuses a URL that does not name the SVG beside its screenshot
 // (in render.sh's directory). Then CHROME_MODE ok writes the screenshot;
 // nofile exits 0 without it; fail exits 1; crash writes it and exits 1.
 // Its log line shows whether render.sh passed it on; it logs its
 // arguments (tab-separated) to STUB_CHROME_ARGS and where it was told to
 // write to STUB_SHOTS.
 const chromeStub = `#!/usr/bin/env bash
+if [[ "$*" == "--version" ]]; then echo "Google Chrome for Testing \${STUB_CHROME_VERSION} "; exit 0; fi
 echo "chrome log: \${CHROME_MODE}" >&2
 (IFS=$'\\t'; echo "$*") >> "\${STUB_CHROME_ARGS}"
 for arg in "$@"; do
@@ -83,23 +98,32 @@ function scratch() {
   const bin = join(root, 'stub-bin');
   writeExecutable(join(bin, 'npm'), npmStub);
   writeExecutable(join(bin, 'chrome'), chromeStub);
-  // The install npm exec would make: mmdc on .bin, mermaid-cli, and the
-  // pinned mermaid beside it.
+  // The install npm exec would make: mmdc and puppeteer on .bin,
+  // mermaid-cli, and the pinned mermaid and puppeteer beside it, which
+  // names the Chrome it drives.
   const modules = join(root, 'stub-install/node_modules');
   writeExecutable(join(modules, '.bin/mmdc'), mmdcStub);
-  const writePackage = (directory: string, name: string, version: string) => {
+  writeExecutable(join(modules, '.bin/puppeteer'), puppeteerStub);
+  const writePackage = (directory: string, name: string, version: string, chrome?: string) => {
     mkdirSync(directory, { recursive: true });
-    writeFileSync(join(directory, 'package.json'), JSON.stringify({ name, version }));
+    writeFileSync(join(directory, 'package.json'), JSON.stringify({ name, version, main: 'index.js' }));
+    if (chrome !== undefined) writeFileSync(join(directory, 'index.js'), `module.exports = { PUPPETEER_REVISIONS: { chrome: ${JSON.stringify(chrome)} } };`);
   };
   writePackage(join(modules, '@mermaid-js/mermaid-cli'), '@mermaid-js/mermaid-cli', pinnedMermaidCli ?? '');
   writePackage(join(modules, 'mermaid'), 'mermaid', pinnedMermaid ?? '');
-  // A second mermaid inside mermaid-cli, which mmdc would load instead.
-  const nestMermaid = (version: string) => writePackage(join(modules, '@mermaid-js/mermaid-cli/node_modules/mermaid'), 'mermaid', version);
+  writePackage(join(modules, 'puppeteer'), 'puppeteer', pinnedPuppeteer ?? '', pinnedChrome ?? '');
+  // A second copy inside mermaid-cli, which mmdc would load instead.
+  const nest = (name: string, version: string, chrome?: string) =>
+    writePackage(join(modules, '@mermaid-js/mermaid-cli/node_modules', name), name, version, chrome);
+  // The pinned puppeteer, but driving another Chrome.
+  const puppeteerDrives = (chrome: string) => writePackage(join(modules, 'puppeteer'), 'puppeteer', pinnedPuppeteer ?? '', chrome);
   const architecture = join(root, 'docs/architecture');
   const snapshot = () => Object.fromEntries([...images, MANIFEST].map((name) => [name, readFileSync(join(architecture, name))]));
   const shots = join(root, 'stub-shots');
   const npmLog = join(root, 'stub-npm-log');
   const chromeArgs = join(root, 'stub-chrome-args');
+  const mmdcBrowsers = join(root, 'stub-mmdc-browsers');
+  writeFileSync(mmdcBrowsers, '');
   writeFileSync(shots, '');
   writeFileSync(npmLog, '');
   writeFileSync(chromeArgs, '');
@@ -108,8 +132,13 @@ function scratch() {
     env: {
       ...process.env,
       PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}`,
-      PUPPETEER_EXECUTABLE_PATH: join(bin, 'chrome'),
+      // Set elsewhere, as on a machine with puppeteer configured: render.sh
+      // must not use it.
+      PUPPETEER_EXECUTABLE_PATH: join(root, 'some-other-chrome'),
       CHROME_MODE: 'ok',
+      STUB_CHROME: join(bin, 'chrome'),
+      STUB_CHROME_VERSION: pinnedChrome ?? '',
+      STUB_MMDC_BROWSERS: mmdcBrowsers,
       STUB_MODULES: modules,
       STUB_NPM_LOG: npmLog,
       STUB_CHROME_ARGS: chromeArgs,
@@ -123,9 +152,10 @@ function scratch() {
   const calls = (log: string) => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => line.split('\t'));
   const npmCalls = () => calls(npmLog);
   const chromeCalls = () => calls(chromeArgs);
+  const mmdcBrowserLog = () => readFileSync(mmdcBrowsers, 'utf8').trim().split('\n');
   // render.sh's temporary directories, which it must always remove.
   const leftovers = () => readdirSync(root).filter((name) => name.startsWith('.render.'));
-  return { root, architecture, snapshot, run, nestMermaid, leftovers, renderDirectories, npmCalls, chromeCalls, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, architecture, snapshot, run, bin, nest, puppeteerDrives, leftovers, renderDirectories, npmCalls, chromeCalls, mmdcBrowserLog, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 type Repo = ReturnType<typeof scratch>;
@@ -135,7 +165,11 @@ const failures: Array<[string, Record<string, string>, RegExp, ((repo: Repo) => 
   ['Chrome exits 0 without its screenshot', { CHROME_MODE: 'nofile' }, /chrome log: nofile\n[^]*Chrome exited 0 and wrote no usable site-access\.png\./],
   ['Chrome exits 1', { CHROME_MODE: 'fail' }, /chrome log: fail\n[^]*Chrome exited 1 and wrote no usable site-access\.png\./],
   ['Chrome writes a screenshot but exits 1', { CHROME_MODE: 'crash' }, /chrome log: crash\n[^]*Chrome exited 1 and wrote no usable site-access\.png\./],
-  ['mmdc loads another mermaid than the pin', {}, /mmdc loads mermaid 11\.0\.0, not the pinned /, (repo) => repo.nestMermaid('11.0.0')],
+  ['mmdc loads another mermaid than the pin', {}, /mmdc loads mermaid, puppeteer and Chrome 11\.0\.0 \S+ \S+, not the pinned /, (repo) => repo.nest('mermaid', '11.0.0')],
+  ['mmdc loads another puppeteer than the pin', {}, /mmdc loads mermaid, puppeteer and Chrome \S+ 24\.0\.0 130\.0\.0\.0, not the pinned /, (repo) => repo.nest('puppeteer', '24.0.0', '130.0.0.0')],
+  ['the pinned puppeteer drives another Chrome than CHROME_VERSION', {}, /mmdc loads mermaid, puppeteer and Chrome \S+ \S+ 130\.0\.0\.0, not the pinned /, (repo) => repo.puppeteerDrives('130.0.0.0')],
+  ['puppeteer installs no Chrome', { STUB_INSTALLED: 'Error: download failed' }, /puppeteer did not install chrome@\S+: Error: download failed/],
+  ['the installed Chrome is another version', { STUB_CHROME_VERSION: '130.0.0.0' }, /is Google Chrome for Testing 130\.0\.0\.0, not Chrome for Testing /],
 ];
 for (const [name, env, message, setup] of failures) {
   test(`render.sh leaves the committed images untouched when ${name}`, () => {
@@ -168,7 +202,7 @@ function assertPlaced(stdout: string, replaced: string[]) {
 test('render.sh keeps every committed image when nothing changed, and runs mmdc through the pinned install', () => {
   const repo = scratch();
   try {
-    assert.ok(pinnedMermaid !== undefined && pinnedMermaidCli !== undefined);
+    assert.ok(pinnedMermaid !== undefined && pinnedMermaidCli !== undefined && pinnedPuppeteer !== undefined && pinnedChrome !== undefined);
     const before = repo.snapshot();
     // Every committed render is kept, whatever the new render's bytes (the
     // stubs write placeholders), and render.sh says so.
@@ -185,12 +219,12 @@ test('render.sh keeps every committed image when nothing changed, and runs mmdc 
     // mmdc gets every hashed input, and each image its own settings: they
     // are hashed, render.sh is not, so a flag that strays from them would
     // change no image until an unrelated source edit.
-    const pinned = ['exec', '--yes', '--package', `@mermaid-js/mermaid-cli@${pinnedMermaidCli}`, '--package', `mermaid@${pinnedMermaid}`, '--'];
+    const pinned = ['exec', '--yes', '--package', `@mermaid-js/mermaid-cli@${pinnedMermaidCli}`, '--package', `mermaid@${pinnedMermaid}`, '--package', `puppeteer@${pinnedPuppeteer}`, '--'];
     const calls = repo.npmCalls();
     for (const call of calls) assert.deepEqual(call.slice(0, pinned.length), pinned, call.join(' '));
     const commands = calls.map((call) => call.slice(pinned.length));
     assert.equal(commands[0][0], 'bash');
-    const mmdcRuns = commands.slice(1);
+    const mmdcRuns = commands.slice(2);
     assert.deepEqual(mmdcRuns.map((command) => command[0]), Array(8).fill('mmdc'));
     const flag = (command: string[], name: string) => command[command.indexOf(name) + 1];
     assert.deepEqual(
@@ -209,6 +243,10 @@ test('render.sh keeps every committed image when nothing changed, and runs mmdc 
       if (png) assert.equal(flag(command, '-s'), setting('PNG_SCALE'), command.join(' '));
       else assert.ok(!command.includes('-s'), command.join(' '));
     }
+    // Chrome for Testing at the pinned version, installed through the
+    // pinned puppeteer, runs mmdc and the screenshot.
+    assert.deepEqual(commands[1], ['puppeteer', 'browsers', 'install', `chrome@${pinnedChrome}`]);
+    assert.deepEqual(repo.mmdcBrowserLog(), Array(8).fill(join(repo.bin, 'chrome')));
     const [chrome] = repo.chromeCalls();
     assert.equal(repo.chromeCalls().length, 1);
     assert.deepEqual(chrome.slice(0, -1), [
@@ -281,5 +319,5 @@ test('render.sh takes every size, scale and background from the hashed settings'
   const names = [...settings.matchAll(/^([A-Z_]+)=/gm)].map((match) => match[1]);
   assert.ok(names.length >= 10, names.join());
   for (const name of names) assert.ok(render.includes(`\${${name}}`), `render.sh does not use ${name}`);
-  assert.doesNotMatch(render, /(?:^|\s)-[wsb] (?!"\$\{)|--window-size=(?!"\$\{)|--force-device-scale-factor=(?!"\$\{)|@mermaid-js\/mermaid-cli@(?!\$\{)|"mermaid@(?!\$\{)/m);
+  assert.doesNotMatch(render, /(?:^|\s)-[wsb] (?!"\$\{)|--window-size=(?!"\$\{)|--force-device-scale-factor=(?!"\$\{)|@mermaid-js\/mermaid-cli@(?!\$\{)|"mermaid@(?!\$\{)|"puppeteer@(?!\$\{)|"chrome@(?!\$\{)/m);
 });

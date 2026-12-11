@@ -6,21 +6,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # The settings every image is rendered with (hashed by rendered.ts).
 source "${SCRIPT_DIR}/render-settings.sh"
 
-if [[ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ]]; then
-  CHROME_BIN="${PUPPETEER_EXECUTABLE_PATH}"
-elif [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
-  CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-elif command -v google-chrome >/dev/null 2>&1; then
-  CHROME_BIN="$(command -v google-chrome)"
-elif command -v chromium >/dev/null 2>&1; then
-  CHROME_BIN="$(command -v chromium)"
-else
-  echo "Chrome or Chromium was not found. Set PUPPETEER_EXECUTABLE_PATH." >&2
-  exit 1
-fi
-
 cd "${REPO_ROOT}"
-export PUPPETEER_EXECUTABLE_PATH="${CHROME_BIN}"
 
 # Every image is rendered into an empty directory and moved into place
 # only once all of them exist: a step that writes nothing (Chrome can exit
@@ -31,17 +17,36 @@ export PUPPETEER_EXECUTABLE_PATH="${CHROME_BIN}"
 OUT="$(mktemp -d "${REPO_ROOT}/.render.XXXXXX")"
 trap 'rm -rf "${OUT}"' EXIT
 
-# mermaid is pinned beside mermaid-cli, which accepts any mermaid ^11.14;
-# a pin outside that range would install a second copy that mmdc loads
-# instead, so the copy mmdc resolves is checked. Every mmdc run goes
-# through the same pinned install.
-mmdc_exec=(npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" --package "mermaid@${MERMAID_VERSION}" --)
-mermaid_in_use="$("${mmdc_exec[@]}" \
-  bash -c 'node -p "require(require.resolve(\"mermaid/package.json\", {paths: [process.argv[1]]})).version" "$(dirname "$(command -v mmdc)")/../@mermaid-js/mermaid-cli"')"
-if [[ "${mermaid_in_use}" != "${MERMAID_VERSION}" ]]; then
-  echo "mmdc loads mermaid ${mermaid_in_use}, not the pinned ${MERMAID_VERSION}." >&2
+# mermaid and puppeteer (the browser driver mmdc uses) are pinned beside
+# mermaid-cli, which accepts any mermaid ^11.14 and puppeteer ^23 || ^24 ||
+# ^25; a pin outside those ranges would install a second copy that mmdc
+# loads instead, so the copies mmdc resolves are checked, with the Chrome
+# that puppeteer drives. Every mmdc run goes through the same pinned install.
+mmdc_exec=(npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" --package "mermaid@${MERMAID_VERSION}" --package "puppeteer@${PUPPETEER_VERSION}" --)
+in_use="$("${mmdc_exec[@]}" \
+  bash -c 'node -p "const from = {paths: [process.argv[1]]}; [\"mermaid\", \"puppeteer\"].map((name) => require(require.resolve(name + \"/package.json\", from)).version).concat(require(require.resolve(\"puppeteer\", from)).PUPPETEER_REVISIONS.chrome).join(\" \")" "$(dirname "$(command -v mmdc)")/../@mermaid-js/mermaid-cli"')"
+pinned="${MERMAID_VERSION} ${PUPPETEER_VERSION} ${CHROME_VERSION}"
+if [[ "${in_use}" != "${pinned}" ]]; then
+  echo "mmdc loads mermaid, puppeteer and Chrome ${in_use}, not the pinned ${pinned}." >&2
   exit 1
 fi
+
+# The browser: Chrome for Testing at CHROME_VERSION, downloaded once into
+# puppeteer's cache. mmdc and the site-access screenshot both use it,
+# whatever PUPPETEER_EXECUTABLE_PATH was set to before.
+chrome_installed="$("${mmdc_exec[@]}" puppeteer browsers install "chrome@${CHROME_VERSION}" | tail -n 1)"
+CHROME_BIN="${chrome_installed#"chrome@${CHROME_VERSION} "}"
+if [[ "${CHROME_BIN}" == "${chrome_installed}" ]]; then
+  echo "puppeteer did not install chrome@${CHROME_VERSION}: ${chrome_installed}" >&2
+  exit 1
+fi
+# read drops the trailing space Chrome prints after its version.
+read -r chrome_version < <("${CHROME_BIN}" --version)
+if [[ "${chrome_version}" != "Google Chrome for Testing ${CHROME_VERSION}" ]]; then
+  echo "${CHROME_BIN} is ${chrome_version}, not Chrome for Testing ${CHROME_VERSION}." >&2
+  exit 1
+fi
+export PUPPETEER_EXECUTABLE_PATH="${CHROME_BIN}"
 
 render_diagram() {
   local stem="$1"
