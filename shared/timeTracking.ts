@@ -37,13 +37,35 @@ export type TimerV2 = {
   remote: RemoteReference | null;
   queueId: string | null;
   errorCode: string | null;
-  // A local timer's start is stamped by the device that started it, which
-  // need not be the one that stops it. This is server clock minus that
-  // device's clock, as it last measured it when it started the timer
-  // (timerClock.ts). Absent when it had no measurement, on remote timers
-  // (their start is the provider's) and on timers from older clients.
-  startClockOffset?: number;
 };
+// Released clients (66e0232) decode a timer, a queue row and the timer
+// controls with an exact key list, so clock offsets never go on those
+// documents. A local timer's start offset lives beside it on the book
+// (activeTimerClock), which those clients read leniently, and a stop's
+// offsets on its acknowledgement (timerOperations), which they read only
+// for its intent. tests/released-client-compat.test.ts holds that line.
+//
+// A local timer's start is stamped by the device that started it, which
+// need not be the one that stops it. startClockOffset is the server clock
+// minus that device's clock as the device estimated it when it started the
+// timer (timerClock.ts), and installId names that device's install, so the
+// same install can reuse it when it stops without a fresh measurement.
+// Absent when the start had no measurement, on remote timers (their start
+// is the provider's) and from older clients.
+export type TimerStartClock = {
+  timerId: string;
+  startClockOffset: number;
+  installId: string;
+};
+// A stop's clocks, kept on its acknowledgement: clockOffset is the server
+// clock minus the stopping device's clock, startClockOffset the stopped
+// timer's (TimerStartClock). Null when unknown, and on operations from
+// older clients and on reviewed replacements, whose times are the reader's.
+export type StopClock = {
+  clockOffset: number | null;
+  startClockOffset: number | null;
+};
+export const NO_CLOCK: StopClock = { clockOffset: null, startClockOffset: null };
 export type ClaimV2 =
   | {
       version: 2;
@@ -92,16 +114,6 @@ export type QueueV2 = {
   successorId: string | null;
   resolution: "remote_outcome_checked" | null;
   rowCounted: boolean;
-  // Server clock minus the sending device's clock, in ms, measured when the
-  // row was accepted. The intent keeps the device's own times as acceptance
-  // evidence; every device time sent to a provider is corrected by this
-  // (correctedStop). Rows written before it existed have no such key and
-  // decode as null, as does a row from a device the server never measured.
-  clockOffset: number | null;
-  // The stopped timer's startClockOffset: the offset of the device that
-  // stamped the intent's start, which corrects that start in place of
-  // clockOffset. Null when unknown (and on rows from before it existed).
-  startClockOffset: number | null;
 };
 export type OperationAck = {
   version: 2;
@@ -158,18 +170,84 @@ export function correctedStop(
     end: Date.parse(intent.end) + clockCorrection(offset),
   };
 }
+// This device's offset for stopping or showing a timer: its live
+// measurement, or else, when this same install stamped the timer's start,
+// the offset it measured then. That keeps both ends of a same-device
+// interval on one clock after a reload or a sleep dropped the measurement
+// (timerClock.ts keeps it in memory only). Another install's start offset
+// says nothing about this device's clock.
+export function deviceOffset(
+  startClock: TimerStartClock | null,
+  live: number | null,
+  installId: string,
+): number | null {
+  if (live !== null) return live;
+  return startClock !== null && startClock.installId === installId
+    ? startClock.startClockOffset
+    : null;
+}
 // How long a running timer has run, in ms, on the server's clock: `now` is
-// this device's clock and `offset` its measured offset (or null).
+// this device's clock and `offset` this device's offset (deviceOffset).
 export function runningElapsed(
   timer: TimerV2,
+  startClock: TimerStartClock | null,
   now: number,
   offset: number | null,
 ): number {
   return (
     now +
     clockCorrection(offset) -
-    correctedStart(timer, timer.startClockOffset ?? null, offset)
+    correctedStart(timer, startClock?.startClockOffset ?? null, offset)
   );
+}
+// The book's activeTimerClock for its running timer, or null. A clock left
+// by an earlier timer (released clients never clear it) is not this one's.
+export function decodeTimerStartClock(
+  value: unknown,
+  timer: TimerV2 | null,
+): TimerStartClock | null {
+  if (value === undefined || value === null) return null;
+  const d = record(
+    value,
+    ["timerId", "startClockOffset", "installId"],
+    "timer start clock",
+  );
+  const startClockOffset = decodeClockOffset(d.startClockOffset);
+  if (startClockOffset === null) fail("timer start clock");
+  const clock = {
+    timerId: id(d.timerId),
+    startClockOffset,
+    installId: id(d.installId),
+  };
+  return timer !== null &&
+    timer.remote === null &&
+    timer.timerId === clock.timerId
+    ? clock
+    : null;
+}
+// A stop's clocks from its acknowledgement document. Every queued operation
+// has one (the rules create both together), so a missing one is a bug.
+export function decodeStopClock(ack: unknown): StopClock {
+  if (!wireRecord(ack)) fail("operation acknowledgement");
+  return {
+    clockOffset:
+      ack.clockOffset === undefined ? null : decodeClockOffset(ack.clockOffset),
+    startClockOffset:
+      ack.startClockOffset === undefined
+        ? null
+        : decodeClockOffset(ack.startClockOffset),
+  };
+}
+// The acknowledgement keys for a stop's clocks: an unknown one is left out.
+export function stopClockFields(
+  clock: StopClock,
+): { clockOffset?: number; startClockOffset?: number } {
+  return {
+    ...(clock.clockOffset === null ? {} : { clockOffset: clock.clockOffset }),
+    ...(clock.startClockOffset === null
+      ? {}
+      : { startClockOffset: clock.startClockOffset }),
+  };
 }
 export function decodeTimerInterval(value: unknown): TimerInterval {
   const interval = record(value, ["start", "end"], "confirmed timer interval");
@@ -295,22 +373,22 @@ export function decodeRemote(value: unknown): RemoteReference | null {
   return fail("remote reference");
 }
 export function decodeTimerV2(value: unknown): TimerV2 {
-  const keys = [
-    "version",
-    "timerId",
-    "operationId",
-    "connection",
-    "state",
-    "start",
-    "claimedAt",
-    "remote",
-    "queueId",
-    "errorCode",
-  ];
-  // Kept absent when absent: rules compare the stored timer map exactly.
-  const measured = wireRecord(value) && Object.hasOwn(value, "startClockOffset");
-  if (measured) keys.push("startClockOffset");
-  const d = record(value, keys, "v2 timer");
+  const d = record(
+    value,
+    [
+      "version",
+      "timerId",
+      "operationId",
+      "connection",
+      "state",
+      "start",
+      "claimedAt",
+      "remote",
+      "queueId",
+      "errorCode",
+    ],
+    "v2 timer",
+  );
   if (
     d.version !== 2 ||
     (d.state !== "local" &&
@@ -329,10 +407,6 @@ export function decodeTimerV2(value: unknown): TimerV2 {
   if (d.state === "local" && remote !== null) fail("local timer");
   const queueId = d.queueId === null ? null : id(d.queueId);
   if (d.state === "stopping" && queueId === null) fail("stopping timer");
-  const startClockOffset = measured
-    ? decodeClockOffset(d.startClockOffset)
-    : null;
-  if (measured && startClockOffset === null) fail("timer start clock offset");
   return {
     version: 2,
     timerId: id(d.timerId),
@@ -345,7 +419,6 @@ export function decodeTimerV2(value: unknown): TimerV2 {
     queueId,
     errorCode:
       d.errorCode === null ? null : text(d.errorCode, "error code", 100),
-    ...(startClockOffset === null ? {} : { startClockOffset }),
   };
 }
 export function decodeClaimV2(value: unknown): ClaimV2 {
@@ -469,25 +542,24 @@ export function decodePrepared(value: unknown): PreparedRequest | null {
   };
 }
 export function decodeQueueV2(value: unknown): QueueV2 {
-  const keys = [
-    "version",
-    "intent",
-    "status",
-    "createdAt",
-    "attempts",
-    "claimedAt",
-    "retryAt",
-    "prepared",
-    "errorCode",
-    "successorId",
-    "resolution",
-    "rowCounted",
-  ];
-  // Rows written before clockOffset or startClockOffset existed lack them.
-  for (const optional of ["clockOffset", "startClockOffset"])
-    if (wireRecord(value) && Object.hasOwn(value, optional))
-      keys.push(optional);
-  const d = record(value, keys, "v2 queue");
+  const d = record(
+    value,
+    [
+      "version",
+      "intent",
+      "status",
+      "createdAt",
+      "attempts",
+      "claimedAt",
+      "retryAt",
+      "prepared",
+      "errorCode",
+      "successorId",
+      "resolution",
+      "rowCounted",
+    ],
+    "v2 queue",
+  );
   if (
     d.version !== 2 ||
     (d.status !== "pending" &&
@@ -521,20 +593,9 @@ export function decodeQueueV2(value: unknown): QueueV2 {
     successorId: d.successorId === null ? null : id(d.successorId),
     resolution: d.resolution,
     rowCounted: d.rowCounted,
-    clockOffset: Object.hasOwn(d, "clockOffset")
-      ? decodeClockOffset(d.clockOffset)
-      : null,
-    startClockOffset: Object.hasOwn(d, "startClockOffset")
-      ? decodeClockOffset(d.startClockOffset)
-      : null,
   };
 }
-export function initialQueue(
-  intent: TimerIntent,
-  now: number,
-  clockOffset: number | null,
-  startClockOffset: number | null,
-): QueueV2 {
+export function initialQueue(intent: TimerIntent, now: number): QueueV2 {
   return {
     version: 2,
     intent,
@@ -548,8 +609,6 @@ export function initialQueue(
     successorId: null,
     resolution: null,
     rowCounted: false,
-    clockOffset,
-    startClockOffset,
   };
 }
 export function operationAck(intent: TimerIntent, now: number): OperationAck {
@@ -566,7 +625,9 @@ export function operationAck(intent: TimerIntent, now: number): OperationAck {
 // Threeggle starts and connections, and a missing document means false. None
 // and Toggl timers never depend on it. Production still stores
 // timerWriteVersion, the retired v1/v2 writer switch: it is accepted with any
-// value and ignored, until migrate-retire-timer-write-version.ts deletes it.
+// value and ignored, until migrate-retire-timer-write-version.ts deletes it
+// once every device runs a release with this decoder (the 66e0232 bundle
+// requires the field).
 export function decodeTimerControls(value: unknown): TimerControls {
   if (value === undefined) return { threeggleEnabled: false };
   const d = record(

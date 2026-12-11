@@ -15,9 +15,13 @@ function acceptWarmup(body: string | null): boolean {
   const data = (JSON.parse(body ?? "null") as { data?: Record<string, unknown> } | null)?.data;
   return (
     data !== undefined &&
-    Object.keys(data).sort().join() === "sentAt,warmup" &&
+    ["installId,sentAt,warmup", "clockOffset,installId,sentAt,warmup"].includes(
+      Object.keys(data).sort().join(),
+    ) &&
     data.warmup === true &&
-    Number.isSafeInteger(data.sentAt)
+    Number.isSafeInteger(data.sentAt) &&
+    typeof data.installId === "string" &&
+    (data.clockOffset === undefined || Number.isSafeInteger(data.clockOffset))
   );
 }
 
@@ -357,7 +361,7 @@ for (const scenario of [
       batch.set(
         f.user.collection("timeTrackingQueue").doc(intent.operationId),
         {
-          ...initialQueue(intent, Date.now(), null, null),
+          ...initialQueue(intent, Date.now()),
           status: "processing",
           attempts: 1,
           claimedAt: Date.now(),
@@ -674,7 +678,7 @@ test("completed recovered starts offer confirmed reading time and retain their r
   await f.user
     .collection("timeTrackingQueue")
     .doc(operationId)
-    .set({ ...initialQueue(intent, Date.now(), null, null), status: "synced" });
+    .set({ ...initialQueue(intent, Date.now()), status: "synced" });
   const result = f.user.collection("timeTrackingResults").doc(operationId);
   await result.set({
     readingPending: true,
@@ -831,7 +835,14 @@ test("an idle visible reading list warms accept and prefetches context once per 
       .toEqual(["timetracking-accept", "timetracking-context"]);
     await expect
       .poll(() => responses)
-      .toEqual([{ result: { warm: true, clockOffset: expect.any(Number) } }]);
+      .toEqual([
+        {
+          result: {
+            warm: true,
+            clock: { receivedAt: expect.any(Number), repliedAt: expect.any(Number) },
+          },
+        },
+      ]);
     // Returning to the page within the throttle window sends nothing new.
     await page.evaluate(() =>
       document.dispatchEvent(new Event("visibilitychange")),

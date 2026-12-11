@@ -235,9 +235,10 @@ Root package commands:
 | `npm run pages:upload` | Upload `.pages-dist/` as it stands with the pinned wrangler (a step of `pages:deploy` and `pages:activate`) |
 | `npm run pages:activate` | Require the live edge to still serve `HEAD`'s staged worker, prime staged-key edge cache entries for a profile and the sitemap, then switch the assembled worker to `HEAD`'s final release key and upload it again; run after the backend deploy |
 | `npm run deploy:backend` | Check the tree and refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks, then deploy the backend (functions, rules, indexes) with the pinned Firebase CLI, non-interactively |
-| `npm run release` | Routine release: `release:guard`, `release:appcheck`, `pages:deploy`, `deploy:backend`, `pages:activate`, then `release:verify` |
+| `npm run release` | Routine release: `release:guard`, `release:appcheck`, `pages:deploy`, `deploy:backend`, `release:indexes`, `pages:activate`, then `release:verify` |
 | `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes or with a Functions dotenv file that misdirects the time-tracking endpoint; with `-- --firestore-indexes`, also refuse while production has Firestore indexes or field overrides that `firestore.indexes.json` lacks |
 | `npm run release:appcheck` | Set the web app's App Check token lifetime to the value in code if it differs; prints what it did |
+| `npm run release:indexes` | Wait up to 20 minutes for every composite index in `firestore.indexes.json` to be `READY` in production; fails at once on a missing index or one that needs repair (`--list` prints the states without waiting) |
 | `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle, that the edge reads through and was rendered for `HEAD`'s release key while the entries `pages:activate` primed are still cached, and that the time-tracking queue's delivery deadline covers its trigger's timeout; run within five minutes of `pages:activate` |
 | `node docs/architecture/verify.ts` | Route coverage, image freshness, and map sanitization |
 
@@ -293,7 +294,9 @@ For a routine release:
    rollback runbooks. It runs `npm run release:guard`, then `npm run
    release:appcheck`, then `npm run pages:deploy` (the site, to Cloudflare
    Pages), then `npm run deploy:backend` (the pinned firebase-tools@15.24.0
-   CLI), then `npm run pages:activate`, then `npm run release:verify`. None
+   CLI), then `npm run release:indexes` (waits for new composite indexes to
+   finish building), then `npm run pages:activate`, then
+   `npm run release:verify`. None
    of them asks a question; a failed step stops the release.
 
 A release ships only what is committed. `pages:deploy`, `deploy:backend` and
@@ -304,8 +307,8 @@ uploads the gitignored Functions dotenv files in the checkout
 (`functions/.env`, `functions/.env.<project>`), so the guard reads those too
 and refuses one that sets `THREEGGLE_LOCAL_MODE` or any `THREEGGLE_API_URL`.
 None is needed: the production time-tracking endpoint is a public URL and a
-code default, changed only in a commit. `release:appcheck`, `deploy:backend`
-and `release:verify` use the operator's own Google Cloud CLI login and
+code default, changed only in a commit. `release:appcheck`, `deploy:backend`,
+`release:indexes` and `release:verify` use the operator's own Google Cloud CLI login and
 Firebase CLI login; no Cloudflare API token is involved.
 
 ```bash
@@ -406,12 +409,20 @@ site, which only redirects to the canonical domain. A routine release must
 not rerun database migrations, legacy configuration exports, or completed
 rollout steps.
 
+`firebase deploy` only starts building a new composite index, and a client
+activated before it is `READY` fails every query that needs it.
+`release:indexes` therefore reads the production index states every 10
+seconds and lets activation proceed only once every index declared in
+`firestore.indexes.json` is `READY`. A declared index production lacks, or one
+in `NEEDS_REPAIR`, stops the release at once; one still building after 20
+minutes stops it too. Single-field overrides are not checked.
+
 If `npm run release` stops after `deploy:backend` (both sides are live and
 the edge still reads through the staged key), finish it from the same commit
 without reassembling:
 
 ```bash
-npm run pages:activate && npm run release:verify
+npm run release:indexes && npm run pages:activate && npm run release:verify
 ```
 
 If `release:verify` fails only because the primed entries expired, the

@@ -146,6 +146,7 @@ function record(id: string): OutboxRecord {
       description: 'Dune', remote: null,
     },
     timer: null,
+    startClock: null,
     method: 'batch',
     expectedRunning: null,
     sourceId: null,
@@ -244,4 +245,36 @@ test('other transaction failures are not retried', async () => {
   await assert.rejects(listOutbox('reader'), /Quota exceeded/);
   current.transaction = transaction;
   assert.equal(connections.length, before);
+});
+
+// A stop saved on this device keeps the stopped timer's start clock, so a
+// replay corrects it as the tap would have. Records saved before it existed
+// have no such key.
+test('a saved stop keeps its timer\'s start clock; older records decode without one', async () => {
+  const id = crypto.randomUUID(), timerId = crypto.randomUUID();
+  const stop: OutboxRecord = {
+    ...record(id),
+    intent: {
+      version: 2, action: 'stop', operationId: id, timerId, bookId: 'book-1',
+      connection: { provider: 'none', revision: 'legacy' }, start: '2026-12-10T08:00:00.000Z',
+      end: '2026-12-10T08:30:00.000Z', description: 'Dune', remote: null,
+    },
+    timer: {
+      version: 2, timerId, operationId: crypto.randomUUID(), connection: { provider: 'none', revision: 'legacy' },
+      state: 'local', start: '2026-12-10T08:00:00.000Z', claimedAt: 1, remote: null, queueId: null, errorCode: null,
+    },
+    startClock: { timerId, startClockOffset: -120_000, installId: crypto.randomUUID() },
+  };
+  await putOutbox(stop);
+  const listed = (await listOutbox('reader')).find((row) => row.id === id);
+  assert.deepEqual(listed?.startClock, stop.startClock);
+  const older = crypto.randomUUID();
+  const { startClock: _dropped, ...saved } = { ...record(older) };
+  await putOutbox(saved as OutboxRecord);
+  assert.equal((await listOutbox('reader')).find((row) => row.id === older)?.startClock, null);
+  const foreign = crypto.randomUUID();
+  await assert.rejects(
+    putOutbox({ ...stop, id: foreign, intent: { ...stop.intent, operationId: foreign }, startClock: { ...stop.startClock!, timerId: crypto.randomUUID() } }),
+    /start clock/,
+  );
 });

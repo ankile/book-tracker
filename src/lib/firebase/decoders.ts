@@ -1,4 +1,4 @@
-import {decodeConnection, decodeTimerV2} from '../../../shared/timeTracking.ts';
+import {decodeConnection, decodeTimerStartClock, decodeTimerV2} from '../../../shared/timeTracking.ts';
 import type {Connection} from '../../../shared/timeTracking.ts';
 import {
   DocumentReference,
@@ -66,63 +66,6 @@ export interface UserDocument {
     connectedAt: Timestamp;
   };
 }
-
-export type QueueStatus = 'pending' | 'processing' | 'error';
-
-interface QueueBase {
-  legacyResolution?: {acknowledgedAt: Timestamp;reason:"remote_outcome_checked"};
-  id: string;
-  bookId?: string;
-  timerClaimVersion?: 1;
-  bookTitle: string;
-  start: string;
-  stop: string;
-  status: QueueStatus | 'outcome-unknown';
-  createdAt: Timestamp;
-  attempts: number;
-  claimedAt: Timestamp | null;
-  error: string | null;
-  retryRequestedAt: Timestamp | null;
-  // Server-pinned end of the quota window that deferred a pending row. The
-  // rules refuse a retry marker before it, so the sweep must not ask.
-  deferredUntil: Timestamp | null;
-  // Windows that have deferred the row; the server makes it terminal past
-  // its cap. Informational on the client.
-  deferrals: number;
-}
-
-export interface CreateQueueItem extends QueueBase {
-  type: 'create';
-  entryId?: never;
-}
-
-export interface StopQueueItem extends QueueBase {
-  type: 'stop';
-  entryId: number;
-}
-
-export type RetryableQueueItem = (CreateQueueItem | StopQueueItem) & { status: QueueStatus };
-
-export interface OutcomeUnknownQueueItem extends Omit<CreateQueueItem, 'status'> {
-  status: 'outcome-unknown';
-}
-
-export type QueueSweepItem = RetryableQueueItem | OutcomeUnknownQueueItem;
-
-export type NewQueueOperation =
-  | Pick<CreateQueueItem, 'type' | 'bookTitle' | 'start' | 'stop'>
-  | Pick<StopQueueItem, 'type' | 'bookTitle' | 'start' | 'stop' | 'entryId'>;
-
-
-
-
-
-
-
-
-
-
-
 
 function timestamp(value: unknown, context: string): Timestamp {
   if (!(value instanceof Timestamp)) return fail(context, 'a Firestore Timestamp');
@@ -253,6 +196,7 @@ function embeddedAuthors(value: unknown, context: string): LegacyEmbeddedAuthor[
 
 export function decodeBook(id: string, value: unknown, path: string): Book {
   const data = record(value, path);
+  const timer = activeTimer(data.activeTimer, `${path}.activeTimer`);
   const currentPage = number(data.currentPage, `${path}.currentPage`);
   const pageCount = number(data.pageCount, `${path}.pageCount`);
   const shared = {
@@ -282,7 +226,11 @@ export function decodeBook(id: string, value: unknown, path: string): Book {
     owner: reference(data.owner, `${path}.owner`),
     createdAt: timestamp(data.createdAt, `${path}.createdAt`),
     updatedAt: timestamp(data.updatedAt, `${path}.updatedAt`),
-    activeTimer: activeTimer(data.activeTimer, `${path}.activeTimer`),
+    activeTimer: timer,
+    activeTimerClock: decodeTimerStartClock(
+      data.activeTimerClock,
+      timer !== null && 'version' in timer && timer.version === 2 ? timer : null,
+    ),
     ...catalogLink(data, path),
     ...metadata(data, path),
   };
@@ -559,144 +507,3 @@ export function decodeReadingPlanSettings(value: unknown, path: string): Reading
   };
 }
 
-export function decodeQueueSweepItem(
-  id: string,
-  value: unknown,
-  path: string,
-): QueueSweepItem {
-  const data = record(value, path);
-  const type = data.type;
-  if (type !== 'create' && type !== 'stop') fail(`${path}.type`, 'create or stop');
-  const status = data.status;
-  if (status !== 'pending' && status !== 'processing' && status !== 'error' && status !== 'outcome-unknown') {
-    fail(`${path}.status`, 'pending, processing, error, or outcome-unknown');
-  }
-  exactKeys(
-    data,
-    [
-      'type', 'bookTitle', 'start', 'stop', 'status', 'createdAt',
-      'bookId',
-      'timerClaimVersion',
-      'attempts', 'claimedAt', 'expiresAt', 'retryRequestedAt', 'error',
-      'deferredUntil', 'deferrals', 'legacyResolution',
-      ...(type === 'stop' ? ['entryId'] : []),
-    ],
-    path,
-  );
-  const attempts = data.attempts === undefined ? 0 : integer(data.attempts, `${path}.attempts`);
-  if (attempts < 0) fail(`${path}.attempts`, 'a non-negative integer');
-  const claimedAt = data.claimedAt === undefined ? null : timestamp(data.claimedAt, `${path}.claimedAt`);
-  if (data.expiresAt !== undefined) timestamp(data.expiresAt, `${path}.expiresAt`);
-  // Older Functions builds stored unsliced response bodies. They are
-  // immutable to the client and disappear on the next successful claim.
-  const error = data.error === undefined
-    ? null
-    : string(data.error, `${path}.error`).slice(0, 1000);
-  const retryRequestedAt = data.retryRequestedAt === undefined
-    ? null
-    : timestamp(data.retryRequestedAt, `${path}.retryRequestedAt`);
-  const deferredUntil = data.deferredUntil === undefined
-    ? null
-    : timestamp(data.deferredUntil, `${path}.deferredUntil`);
-  if (deferredUntil !== null && status !== 'pending') {
-    fail(path, 'a deferral only on a pending queue item');
-  }
-  const deferrals = data.deferrals === undefined ? 0 : integer(data.deferrals, `${path}.deferrals`);
-  if (deferrals < 0) fail(`${path}.deferrals`, 'a non-negative integer');
-  const bookId = data.bookId === undefined
-    ? undefined
-    : boundedString(data.bookId, `${path}.bookId`, 500);
-  if (bookId === '.' || bookId === '..' || bookId?.includes('/')) {
-    fail(`${path}.bookId`, 'one Firestore document id');
-  }
-  if (data.timerClaimVersion !== undefined && data.timerClaimVersion !== 1) {
-    fail(`${path}.timerClaimVersion`, '1 or absent');
-  }
-  let legacyResolution: QueueBase['legacyResolution'];
-  if (data.legacyResolution !== undefined) {
-    const resolution=record(data.legacyResolution,`${path}.legacyResolution`);
-    exactKeys(resolution,['acknowledgedAt','reason'],path);
-    if (resolution.reason !== 'remote_outcome_checked') fail(path,'a checked remote outcome');
-    legacyResolution={acknowledgedAt:timestamp(resolution.acknowledgedAt,path),reason:'remote_outcome_checked'};
-  }
-  const shared: Omit<QueueBase, 'status'> = {
-    ...(legacyResolution === undefined ? {} : {legacyResolution}),
-    id,
-    ...(bookId === undefined ? {} : { bookId }),
-    ...(data.timerClaimVersion === undefined ? {} : { timerClaimVersion: 1 as const }),
-    bookTitle: boundedString(data.bookTitle, `${path}.bookTitle`, 500),
-    start: isoTimestamp(data.start, `${path}.start`),
-    stop: isoTimestamp(data.stop, `${path}.stop`),
-    createdAt: timestamp(data.createdAt, `${path}.createdAt`),
-    attempts,
-    claimedAt,
-    error,
-    retryRequestedAt,
-    deferredUntil,
-    deferrals,
-  };
-  if (status === 'pending') {
-    if (attempts === 0 && (
-      data.attempts !== undefined || claimedAt !== null || error !== null
-    )) {
-      fail(path, 'an initial pending queue item without claim metadata');
-    }
-    if (attempts > 0 && claimedAt === null) {
-      fail(path, 'a retried pending queue item with claim metadata');
-    }
-    // Legacy clients requeued by changing only status, so pending rows with
-    // claim metadata may legitimately predate retryRequestedAt.
-  } else {
-    if (attempts === 0 || claimedAt === null) {
-      fail(path, `${status} with claim metadata`);
-    }
-    if (retryRequestedAt !== null) fail(path, `${status} without retryRequestedAt`);
-    // Old claims did not delete a prior error. A stale processing row can
-    // therefore retain one until this sweep requeues it.
-    if ((status === 'error' || status === 'outcome-unknown') && error === null) {
-      fail(path, `${status} with an error`);
-    }
-  }
-  if (type === 'create') {
-    return { ...shared, type, status };
-  }
-  if (status === 'outcome-unknown') return fail(path, 'outcome-unknown only for a create operation');
-  const entryId = integer(data.entryId, `${path}.entryId`);
-  if (entryId <= 0) fail(`${path}.entryId`, 'a positive integer');
-  return { ...shared, type, entryId, status };
-}
-
-export interface QueueSweepCandidate {
-  id: string;
-  value: unknown;
-  path: string;
-}
-
-export function decodeQueueSweepBatch(candidates: readonly QueueSweepCandidate[]): {
-  items: QueueSweepItem[];
-  invalidIds: string[];
-} {
-  const items: QueueSweepItem[] = [];
-  const invalidIds: string[] = [];
-  for (const candidate of candidates) {
-    try {
-      items.push(decodeQueueSweepItem(candidate.id, candidate.value, candidate.path));
-    } catch (error) {
-      if (!(error instanceof DataDecodeError)) throw error;
-      invalidIds.push(candidate.id);
-    }
-  }
-  return { items, invalidIds };
-}
-
-export function decodeLiveQueueSweepItem(
-  id: string,
-  value: unknown,
-  path: string,
-): QueueSweepItem | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const status = (value as Data).status;
-  if (status !== 'pending' && status !== 'processing' &&
-      status !== 'error' && status !== 'outcome-unknown') return null;
-  return decodeQueueSweepBatch([{ id, value, path }]).items[0] ?? null;
-}

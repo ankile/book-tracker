@@ -36,7 +36,9 @@ import {
 } from '../src/lib/firebase/profileWrites.ts';
 import { decodeProfile } from '../src/lib/firebase/decoders.ts';
 import type { ProfilePayload } from '../src/lib/interfaces/profile.ts';
-import { togglQueueId } from '../src/lib/utils/toggl.ts';
+import { randomUUID } from 'node:crypto';
+import { claimV2, operationAck } from '../shared/timeTracking.ts';
+import type { Connection, TimerIntent, TimerV2 } from '../shared/timeTracking.ts';
 import {
   bookShapeViolations,
   profileOwnerRecordViolations,
@@ -994,7 +996,11 @@ test('book documents are allowlisted and byte-capped', async () => {
   // so a document with an unknown field from before this rule stays
   // usable for reading — but an edit that touches anything else must shed
   // the field.
+  const timing: Connection = { provider: 'none', revision: 'none-revision' };
   await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
+    await setDoc(doc(context.firestore(), 'users', uid), {
+      uid, email: `${uid}@example.test`, timeTracking: timing,
+    });
     await setDoc(doc(context.firestore(), 'users', uid, 'books', 'pre-rule'), {
       ...readingBook({ activeTimer: null }),
       legacyNote: 'kept by an old client',
@@ -1002,10 +1008,24 @@ test('book documents are allowlisted and byte-capped', async () => {
     await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), idleLifecycle());
   });
   const preRule = doc(books, 'pre-rule');
-  const start = { start: '2026-08-24T12:00:00.000Z', operationId: 'pre-rule-op' };
-  const timerBatch = writeBatch(db);
-  timerBatch.update(preRule, { activeTimer: start });
-  timerBatch.set(doc(db, 'users', uid, 'timerLifecycle', 'current'), localLifecycle('pre-rule', start.start, start.operationId));
+  const start: TimerIntent = {
+    version: 2, action: 'start', operationId: randomUUID(), timerId: randomUUID(),
+    bookId: 'pre-rule', connection: timing, start: '2026-08-24T12:00:00.000Z', end: null,
+    description: 'Reading book', remote: null,
+  };
+  const timer: TimerV2 = {
+    version: 2, timerId: start.timerId, operationId: start.operationId, connection: timing,
+    state: 'local', start: start.start, claimedAt: Date.parse(start.start),
+    remote: null, queueId: null, errorCode: null,
+  };
+  // A timer write needs a verified account (verifiedAccount()).
+  const timerDb = verified(uid);
+  const timerBatch = writeBatch(timerDb);
+  timerBatch.update(doc(timerDb, 'users', uid, 'books', 'pre-rule'), { activeTimer: timer });
+  timerBatch.set(doc(timerDb, 'users', uid, 'timerLifecycle', 'current'), claimV2('pre-rule', timer));
+  timerBatch.set(doc(timerDb, 'users', uid, 'timerOperations', start.operationId), {
+    ...operationAck(start, Date.now()), intent: start,
+  });
   await assertSucceeds(timerBatch.commit());
   await assertFails(updateDoc(preRule, { title: 'Renamed', updatedAt: Timestamp.now() }));
   await assertSucceeds(updateDoc(preRule, { title: 'Renamed', legacyNote: deleteField(), updatedAt: Timestamp.now() }));
@@ -1492,126 +1512,6 @@ test('book sharing settings are owner-only, typed, and independent of profiles',
   await assertFails(setDoc(settingRef, { ...setting, timeZone: 7 }));
   await assertFails(setDoc(settingRef, { ...setting, profileUsername: 'sharing-reader' }));
   await assertFails(setDoc(settingRef, { enabled: true, createdAt: Timestamp.now(), updatedAt: Timestamp.now() }));
-});
-
-// Firestore evaluates at most 1000 expressions per request, and the timer
-// batches (a book update plus the lifecycle claim, plus a queue row for
-// the offline stops) run close to it. A ruleset that quietly crosses the
-// line denies real timer operations with an opaque error. This measures
-// the headroom: it loads copies of the rules with K trivial conjuncts
-// injected into the books update rule — the one rule every timer batch
-// evaluates exactly once — and finds the largest K under which each
-// honest batch still passes: the local offline stop, the remote offline
-// stop, and the outcome-unknown clear (the review's books face found the
-// last one tightest, at 25 while the offline stops sat at 37, when the
-// probe still measured only validAtomicTimerStop). The floor below is the
-// budget a rules change may not spend without first shrinking the timer
-// path.
-const BUDGET_HEADROOM_FLOOR = 4;
-const BUDGET_HEADROOM_PROBE_MAX = 40;
-
-type TimerBatches = { localStop: boolean; remoteStop: boolean; unknownClear: boolean };
-
-async function timerBatchesPassWith(rules: string, projectId: string): Promise<TimerBatches> {
-  const budgetEnvironment = await initializeTestEnvironment({ projectId, firestore: { rules } });
-  try {
-    await budgetEnvironment.clearFirestore();
-    const uid = 'budget-owner';
-    await budgetEnvironment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-      const seeded = context.firestore();
-      await setDoc(doc(seeded, 'users', uid), {
-        uid, email: `${uid}@example.test`,
-        toggl: { workspaceId: 1, projectId: 2, connectedAt: Timestamp.now() },
-      });
-      await setDoc(doc(seeded, 'users', uid, 'books', 'local'), creatableBook());
-      await setDoc(doc(seeded, 'users', uid, 'books', 'remote'), {
-        ...creatableBook(), activeTimer: { entryId: 42, start: '2026-08-24T12:00:00.000Z' },
-      });
-      await setDoc(doc(seeded, 'users', uid, 'timerLifecycle', 'current'), idleLifecycle());
-    });
-    const db = budgetEnvironment.authenticatedContext(uid).firestore();
-    const lifecycleRef = doc(db, 'users', uid, 'timerLifecycle', 'current');
-    const localRef = doc(db, 'users', uid, 'books', 'local');
-    const remoteRef = doc(db, 'users', uid, 'books', 'remote');
-    const passes = async (commit: Promise<unknown>): Promise<boolean> => {
-      try {
-        await commit;
-        return true;
-      } catch (error) {
-        if (error instanceof FirebaseError && error.code === 'permission-denied') return false;
-        throw error;
-      }
-    };
-
-    const start = { start: '2026-08-24T13:00:00.000Z', operationId: 'budget-op' };
-    const claim = localLifecycle('local', start.start, start.operationId);
-    const startBatch = writeBatch(db);
-    startBatch.update(localRef, { activeTimer: start });
-    startBatch.set(lifecycleRef, claim);
-    await startBatch.commit();
-    const stopBatch = writeBatch(db);
-    stopBatch.update(localRef, { activeTimer: null });
-    stopBatch.set(lifecycleRef, idleLifecycle(claim));
-    stopBatch.set(doc(db, 'users', uid, 'togglQueue', togglQueueId('local', start.start)), queueItem({
-      bookId: 'local', bookTitle: 'Reading book', start: start.start, timerClaimVersion: 1,
-    }));
-    const localStop = await passes(stopBatch.commit());
-
-    const remoteStart = '2026-08-24T12:00:00.000Z';
-    await budgetEnvironment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-      await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), remoteLifecycle('remote', remoteStart, 42));
-    });
-    const queueId = togglQueueId('remote', remoteStart);
-    const stopping = { state: 'stopping', entryId: 42, start: remoteStart, queueId };
-    const remoteBatch = writeBatch(db);
-    remoteBatch.update(remoteRef, { activeTimer: stopping });
-    remoteBatch.set(lifecycleRef, stoppingLifecycle('remote', remoteStart, 42, queueId));
-    remoteBatch.set(doc(db, 'users', uid, 'togglQueue', queueId), queueItem({
-      type: 'stop', bookId: 'remote', bookTitle: 'Reading book', entryId: 42,
-      start: remoteStart, timerClaimVersion: 1,
-    }));
-    const remoteStop = await passes(remoteBatch.commit());
-
-    // The outcome-unknown clear: server-owned timer state released by the
-    // owner in one batch with the lifecycle claim.
-    const unknownTimer = {
-      state: 'outcome-unknown', operationId: 'server-operation', start: '2026-08-24T14:00:00.000Z',
-      claimedAt: Timestamp.now(), error: 'Check Toggl first.',
-    };
-    const unknownClaim = { version: 1, bookId: 'unknown', ...unknownTimer };
-    await budgetEnvironment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-      await setDoc(doc(context.firestore(), 'users', uid, 'books', 'unknown'), { ...creatableBook(), activeTimer: unknownTimer });
-      await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), unknownClaim);
-    });
-    const clear = writeBatch(db);
-    clear.update(doc(db, 'users', uid, 'books', 'unknown'), { activeTimer: null });
-    clear.set(lifecycleRef, idleLifecycle(unknownClaim));
-    const unknownClear = await passes(clear.commit());
-    return { localStop, remoteStop, unknownClear };
-  } finally {
-    await budgetEnvironment.cleanup();
-  }
-}
-
-test('the timer batches keep headroom under the rules expression budget', async (t) => {
-  const source = await readFile('firestore.rules', 'utf8');
-  const anchor = "                    && validBookTitle()\n                    && validBookTimerTransition(userId, bookId)\n";
-  assert.equal(source.split(anchor).length, 2, 'books update rule anchor moved');
-  const baseline = await timerBatchesPassWith(source, 'book-tracker-rules-budget-0');
-  assert.deepEqual(baseline, { localStop: true, remoteStop: true, unknownClear: true });
-  const headroom: Record<keyof TimerBatches, number> = { localStop: 0, remoteStop: 0, unknownClear: 0 };
-  for (let k = 1; k <= BUDGET_HEADROOM_PROBE_MAX; k += 1) {
-    const padded = source.replace(anchor, `                    && validBookTitle()${' && true'.repeat(k)}\n                    && validBookTimerTransition(userId, bookId)\n`);
-    const result = await timerBatchesPassWith(padded, `book-tracker-rules-budget-${k}`);
-    for (const batch of ['localStop', 'remoteStop', 'unknownClear'] as const) {
-      if (result[batch] && headroom[batch] === k - 1) headroom[batch] = k;
-    }
-    if (!result.localStop && !result.remoteStop && !result.unknownClear) break;
-  }
-  t.diagnostic(`book-update conjuncts tolerated — local stop ${headroom.localStop}, remote stop ${headroom.remoteStop}, unknown clear ${headroom.unknownClear} (floor ${BUDGET_HEADROOM_FLOOR})`);
-  for (const [batch, value] of Object.entries(headroom)) {
-    assert.ok(value >= BUDGET_HEADROOM_FLOOR, `only ${value} conjuncts of headroom left on the ${batch} batch`);
-  }
 });
 
 test('book creation requires complete, consistent, JS-safe page state', async () => {
@@ -3278,575 +3178,97 @@ test('no token claim opens logEvents or the quota document', async () => {
   }
 });
 
-// Seeds a running local timer and returns the one batch a client may use to
-// enqueue: clear that exact timer and write the deterministic queue row in
-// the same commit. `overrides` shape the queue row; the batch is built by an
-// arbitrary caller so forged rows from a stranger can be tried too.
-const localStopBatch = async (
-  uid: string,
-  sequence: number,
-  overrides: Record<string, unknown> = {},
-  writer: ReturnType<RulesTestContext['firestore']> = environment.authenticatedContext(uid).firestore(),
-) => {
-  const start = `2026-08-24T14:${String(sequence % 60).padStart(2, '0')}:${String(Math.floor(sequence / 60)).padStart(2, '0')}.000Z`;
-  const operationId = `op-${sequence}`;
-  const claim = localLifecycle('book', start, operationId);
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), {
-      title: 'Book', activeTimer: {start, operationId},
-    });
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), claim);
-  });
-  const batch = writeBatch(writer);
-  batch.update(doc(writer, 'users', uid, 'books', 'book'), {activeTimer: null});
-  batch.set(doc(writer, 'users', uid, 'timerLifecycle', 'current'), idleLifecycle(claim));
-  batch.set(doc(writer, 'users', uid, 'togglQueue', togglQueueId('book', start)), queueItem({
-    bookId: 'book', bookTitle: 'Book', start, timerClaimVersion: 1, ...overrides,
-  }));
-  return {commit: () => batch.commit(), queueId: togglQueueId('book', start)};
-};
-
-test('owners can create only the atomic offline-stop row and read their own queue', async () => {
-  const uid = 'queue-owner';
+// v1 is retired: the released bundle writes only v2 timers (production's
+// controls say timerWriteVersion 2) and the v1 audit found no unresolved
+// togglQueue row or v1 timer. Old rows stay readable for the Settings list
+// and the server's acknowledge callable; no client write reaches them.
+test('togglQueue rows stay readable to their owner and closed to every client write', async () => {
+  const uid = 'legacy-queue-owner';
   await seedToggl(uid);
+  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
+    await setDoc(doc(context.firestore(), 'users', uid, 'togglQueue', 'failed'), queueItem({
+      bookId: 'book', timerClaimVersion: 1, status: 'error', attempts: 5,
+      claimedAt: Timestamp.now(), error: 'Toggl refused the entry.', createdAt: Timestamp.now(),
+    }));
+  });
   const owner = environment.authenticatedContext(uid).firestore();
-  const valid = await localStopBatch(uid, 1);
-  await assertSucceeds(valid.commit());
-  await assertSucceeds(getDoc(doc(owner, 'users', uid, 'togglQueue', valid.queueId)));
-  // Uncoupled rows are gone (SEC-002): the bare create and stop payloads the
-  // old client wrote are refused even from a configured owner.
-  await assertFails(setDoc(doc(owner, 'users', uid, 'togglQueue', 'create'), queueItem()));
-  await assertFails(setDoc(doc(owner, 'users', uid, 'togglQueue', 'stop'), queueItem({type: 'stop', entryId: 42})));
-
-  const stranger = environment.authenticatedContext('queue-stranger').firestore();
-  await assertFails(getDoc(doc(stranger, 'users', uid, 'togglQueue', valid.queueId)));
-  await assertFails(setDoc(
-    doc(stranger, 'users', uid, 'togglQueue', 'forged'),
-    queueItem({bookId: 'book', timerClaimVersion: 1}),
-  ));
-  const forgedBatch = await localStopBatch(uid, 2, {}, stranger);
-  await assertFails(forgedBatch.commit());
+  const failed = doc(owner, 'users', uid, 'togglQueue', 'failed');
+  await assertSucceeds(getDoc(failed));
+  // The Settings list's query.
+  await assertSucceeds(getDocs(query(
+    collection(owner, 'users', uid, 'togglQueue'),
+    where('status', 'in', ['pending', 'processing', 'error', 'outcome-unknown']),
+    limit(1000),
+  )));
+  const stranger = environment.authenticatedContext('legacy-queue-stranger').firestore();
+  await assertFails(getDoc(doc(stranger, 'users', uid, 'togglQueue', 'failed')));
+  // The released v1 retry: back to pending with a retry marker.
+  await assertFails(updateDoc(failed, {status: 'pending', retryRequestedAt: serverTimestamp()}));
+  await assertFails(updateDoc(failed, {legacyResolution: {acknowledgedAt: Timestamp.now(), reason: 'remote_outcome_checked'}}));
+  await assertFails(deleteDoc(failed));
+  await assertFails(setDoc(doc(owner, 'users', uid, 'togglQueue', 'create'), queueItem({bookId: 'book', timerClaimVersion: 1})));
 });
 
-// SEC-004: the queue gate reads the status-only mirror the server writes
-// ({workspaceId, projectId, connectedAt}); the credential itself lives in
-// the secrets database, out of this engine's reach. A users document
-// still carrying the pre-migration token shape must refuse the same
-// batch the test above accepts — the gate must not treat a stale
-// client-readable credential as a connection.
-test('the queue gate needs the status-only Toggl mirror, not the legacy token shape', async () => {
-  const uid = 'queue-legacy-shape';
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid), {
-      uid,
-      email: `${uid}@example.test`,
-      toggl: { apiToken: 'server-validated', workspaceId: 1, projectId: 2 },
-    });
-  });
-  const legacy = await localStopBatch(uid, 1);
-  await assertFails(legacy.commit());
-  // The same account flips to refused->accepted on exactly the mirror
-  // shape: the positive control for the gate change.
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid), {
-      uid,
-      email: `${uid}@example.test`,
-      toggl: { workspaceId: 1, projectId: 2, connectedAt: Timestamp.now() },
-    });
-  });
-  const migrated = await localStopBatch(uid, 2);
-  await assertSucceeds(migrated.commit());
-});
-
-test('atomic queue rows reject malformed payloads and lifecycle fields', async () => {
-  const uid = 'queue-shape';
+test('the retired v1 timer writes are refused: start, offline stop, unknown clear', async () => {
+  const uid = 'legacy-timer-owner';
   await seedToggl(uid);
-  const cases: Record<string, unknown>[] = [
-    {type: 'other'},
-    {bookId: 'books/123'},
-    {bookId: '.'},
-    {bookId: 'other'},
-    {bookTitle: ''},
-    {start: 'August 24, 2026'},
-    {stop: '2026-08-24'},
-    {type: 'create', entryId: 42},
-    {type: 'stop'},
-    {type: 'stop', entryId: '42'},
-    {status: 'processing'},
-    {attempts: 0},
-    {claimedAt: serverTimestamp()},
-    {retryRequestedAt: serverTimestamp()},
-    {expiresAt: serverTimestamp()},
-    {deferredUntil: serverTimestamp()},
-    {deferredUntil: Timestamp.fromMillis(Date.now() - 1000)},
-    {deferrals: 0},
-    {unexpected: true},
-    {createdAt: 'today'},
-    {timerClaimVersion: 2},
-    // createdAt may not run more than the skew allowance ahead of the server.
-    {createdAt: Timestamp.fromMillis(Date.now() + 6 * 60 * 1000)},
-    {createdAt: Timestamp.fromMillis(Date.now() + 365 * 24 * 60 * 60 * 1000)},
-  ];
-  for (const [index, overrides] of cases.entries()) {
-    await assertFails((await localStopBatch(uid, index + 1, overrides)).commit());
-  }
-  // The legacy shape — the coupled row without its version marker — is
-  // refused too: the marker is what selects the atomic path.
-  const legacy = await localStopBatch(uid, 400);
-  const db = environment.authenticatedContext(uid).firestore();
-  const legacyStart = legacy.queueId.slice('book_'.length);
-  const legacyBatch = writeBatch(db);
-  legacyBatch.update(doc(db, 'users', uid, 'books', 'book'), {activeTimer: null});
-  legacyBatch.set(
-    doc(db, 'users', uid, 'timerLifecycle', 'current'),
-    idleLifecycle(localLifecycle('book', legacyStart, 'op-400')),
-  );
-  legacyBatch.set(doc(db, 'users', uid, 'togglQueue', legacy.queueId), queueItem({
-    bookId: 'book', bookTitle: 'Book', start: legacyStart,
-  }));
-  await assertFails(legacyBatch.commit());
-  // Control: the same harness admits the well-formed row, including one
-  // stamped by a device clock a few minutes fast and one hours old.
-  await assertSucceeds((await localStopBatch(uid, 500)).commit());
-  await assertSucceeds((await localStopBatch(uid, 501, {
-    createdAt: Timestamp.fromMillis(Date.now() + 4 * 60 * 1000),
-  })).commit());
-  await assertSucceeds((await localStopBatch(uid, 502, {
-    createdAt: Timestamp.fromMillis(Date.now() - 6 * 60 * 60 * 1000),
-  })).commit());
-});
-
-test('owners can retry only stale or failed queue states below the cap', async () => {
-  const now = Date.now();
-  const oldClaim = Timestamp.fromMillis(now - 7 * 60 * 60 * 1000);
-  const freshClaim = Timestamp.fromMillis(now - 60 * 1000);
-  const oldCreate = Timestamp.fromMillis(now - 20 * 60 * 1000);
-  const staleRetryRequest = Timestamp.fromMillis(now - 11 * 60 * 1000);
-  const freshRetryRequest = Timestamp.fromMillis(now - 60 * 1000);
-  const expiresAt = Timestamp.fromMillis(now + 90 * 24 * 60 * 60 * 1000);
-  const docs = {
-    error: queueItem({
-      status: 'error',
-      createdAt: oldCreate,
-      attempts: 1,
-      claimedAt: oldClaim,
-      expiresAt,
-      error: 'network failed',
-    }),
-    staleProcessing: queueItem({
-      status: 'processing',
-      createdAt: oldCreate,
-      attempts: 1,
-      claimedAt: oldClaim,
-    }),
-    freshProcessing: queueItem({
-      status: 'processing',
-      createdAt: oldCreate,
-      attempts: 1,
-      claimedAt: freshClaim,
-    }),
-    stalePending: queueItem({createdAt: oldCreate}),
-    staleRetryMarker: queueItem({
-      createdAt: oldCreate,
-      retryRequestedAt: staleRetryRequest,
-    }),
-    freshRetryMarker: queueItem({
-      createdAt: oldCreate,
-      retryRequestedAt: freshRetryRequest,
-    }),
-    cappedError: queueItem({
-      status: 'error',
-      createdAt: oldCreate,
-      attempts: 5,
-      claimedAt: oldClaim,
-      error: 'still failing',
-    }),
-    synced: queueItem({
-      status: 'synced',
-      createdAt: oldCreate,
-      attempts: 1,
-      claimedAt: oldClaim,
-      entryId: 42,
-    }),
-    outcomeUnknown: queueItem({
-      status: 'outcome-unknown',
-      createdAt: oldCreate,
-      attempts: 1,
-      claimedAt: oldClaim,
-      error: 'check Toggl before retrying',
-    }),
-  };
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', 'queue-retry'), {
-      uid: 'queue-retry',
-      email: 'queue-retry@example.test',
-      toggl: { workspaceId: 1, projectId: 2, connectedAt: Timestamp.now() },
-    });
-    for (const [id, item] of Object.entries(docs)) {
-      await setDoc(
-        doc(context.firestore(), 'users', 'queue-retry', 'togglQueue', id),
-        item,
-      );
-    }
-  });
-
-  const db = environment.authenticatedContext('queue-retry').firestore();
-  const ref = (id: string) => doc(db, 'users', 'queue-retry', 'togglQueue', id);
-  const retry = () => ({status: 'pending', retryRequestedAt: serverTimestamp()});
-  await assertSucceeds(updateDoc(ref('error'), retry()));
-  await assertSucceeds(updateDoc(ref('staleProcessing'), retry()));
-  await assertSucceeds(updateDoc(ref('stalePending'), retry()));
-  await assertSucceeds(updateDoc(ref('staleRetryMarker'), retry()));
-  await assertFails(updateDoc(ref('freshRetryMarker'), retry()));
-  await assertFails(updateDoc(ref('freshProcessing'), retry()));
-  await assertFails(updateDoc(ref('cappedError'), retry()));
-  await assertFails(updateDoc(ref('synced'), retry()));
-  await assertFails(updateDoc(ref('outcomeUnknown'), retry()));
-  await assertFails(updateDoc(ref('error'), {
-    status: 'pending',
-    retryRequestedAt: oldClaim,
-  }));
-});
-
-test('an owner can request a valid queue retry while the server quota is full', async () => {
-  const uid = 'queue-retry-full-quota';
-  const oldClaim = Timestamp.fromMillis(Date.now() - 7 * 60 * 60 * 1000);
-  await seedToggl(uid, {windowStartedAt: Timestamp.now(), count: 10});
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(
-      doc(context.firestore(), 'users', uid, 'togglQueue', 'failed-stop'),
-      queueItem({
-        status: 'error',
-        createdAt: oldClaim,
-        attempts: 1,
-        claimedAt: oldClaim,
-        error: 'confirmed failure',
-      }),
-    );
-  });
-
-  const db = environment.authenticatedContext(uid).firestore();
-  await assertSucceeds(updateDoc(
-    doc(db, 'users', uid, 'togglQueue', 'failed-stop'),
-    {status: 'pending', retryRequestedAt: serverTimestamp()},
-  ));
-  await assertFails(updateDoc(
-    doc(db, 'users', uid, 'togglQueue', 'failed-stop'),
-    {status: 'pending', retryRequestedAt: serverTimestamp()},
-  ));
-});
-
-test('queue retries cannot change payload or server lifecycle fields', async () => {
-  const oldClaim = Timestamp.fromMillis(Date.now() - 7 * 60 * 60 * 1000);
-  const expiresAt = Timestamp.fromMillis(Date.now() + 90 * 24 * 60 * 60 * 1000);
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', 'queue-immutable'), {
-      uid: 'queue-immutable',
-      email: 'queue-immutable@example.test',
-      toggl: { workspaceId: 1, projectId: 2, connectedAt: Timestamp.now() },
-    });
-    await setDoc(
-      doc(context.firestore(), 'users', 'queue-immutable', 'togglQueue', 'error'),
-      queueItem({
-        bookId: 'book',
-        status: 'error',
-        createdAt: oldClaim,
-        attempts: 1,
-        claimedAt: oldClaim,
-        expiresAt,
-        error: 'x'.repeat(2_000),
-      }),
-    );
-    await setDoc(
-      doc(context.firestore(), 'users', 'queue-immutable', 'togglQueue', 'legacy-pending'),
-      queueItem({
-        status: 'pending',
-        createdAt: oldClaim,
-        attempts: 1,
-        claimedAt: oldClaim,
-        error: 'legacy failure',
-      }),
-    );
-  });
-  const db = environment.authenticatedContext('queue-immutable').firestore();
-  const ref = doc(db, 'users', 'queue-immutable', 'togglQueue', 'error');
-  await assertFails(updateDoc(ref, {
-    status: 'pending',
-    retryRequestedAt: serverTimestamp(),
-    attempts: 0,
-  }));
-  await assertFails(updateDoc(ref, {
-    status: 'pending',
-    retryRequestedAt: serverTimestamp(),
-    bookTitle: 'Other',
-  }));
-  await assertFails(updateDoc(ref, {
-    status: 'pending',
-    retryRequestedAt: serverTimestamp(),
-    error: 'changed',
-  }));
-  await assertFails(updateDoc(ref, {
-    status: 'pending',
-    retryRequestedAt: serverTimestamp(),
-    error: deleteField(),
-  }));
-  await assertFails(updateDoc(ref, {
-    status: 'pending',
-    retryRequestedAt: serverTimestamp(),
-    bookId: deleteField(),
-  }));
-  await assertFails(updateDoc(ref, {
-    status: 'synced',
-    retryRequestedAt: serverTimestamp(),
-  }));
-  await assertFails(updateDoc(ref, {status: 'pending'}));
-  await assertFails(updateDoc(ref, {
-    status: 'pending',
-    retryRequestedAt: serverTimestamp(),
-    expiresAt: Timestamp.fromMillis(expiresAt.toMillis() + 1),
-  }));
-  await assertSucceeds(updateDoc(ref, {
-    status: 'pending',
-    retryRequestedAt: serverTimestamp(),
-  }));
-  const repaired = (await getDoc(ref)).data();
-  assert.equal(repaired?.error, 'x'.repeat(2_000));
-  assert.equal(repaired?.attempts, 1);
-  assert.ok(repaired?.retryRequestedAt instanceof Timestamp);
-  const legacyPendingRef = doc(
-    db, 'users', 'queue-immutable', 'togglQueue', 'legacy-pending',
-  );
-  await assertSucceeds(updateDoc(legacyPendingRef, {
-    status: 'pending',
-    retryRequestedAt: serverTimestamp(),
-  }));
-  const legacyPending = (await getDoc(legacyPendingRef)).data();
-  assert.equal(legacyPending?.attempts, 1);
-  assert.equal(legacyPending?.error, 'legacy failure');
-  assert.ok(legacyPending?.retryRequestedAt instanceof Timestamp);
-});
-
-test('no ordinary Toggl queue create exists any more, whatever the quotas say', async () => {
-  // SEC-002: a queue row that is not the atomic offline-stop row coupled to
-  // a real timer clear can no longer be minted, even by a configured owner
-  // with open quotas. Legacy clients without bookId lose the path too.
-  const uid = 'queue-quota';
-  const db = environment.authenticatedContext(uid).firestore();
-  const queue = collection(db, 'users', uid, 'togglQueue');
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid), {
-      uid,
-      email: `${uid}@example.test`,
-    });
-  });
-  await assertFails(setDoc(doc(queue, 'unconfigured'), queueItem()));
-
-  await seedToggl(uid);
-  await assertFails(setDoc(doc(queue, 'plain'), queueItem()));
-  await assertFails(setDoc(doc(queue, 'book_2026-08-24T12:00:00.000Z'), queueItem({
-    bookId: 'book',
-  })));
-  await assertFails(setDoc(doc(queue, 'stop'), queueItem({type: 'stop', entryId: 42})));
-  await assertFails(setDoc(doc(queue, 'claims-v1'), queueItem({
-    bookId: 'book', timerClaimVersion: 1,
-  })));
-
-  await seedToggl(uid, {
-    windowStartedAt: Timestamp.fromMillis(Date.now() - 2 * 60 * 60 * 1000),
-    count: 0,
-  });
-  await assertFails(setDoc(doc(queue, 'expired-window'), queueItem()));
-  await assertFails(setDoc(doc(queue, 'expired-window-v1'), queueItem({
-    bookId: 'book', timerClaimVersion: 1,
-  })));
-});
-
-test('the row bound closes the atomic offline stop once the server counter is full', async () => {
-  // SEC-002: the trigger counts each row in functionQuotas/togglQueueRows;
-  // once the window holds sixty, no further atomic stop row can be created
-  // until the window ends. The timer stays running (the batch is refused as
-  // a whole), so no interval is lost. A malformed counter fails closed: only
-  // the Admin SDK can write it, so that is a server bug, not a lockout path.
-  const uid = 'atomic-row-bound';
   const db = environment.authenticatedContext(uid).firestore();
   const bookRef = doc(db, 'users', uid, 'books', 'book');
   const lifecycleRef = doc(db, 'users', uid, 'timerLifecycle', 'current');
-  const rowsRef = (context: RulesTestContext) =>
-    doc(context.firestore(), 'users', uid, 'functionQuotas', 'togglQueueRows');
-  await seedToggl(uid, {windowStartedAt: Timestamp.now(), count: 10});
-
-  let sequence = 0;
-  const attempt = async (rows: Record<string, unknown> | null) => {
-    sequence += 1;
-    const start = `2026-08-24T12:${String(sequence).padStart(2, '0')}:00.000Z`;
-    const operationId = `op-${sequence}`;
-    const claim = localLifecycle('book', start, operationId);
-    await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-      await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), {
-        title: 'Book', activeTimer: {start, operationId},
-      });
+  const start = '2026-08-24T12:00:00.000Z';
+  const seedBook = (activeTimer: unknown, claim: unknown) =>
+    environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
+      await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), {...creatableBook(), activeTimer});
       await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), claim);
-      if (rows === null) await deleteDoc(rowsRef(context));
-      else await setDoc(rowsRef(context), rows);
     });
-    const batch = writeBatch(db);
-    batch.update(bookRef, {activeTimer: null});
-    batch.set(lifecycleRef, idleLifecycle(claim));
-    batch.set(doc(db, 'users', uid, 'togglQueue', togglQueueId('book', start)), queueItem({
-      bookId: 'book', bookTitle: 'Book', start, timerClaimVersion: 1,
-    }));
-    return batch.commit();
-  };
-  const now = Timestamp.now();
-  const expired = Timestamp.fromMillis(Date.now() - 60 * 60 * 1000 - 1000);
-  const open = Timestamp.fromMillis(Date.now() - 60 * 60 * 1000 + 60 * 1000);
-  await assertSucceeds(attempt(null));
-  await assertSucceeds(attempt({windowStartedAt: now, count: 0}));
-  await assertSucceeds(attempt({windowStartedAt: open, count: 59}));
-  await assertFails(attempt({windowStartedAt: open, count: 60}));
-  await assertFails(attempt({windowStartedAt: now, count: 61}));
-  await assertFails(attempt({windowStartedAt: now, count: 1000}));
-  await assertSucceeds(attempt({windowStartedAt: expired, count: 1000}));
-  await assertFails(attempt({windowStartedAt: now, count: 'many'}));
-  await assertFails(attempt({windowStartedAt: 'now', count: 0}));
-  await assertFails(attempt({windowStartedAt: now, count: -1}));
-  await assertFails(attempt({windowStartedAt: now, count: 0, extra: true}));
-  await assertFails(attempt({count: 0}));
-  // The refused batch left the timer in place: nothing rolled back or was lost.
-  assert.deepEqual((await getDoc(bookRef)).data()?.activeTimer.operationId, `op-${sequence}`);
-  // The remote-call quota is not consulted for the atomic row (it is full
-  // above and the successes went through), only the row counter is.
-});
 
-test('a server-deferred queue row refuses a retry marker until its window ends', async () => {
-  // SEC-002: the trigger stamps an over-quota pending row with the end of
-  // the quota window; the client sweep may re-arm it only after that, so a
-  // deferred row costs one delivery per window instead of one per ten
-  // minutes. The stamp itself is server-owned: a retry cannot touch it.
-  const uid = 'queue-deferred';
-  const oldCreate = Timestamp.fromMillis(Date.now() - 20 * 60 * 1000);
-  const future = Timestamp.fromMillis(Date.now() + 30 * 60 * 1000);
-  const past = Timestamp.fromMillis(Date.now() - 60 * 1000);
-  const expiresAt = Timestamp.fromMillis(Date.now() + 90 * 24 * 60 * 60 * 1000);
-  await seedToggl(uid, {windowStartedAt: Timestamp.now(), count: 10});
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    const queue = collection(context.firestore(), 'users', uid, 'togglQueue');
-    await setDoc(doc(queue, 'deferred'), queueItem({createdAt: oldCreate, deferredUntil: future, expiresAt}));
-    await setDoc(doc(queue, 'ended'), queueItem({createdAt: oldCreate, deferredUntil: past, expiresAt}));
-    await setDoc(doc(queue, 'ended-retried'), queueItem({
-      createdAt: oldCreate, deferredUntil: past, expiresAt, deferrals: 3,
-      attempts: 2, claimedAt: oldCreate, error: 'earlier failure',
-    }));
-    await setDoc(doc(queue, 'capped'), queueItem({
-      createdAt: oldCreate, expiresAt, deferrals: 25,
-      status: 'error', attempts: 5, claimedAt: oldCreate,
-      error: 'Toggl queue limit reached in 24 consecutive hours.',
-    }));
-    await setDoc(doc(queue, 'stamp-corrupt'), queueItem({createdAt: oldCreate, deferredUntil: 'soon'}));
-    // The trigger never stamps a non-pending row; the gate covers every
-    // branch anyway rather than trust that.
-    await setDoc(doc(queue, 'deferred-error'), queueItem({
-      createdAt: oldCreate, deferredUntil: future, expiresAt,
-      status: 'error', attempts: 1, claimedAt: oldCreate, error: 'earlier failure',
-    }));
-    await setDoc(doc(queue, 'deferred-processing'), queueItem({
-      createdAt: oldCreate, deferredUntil: future,
-      status: 'processing', attempts: 1,
-      claimedAt: Timestamp.fromMillis(Date.now() - 7 * 60 * 60 * 1000),
-    }));
-  });
+  await seedBook(null, idleLifecycle());
+  const local = {start, operationId: 'legacy-start'};
+  const claim = localLifecycle('book', start, local.operationId);
+  const v1Start = writeBatch(db);
+  v1Start.update(bookRef, {activeTimer: local});
+  v1Start.set(lifecycleRef, claim);
+  await assertFails(v1Start.commit());
 
-  const db = environment.authenticatedContext(uid).firestore();
-  const ref = (id: string) => doc(db, 'users', uid, 'togglQueue', id);
-  const retry = () => ({status: 'pending', retryRequestedAt: serverTimestamp()});
-  await assertFails(updateDoc(ref('deferred'), retry()));
-  await assertFails(updateDoc(ref('stamp-corrupt'), retry()));
-  await assertFails(updateDoc(ref('deferred-error'), retry()));
-  await assertFails(updateDoc(ref('deferred-processing'), retry()));
-  await assertFails(updateDoc(ref('ended'), {...retry(), deferredUntil: deleteField()}));
-  await assertFails(updateDoc(ref('ended'), {...retry(), deferredUntil: future}));
-  await assertFails(updateDoc(ref('ended-retried'), {...retry(), deferrals: 0}));
-  await assertFails(updateDoc(ref('ended-retried'), {...retry(), deferrals: deleteField()}));
-  // The server's deferral cap is terminal: attempts 5 refuses every re-arm.
-  await assertFails(updateDoc(ref('capped'), retry()));
-  await assertSucceeds(updateDoc(ref('ended'), retry()));
-  await assertSucceeds(updateDoc(ref('ended-retried'), retry()));
-  assert.equal((await getDoc(ref('ended'))).data()?.deferredUntil.toMillis(), past.toMillis());
-  assert.equal((await getDoc(ref('ended-retried'))).data()?.deferrals, 3);
-});
+  await seedBook(local, claim);
+  for (const withRow of [false, true]) {
+    const v1Stop = writeBatch(db);
+    v1Stop.update(bookRef, {activeTimer: null});
+    v1Stop.set(lifecycleRef, idleLifecycle(claim));
+    if (withRow) {
+      v1Stop.set(doc(db, 'users', uid, 'togglQueue', `book_${start}`), queueItem({
+        bookId: 'book', bookTitle: 'Book', start, timerClaimVersion: 1,
+      }));
+    }
+    await assertFails(v1Stop.commit());
+  }
 
-test('local timer books and lifecycle claims must change in one exact batch', async () => {
-  const uid = 'timer-owner';
-  const db = environment.authenticatedContext(uid).firestore();
-  const bookRef = doc(db, 'users', uid, 'books', 'book');
-  const lifecycleRef = doc(db, 'users', uid, 'timerLifecycle', 'current');
-  const start = '2026-08-24T12:00:00.000Z';
-  const first = {start, operationId: 'first-operation'};
-  const firstClaim = localLifecycle('book', start, first.operationId);
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), creatableBook());
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), idleLifecycle());
-  });
+  const remote = {entryId: 42, start};
+  await seedBook(remote, remoteLifecycle('book', start, 42));
+  const queueId = `book_${start}`;
+  const v1RemoteStop = writeBatch(db);
+  v1RemoteStop.update(bookRef, {activeTimer: {state: 'stopping', entryId: 42, start, queueId}});
+  v1RemoteStop.set(lifecycleRef, stoppingLifecycle('book', start, 42, queueId));
+  v1RemoteStop.set(doc(db, 'users', uid, 'togglQueue', queueId), queueItem({
+    type: 'stop', entryId: 42, bookId: 'book', bookTitle: 'Book', start, timerClaimVersion: 1,
+  }));
+  await assertFails(v1RemoteStop.commit());
 
-  await assertFails(updateDoc(bookRef, {activeTimer: first}));
-  await assertFails(updateDoc(lifecycleRef, firstClaim));
-  const startBatch = writeBatch(db);
-  startBatch.update(bookRef, {activeTimer: first});
-  startBatch.set(lifecycleRef, firstClaim);
-  await assertSucceeds(startBatch.commit());
-
-  const forged = writeBatch(db);
-  forged.update(bookRef, {activeTimer: {entryId: 42, start}});
-  forged.set(lifecycleRef, remoteLifecycle('book', start, 42));
-  await assertFails(forged.commit());
-
-  const stopBatch = writeBatch(db);
-  stopBatch.update(bookRef, {activeTimer: null});
-  stopBatch.set(lifecycleRef, idleLifecycle(firstClaim));
-  await assertSucceeds(stopBatch.commit());
-
-  const second = {start, operationId: 'second-operation'};
-  const secondClaim = localLifecycle('book', start, second.operationId);
-  const restart = writeBatch(db);
-  restart.update(bookRef, {activeTimer: second});
-  restart.set(lifecycleRef, secondClaim);
-  await assertSucceeds(restart.commit());
-
-  const staleClear = writeBatch(db);
-  staleClear.update(bookRef, {activeTimer: null});
-  staleClear.set(lifecycleRef, idleLifecycle(firstClaim));
-  await assertFails(staleClear.commit());
-  assert.equal((await getDoc(bookRef)).data()?.activeTimer.operationId, second.operationId);
-});
-
-test('server-owned timer states cannot be forged and unknown clear is exactly correlated', async () => {
-  const uid = 'timer-server-state';
-  const db = environment.authenticatedContext(uid).firestore();
-  const bookRef = doc(db, 'users', uid, 'books', 'book');
-  const lifecycleRef = doc(db, 'users', uid, 'timerLifecycle', 'current');
-  const start = '2026-08-24T12:00:00.000Z';
-  const claimedAt = Timestamp.now();
-  const timer = {
+  const unknown = {
     state: 'outcome-unknown', operationId: 'server-operation', start,
-    claimedAt, error: 'Check Toggl first.',
+    claimedAt: Timestamp.now(), error: 'Check Toggl first.',
   };
-  const claim = {version: 1, bookId: 'book', ...timer};
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), {
-      ...creatableBook(), activeTimer: timer,
-    });
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), claim);
-  });
-  await assertSucceeds(updateDoc(bookRef, {title: 'Metadata still works'}));
-  await assertFails(updateDoc(bookRef, {activeTimer: null}));
-  await assertFails(updateDoc(lifecycleRef, idleLifecycle(claim)));
+  const unknownClaim = {version: 1, bookId: 'book', ...unknown};
+  await seedBook(unknown, unknownClaim);
   const clear = writeBatch(db);
   clear.update(bookRef, {activeTimer: null});
-  clear.set(lifecycleRef, idleLifecycle(claim));
-  await assertSucceeds(clear.commit());
+  clear.set(lifecycleRef, idleLifecycle(unknownClaim));
+  await assertFails(clear.commit());
+  // Metadata edits on a book holding an old timer still work.
+  await assertSucceeds(updateDoc(bookRef, {title: 'Metadata still works'}));
 });
 
-test('book deletion discards only an exactly claimed local timer', async () => {
+test('a book with any timer cannot be deleted, even with its claim cleared in the batch', async () => {
   const uid = 'timer-delete';
   const db = environment.authenticatedContext(uid).firestore();
   const bookRef = doc(db, 'users', uid, 'books', 'book');
@@ -3858,13 +3280,15 @@ test('book deletion discards only an exactly claimed local timer', async () => {
       ...creatableBook(), activeTimer: timer,
     });
     await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), claim);
+    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'idle'), creatableBook());
   });
   await assertFails(deleteDoc(bookRef));
   const deletion = writeBatch(db);
   deletion.delete(bookRef);
   deletion.set(lifecycleRef, idleLifecycle(claim));
-  await assertSucceeds(deletion.commit());
-  assert.equal((await getDoc(bookRef)).exists(), false);
+  await assertFails(deletion.commit());
+  assert.equal((await getDoc(bookRef)).exists(), true);
+  await assertSucceeds(deleteDoc(doc(db, 'users', uid, 'books', 'idle')));
 });
 
 test('function quota documents are inaccessible to their owner', async () => {
@@ -3895,105 +3319,6 @@ test('clients cannot mutate shared author redirects or revive personal author sh
   await assertFails(setDoc(doc(db, 'users', uid, 'authors', 'source'), {name: 'Source'}));
 });
 
-test('remote offline stop atomically creates one exact queue row and stopping lock', async () => {
-  const uid = 'atomic-remote-stop';
-  const db = environment.authenticatedContext(uid).firestore();
-  const bookRef = doc(db, 'users', uid, 'books', 'book');
-  const lifecycleRef = doc(db, 'users', uid, 'timerLifecycle', 'current');
-  const start = '2026-08-24T12:00:00.000Z';
-  const queueId = togglQueueId('book', start);
-  const queueRef = doc(db, 'users', uid, 'togglQueue', queueId);
-  const remote = remoteLifecycle('book', start, 42);
-  const stopping = stoppingLifecycle('book', start, 42, queueId);
-  const stoppingTimer = {state: 'stopping', entryId: 42, start, queueId};
-  await seedToggl(uid, {windowStartedAt: Timestamp.now(), count: 0});
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), {
-      title: 'Book', activeTimer: {entryId: 42, start},
-    });
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), remote);
-  });
-
-  const queue = queueItem({
-    type: 'stop', bookId: 'book', bookTitle: 'Cached title', entryId: 42,
-    start, timerClaimVersion: 1,
-  });
-  await assertFails(setDoc(queueRef, queue));
-  const half = writeBatch(db);
-  half.update(bookRef, {activeTimer: stoppingTimer});
-  half.set(queueRef, queue);
-  await assertFails(half.commit());
-
-  const legacyQueue = queueItem({
-    type: 'stop', bookId: 'book', bookTitle: 'Cached title', entryId: 42,
-    start,
-  });
-  for (const [id, item] of [
-    ['forged', queue],
-    [queueId, {...queue, entryId: 99}],
-    [queueId, {...queue, start: '2026-08-24T12:00:01.000Z'}],
-    [queueId, legacyQueue],
-  ] as const) {
-    const forged = writeBatch(db);
-    forged.update(bookRef, {activeTimer: {...stoppingTimer, queueId: id}});
-    forged.set(lifecycleRef, {...stopping, queueId: id});
-    forged.set(doc(db, 'users', uid, 'togglQueue', id), item);
-    await assertFails(forged.commit());
-  }
-
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(
-      doc(context.firestore(), 'users', uid, 'functionQuotas', 'togglQueue'),
-      {windowStartedAt: Timestamp.now(), count: 10},
-    );
-  });
-
-  const valid = writeBatch(db);
-  valid.update(bookRef, {activeTimer: stoppingTimer});
-  valid.set(lifecycleRef, stopping);
-  valid.set(queueRef, queue);
-  await assertSucceeds(valid.commit());
-  assert.deepEqual((await getDoc(bookRef)).data()?.activeTimer, stoppingTimer);
-  assert.deepEqual((await getDoc(lifecycleRef)).data(), stopping);
-  assert.equal((await getDoc(queueRef)).data()?.bookTitle, 'Cached title');
-});
-
-test('local offline stop atomically clears its exact claim even at full quota', async () => {
-  const uid = 'atomic-local-stop';
-  const db = environment.authenticatedContext(uid).firestore();
-  const bookRef = doc(db, 'users', uid, 'books', 'book');
-  const lifecycleRef = doc(db, 'users', uid, 'timerLifecycle', 'current');
-  const start = '2026-08-24T13:00:00.000Z';
-  const operationId = 'local-operation';
-  const claim = localLifecycle('book', start, operationId);
-  const queueId = togglQueueId('book', start);
-  const queueRef = doc(db, 'users', uid, 'togglQueue', queueId);
-  await seedToggl(uid, {windowStartedAt: Timestamp.now(), count: 10});
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), {
-      title: 'Book', activeTimer: {start, operationId},
-    });
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), claim);
-  });
-  const queue = queueItem({
-    bookId: 'book', bookTitle: 'Book', start, timerClaimVersion: 1,
-  });
-  const wrong = writeBatch(db);
-  wrong.update(bookRef, {activeTimer: null});
-  wrong.set(lifecycleRef, idleLifecycle({...claim, operationId: 'wrong'}));
-  wrong.set(queueRef, queue);
-  await assertFails(wrong.commit());
-
-  const valid = writeBatch(db);
-  valid.update(bookRef, {activeTimer: null});
-  valid.set(lifecycleRef, idleLifecycle(claim));
-  valid.set(queueRef, queue);
-  await assertSucceeds(valid.commit());
-  assert.equal((await getDoc(bookRef)).data()?.activeTimer, null);
-  assert.deepEqual((await getDoc(lifecycleRef)).data()?.cleared, claim);
-  assert.equal((await getDoc(queueRef)).data()?.timerClaimVersion, 1);
-});
-
 test('timer mutation validation fails closed without blocking unmigrated metadata edits', async () => {
   const uid = 'unmigrated-timer';
   const db = environment.authenticatedContext(uid).firestore();
@@ -4008,163 +3333,6 @@ test('timer mutation validation fails closed without blocking unmigrated metadat
     activeTimer: {start: '2026-08-24T12:00:00.000Z', operationId: 'new'},
   }));
   assert.equal((await getDoc(bookRef)).data()?.title, 'After');
-});
-
-test('local timer client writes reject malformed and oversized identity fields', async () => {
-  const uid = 'malformed-local-timer';
-  const db = environment.authenticatedContext(uid).firestore();
-  const bookRef = doc(db, 'users', uid, 'books', 'book');
-  const lifecycleRef = doc(db, 'users', uid, 'timerLifecycle', 'current');
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), creatableBook());
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), idleLifecycle());
-  });
-  for (const timer of [
-    {start: 'not-a-time', operationId: 'operation'},
-    {start: '2026-08-24T12:00:00.000Z', operationId: 'x'.repeat(101)},
-    {start: `${'2'.repeat(65)}Z`, operationId: 'operation'},
-  ]) {
-    const batch = writeBatch(db);
-    batch.update(bookRef, {activeTimer: timer});
-    batch.set(lifecycleRef, localLifecycle('book', timer.start, timer.operationId));
-    await assertFails(batch.commit());
-  }
-});
-
-test('local timer start and stop remain optimistic while Firestore is offline', async () => {
-  const uid = 'offline-local-timer';
-  const db = environment.authenticatedContext(uid).firestore();
-  const bookRef = doc(db, 'users', uid, 'books', 'book');
-  const lifecycleRef = doc(db, 'users', uid, 'timerLifecycle', 'current');
-  const start = '2026-08-24T14:00:00.000Z';
-  const operationId = 'offline-operation';
-  const claim = localLifecycle('book', start, operationId);
-  await seedToggl(uid);
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), creatableBook());
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), idleLifecycle());
-  });
-  await Promise.all([getDoc(bookRef), getDoc(lifecycleRef)]);
-  await disableNetwork(db);
-
-  const startBatch = writeBatch(db);
-  startBatch.update(bookRef, {activeTimer: {start, operationId}});
-  startBatch.set(lifecycleRef, claim);
-  const started = startBatch.commit();
-  assert.equal((await getDocFromCache(bookRef)).metadata.hasPendingWrites, true);
-  assert.equal((await getDocFromCache(lifecycleRef)).data()?.state, 'local');
-  await enableNetwork(db);
-  await started;
-
-  await disableNetwork(db);
-  const queueId = togglQueueId('book', start);
-  const stopBatch = writeBatch(db);
-  stopBatch.update(bookRef, {activeTimer: null});
-  stopBatch.set(lifecycleRef, idleLifecycle(claim));
-  stopBatch.set(doc(db, 'users', uid, 'togglQueue', queueId), queueItem({
-    bookId: 'book', bookTitle: 'Book', start, timerClaimVersion: 1,
-  }));
-  const stopped = stopBatch.commit();
-  assert.equal((await getDocFromCache(bookRef)).data()?.activeTimer, null);
-  assert.equal((await getDocFromCache(lifecycleRef)).data()?.state, 'idle');
-  await enableNetwork(db);
-  await stopped;
-  assert.equal((await getDoc(bookRef)).data()?.activeTimer, null);
-});
-
-test('a stale offline timer clear rolls back after the same book restarts', async () => {
-  const uid = 'stale-offline-timer-clear';
-  const staleDb = environment.authenticatedContext(uid).firestore();
-  const bookRef = doc(staleDb, 'users', uid, 'books', 'book');
-  const lifecycleRef = doc(staleDb, 'users', uid, 'timerLifecycle', 'current');
-  const start = '2026-08-24T15:00:00.000Z';
-  const first = localLifecycle('book', start, 'first-operation');
-  const second = localLifecycle('book', start, 'second-operation');
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await setDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), {
-      ...creatableBook(), activeTimer: {start, operationId: first.operationId},
-    });
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), first);
-  });
-  await Promise.all([getDoc(bookRef), getDoc(lifecycleRef)]);
-  await disableNetwork(staleDb);
-  const stale = writeBatch(staleDb);
-  stale.update(bookRef, {activeTimer: null});
-  stale.set(lifecycleRef, idleLifecycle(first));
-  const completion = stale.commit();
-  assert.equal((await getDocFromCache(bookRef)).data()?.activeTimer, null);
-
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    await updateDoc(doc(context.firestore(), 'users', uid, 'books', 'book'), {
-      activeTimer: {start, operationId: second.operationId},
-    });
-    await setDoc(doc(context.firestore(), 'users', uid, 'timerLifecycle', 'current'), second);
-  });
-  await enableNetwork(staleDb);
-  await assert.rejects(completion);
-  assert.equal((await getDoc(bookRef)).data()?.activeTimer.operationId, second.operationId);
-  assert.equal((await getDoc(lifecycleRef)).data()?.operationId, second.operationId);
-});
-
-test('two offline local starts serialize on the user-wide lifecycle after reconnect', async () => {
-  const uid = 'concurrent-offline-local-starts';
-  const firstDb = environment.authenticatedContext(uid).firestore();
-  const secondDb = environment.authenticatedContext(uid).firestore();
-  const firstBook = doc(firstDb, 'users', uid, 'books', 'first');
-  const secondBook = doc(secondDb, 'users', uid, 'books', 'second');
-  const firstLifecycle = doc(firstDb, 'users', uid, 'timerLifecycle', 'current');
-  const secondLifecycle = doc(secondDb, 'users', uid, 'timerLifecycle', 'current');
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    const seed = context.firestore();
-    await Promise.all([
-      setDoc(doc(seed, 'users', uid, 'books', 'first'), creatableBook()),
-      setDoc(doc(seed, 'users', uid, 'books', 'second'), creatableBook()),
-      setDoc(doc(seed, 'users', uid, 'timerLifecycle', 'current'), idleLifecycle()),
-    ]);
-  });
-  await Promise.all([
-    getDoc(firstBook), getDoc(firstLifecycle),
-    getDoc(secondBook), getDoc(secondLifecycle),
-  ]);
-  await Promise.all([disableNetwork(firstDb), disableNetwork(secondDb)]);
-  const firstClaim = localLifecycle(
-    'first', '2026-08-24T18:00:00.000Z', 'first-operation',
-  );
-  const secondClaim = localLifecycle(
-    'second', '2026-08-24T18:00:00.000Z', 'second-operation',
-  );
-  const firstBatch = writeBatch(firstDb);
-  firstBatch.update(firstBook, {
-    activeTimer: {start: firstClaim.start, operationId: firstClaim.operationId},
-  });
-  firstBatch.set(firstLifecycle, firstClaim);
-  const secondBatch = writeBatch(secondDb);
-  secondBatch.update(secondBook, {
-    activeTimer: {start: secondClaim.start, operationId: secondClaim.operationId},
-  });
-  secondBatch.set(secondLifecycle, secondClaim);
-  const firstCompletion = firstBatch.commit();
-  const secondCompletion = secondBatch.commit();
-  assert.equal((await getDocFromCache(firstBook)).data()?.activeTimer.operationId, 'first-operation');
-  assert.equal((await getDocFromCache(secondBook)).data()?.activeTimer.operationId, 'second-operation');
-
-  await Promise.all([enableNetwork(firstDb), enableNetwork(secondDb)]);
-  const results = await Promise.allSettled([firstCompletion, secondCompletion]);
-  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
-  assert.equal(results.filter((result) => result.status === 'rejected').length, 1);
-  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
-    const seed = context.firestore();
-    const [first, second, lifecycle] = await Promise.all([
-      getDoc(doc(seed, 'users', uid, 'books', 'first')),
-      getDoc(doc(seed, 'users', uid, 'books', 'second')),
-      getDoc(doc(seed, 'users', uid, 'timerLifecycle', 'current')),
-    ]);
-    assert.equal(
-      [first, second].filter((book) => book.data()?.activeTimer !== null).length,
-      1,
-    );
-    assert.ok(['first', 'second'].includes(lifecycle.data()?.bookId));
-  });
 });
 
 // The catalog console runs in the operator's browser over live listeners,

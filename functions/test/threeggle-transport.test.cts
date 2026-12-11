@@ -162,8 +162,6 @@ test("timer issue projection excludes descriptions, snapshots, tokens and raw er
       remote: null,
     },
     1,
-    null,
-    null,
   );
   row.errorCode = "PRIVATE RAW ERROR";
   const issue = timerFailureIssue(row);

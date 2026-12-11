@@ -4,6 +4,7 @@
 // run in node against observable callables and server documents.
 import { writable } from 'svelte/store';
 import type { Writable } from 'svelte/store';
+import { readAsReleased } from '../released-66e0232/readers.ts';
 
 export type Call = { name: string; data: unknown };
 export const state = {
@@ -118,6 +119,10 @@ export function writeBatch() {
     update: (ref: { path: string }, data: unknown) => ops.push(['update', ref.path, data]),
     set: (ref: { path: string }, data: unknown) => ops.push(['set', ref.path, data]),
     commit: async () => {
+      // Every document this client writes must still read on a device
+      // running the released bundle.
+      for (const [, path, data] of ops as [string, string, Record<string, unknown>][])
+        readAsReleased(path, data);
       state.batches.push(ops);
     },
   };

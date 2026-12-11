@@ -36,9 +36,15 @@
     removeOutbox,
   } from "../firebase/timerOutbox.ts";
   import type { OutboxRecord } from "../firebase/timerOutbox.ts";
-  import { knownClockOffset, serverNow } from "../firebase/timerClock.ts";
+  import {
+    installId,
+    knownClockOffset,
+    serverNow,
+  } from "../firebase/timerClock.ts";
   import {
     correctedStop,
+    decodeStopClock,
+    deviceOffset,
     decodeQueueV2,
     decodeTimerInterval,
     effectiveConnection,
@@ -259,13 +265,21 @@
     await run(async () => {
       review = row;
       // The review starts from the tap on the server's clock: the device
-      // that sent it may have run behind or ahead (row.clockOffset), and a
-      // local timer's start is the starting device's (row.startClockOffset).
-      // What the reader confirms is then taken as it stands.
+      // that sent it may have run behind or ahead, and a local timer's start
+      // is the starting device's. Both offsets are on the operation's
+      // acknowledgement (StopClock). What the reader confirms is then taken
+      // as it stands.
+      const clock = decodeStopClock(
+        (
+          await getDocFromServer(
+            doc(db, "users", uid, "timerOperations", row.intent.operationId),
+          )
+        ).data(),
+      );
       const stopped = correctedStop(
         row.intent,
-        row.clockOffset,
-        row.startClockOffset,
+        clock.clockOffset,
+        clock.startClockOffset,
       );
       reviewStart = new Date(stopped.start).toISOString();
       reviewEnd = new Date(stopped.end).toISOString();
@@ -698,8 +712,8 @@
                   recoverReading(
                     row,
                     null,
-                    knownClockOffset(),
-                    row.timer?.startClockOffset ?? null,
+                    deviceOffset(row.startClock, knownClockOffset(), installId()),
+                    row.startClock?.startClockOffset ?? null,
                   )}>Open reading form</button
               >{/if}{#if row.errorCode !== "stale_start"}<button
               type="button"

@@ -23,6 +23,7 @@ import {
   leaseReleased,
   processTimerQueue,
 } from "./timeTrackingQueue";
+import type { RequestClock } from "./timeTrackingQueue";
 import {
   acknowledgeTimerFailure,
   acknowledgeRecoveredReading,
@@ -64,23 +65,58 @@ function text(value: unknown, max = 500): string {
     );
   return value;
 }
-// Server clock minus the device clock a call was sent at (its `sentAt`, ms
-// since the epoch), so a device running behind or ahead cannot move the
-// times the server sends to a provider. Clients from before sentAt send
-// none and are taken at their word, as before.
-function clockOffset(data: unknown, receivedAt: number): number | null {
-  if (!wireRecord(data) || data.sentAt === undefined) return null;
+// The clock evidence a call carries, as the server can trust it. A client
+// sends the device time it sent the call at (sentAt), its own estimate of
+// server clock minus device clock (clockOffset, from round trips: see
+// src/lib/firebase/timerClock.ts) and its install id. Clients from before
+// sentAt send none and are taken at their word, as before.
+//
+// Why the estimate is bounded by sentAt: with the device clock θ behind the
+// server's (θ = server − device) and the call taking L ≥ 0 to arrive,
+// receivedAt − sentAt = θ + L. So this call proves θ ≤ receivedAt − sentAt,
+// and nothing about a lower bound: the latency is unknown. A slow call
+// (a cold boot, a 20 s mobile network) inflates receivedAt − sentAt by its
+// latency, and taking that as the offset would read latency as skew and
+// move the tap to the call's arrival. The client's estimate comes from
+// round trips with their latency removed (NTP's midpoint), so it is used,
+// but never past the bound this call proves: a device cannot be further
+// behind than receivedAt − sentAt. A stale estimate that claims more (the
+// device clock moved since it was measured) falls back to that bound,
+// which is then the best evidence there is. Without an estimate (no round
+// trip finished yet on this device) the bound itself is used: it errs by
+// this call's latency, within CLOCK_TOLERANCE_MS for an ordinary call.
+function requestClock(data: unknown, receivedAt: number): RequestClock {
+  const invalid = () =>
+    new functions.https.HttpsError("invalid-argument", "Invalid clock.");
+  if (!wireRecord(data)) return { offset: null, installId: null };
+  if (data.installId !== undefined && !isOperationId(data.installId))
+    throw invalid();
+  const installId = data.installId === undefined ? null : data.installId;
+  if (data.sentAt === undefined) {
+    if (data.clockOffset !== undefined) throw invalid();
+    return { offset: null, installId };
+  }
   const sentAt = data.sentAt;
   if (
     typeof sentAt !== "number" ||
     !Number.isSafeInteger(sentAt) ||
     sentAt <= 0
   )
-    throw new functions.https.HttpsError(
-      "invalid-argument",
-      "Invalid send time.",
-    );
-  return receivedAt - sentAt;
+    throw invalid();
+  const bound = receivedAt - sentAt;
+  if (data.clockOffset === undefined) return { offset: bound, installId };
+  const estimate = data.clockOffset;
+  if (typeof estimate !== "number" || !Number.isSafeInteger(estimate))
+    throw invalid();
+  return { offset: Math.min(estimate, bound), installId };
+}
+// The server's side of a round trip: when the call arrived and when it is
+// answered, so the client can take the server's processing time out of its
+// measured round trip (timerClock.ts).
+function clockReply(receivedAt: number): {
+  clock: { receivedAt: number; repliedAt: number };
+} {
+  return { clock: { receivedAt, repliedAt: Date.now() } };
 }
 function operation(value: unknown): string {
   if (!isOperationId(value))
@@ -179,14 +215,14 @@ exports.context = callable.https.onCall(async (data: unknown, context) => {
   timing.log({});
   return inspected;
 });
-// Both answers carry the measured clock offset when the call sent its
-// device time: the client keeps it for timer stops it can only write as an
-// offline batch, which the server cannot time itself.
+// Both answers carry the server's clock (clockReply), from which the client
+// measures its offset for later calls and for timer stops it can only write
+// as an offline batch, which the server cannot time itself.
 exports.accept = callable.https.onCall(async (data: unknown, context) => {
-  const offset = clockOffset(data, Date.now());
-  const measured = offset === null ? {} : { clockOffset: offset };
+  const receivedAt = Date.now();
+  const clock = requestClock(data, receivedAt);
   const warm = await warmUp(data, context);
-  if (warm) return { ...warm, ...measured };
+  if (warm) return { ...warm, ...clockReply(receivedAt) };
   const uid = requireVerifiedUid(context),
     d = input(data),
     intent = decodeTimerIntent(d.intent);
@@ -198,8 +234,12 @@ exports.accept = callable.https.onCall(async (data: unknown, context) => {
       version: text(running.version, 256),
     };
   }
-  await acceptAndDeliver(uid, intent, expectedRunning, offset);
-  return { accepted: true, operationId: intent.operationId, ...measured };
+  await acceptAndDeliver(uid, intent, expectedRunning, clock);
+  return {
+    accepted: true,
+    operationId: intent.operationId,
+    ...clockReply(receivedAt),
+  };
 });
 exports.retry = callable.https.onCall(async (data: unknown, context) => {
   const uid = requireVerifiedUid(context),

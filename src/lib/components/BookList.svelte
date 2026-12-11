@@ -1,10 +1,10 @@
 <script lang="ts">
-  import {correctedStop, effectiveConnection, runningElapsed, timerStartBlock} from "../../../shared/timeTracking.ts";
-  import type {TimerControls, TimerInterval, TimerV2} from "../../../shared/timeTracking.ts";
+  import {correctedStop, deviceOffset, effectiveConnection, runningElapsed, timerStartBlock} from "../../../shared/timeTracking.ts";
+  import type {TimerControls, TimerInterval, TimerStartClock, TimerV2} from "../../../shared/timeTracking.ts";
   import {isTimerV2, stopTimerIntent, pendingOperation, submitTimerOperation, watchTimerControls, waitForTimerStop} from "../firebase/timeTracking.ts";
   import {startTimerV2} from "../firebase/timerStart.ts";
   import {forgetTimerContext, warmTimerCallables} from "../firebase/timerWarmup.ts";
-  import {knownClockOffset} from "../firebase/timerClock.ts";
+  import {installId, knownClockOffset} from "../firebase/timerClock.ts";
   import type { Snippet } from 'svelte';
   import { onDestroy } from 'svelte';
   import ReadingSummary from './ReadingSummary.svelte';
@@ -186,9 +186,11 @@
   });
 
   // A v2 timer's start may be the provider's (server) clock or another
-  // device's, so its elapsed time is read on the server's clock.
-  function timerElapsed(timer: TimerV2): string {
-    return formatElapsed(runningElapsed(timer, now, knownClockOffset()));
+  // device's, so its elapsed time is read on the server's clock. This
+  // device's offset is its live measurement, or the timer's own start
+  // offset when this install started it (deviceOffset).
+  function timerElapsed(timer: TimerV2, startClock: TimerStartClock | null): string {
+    return formatElapsed(runningElapsed(timer, startClock, now, deviceOffset(startClock, knownClockOffset(), installId())));
   }
   function formatElapsed(elapsedMs: number): string {
     const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
@@ -219,7 +221,7 @@
       try {
         markTimerPending();
         const onlineStop = navigator.onLine;
-        const {delivery} = await submitTimerOperation(pendingOperation(userId,intent,onlineStop && timer.remote !== null ? "accept" : "batch",timer));
+        const {delivery} = await submitTimerOperation(pendingOperation(userId,intent,onlineStop && timer.remote !== null ? "accept" : "batch",timer,null,book.activeTimerClock));
         // The form opens at once on this device's interval. A remote stop
         // replaces it with the confirmed interval, or closes the form if
         // the stop needs review.
@@ -227,9 +229,12 @@
         const showing = () => modal === "addReading" && currentBook?.id === book.id;
         estimatedTime = timer.connection.provider !== "none";
         // A remote timer started at the provider's clock and a local one at
-        // the starting device's (startClockOffset), and it stops at this
-        // device's: each end is corrected by its own clock's offset.
-        const stopped = correctedStop(intent, knownClockOffset(), timer.startClockOffset ?? null);
+        // the starting device's (activeTimerClock), and it stops at this
+        // device's: each end is corrected by its own clock's offset. Without
+        // a live measurement, a stop on the install that started the timer
+        // uses that start's offset for both ends (deviceOffset).
+        const startClock = book.activeTimerClock;
+        const stopped = correctedStop(intent, deviceOffset(startClock, knownClockOffset(), installId()), startClock?.startClockOffset ?? null);
         prefillMinutes = minutes({start: new Date(stopped.start).toISOString(), end: new Date(stopped.end).toISOString()});
         setModalBook(book,"addReading");
         if (!onlineStop || timer.connection.provider === "none") return;
@@ -616,7 +621,7 @@
       aria-label={book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? `Stop the reading timer for ${book.title}` : `Review time tracking for ${book.title}`}
       onclick={() => stopTimer(book)}>
       <Icon data={stop} {scale} style={book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? 'color: #dc3545;' : 'color: #666;'} />
-      <span class="elapsed">{book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? timerElapsed(book.activeTimer) : book.activeTimer.state === 'starting' ? 'Starting…' : book.activeTimer.state === 'stopping' ? 'Stop queued · Review' : 'Review timer'}</span>
+      <span class="elapsed">{book.activeTimer.state === 'local' || book.activeTimer.state === 'remote' ? timerElapsed(book.activeTimer, book.activeTimerClock) : book.activeTimer.state === 'starting' ? 'Starting…' : book.activeTimer.state === 'stopping' ? 'Stop queued · Review' : 'Review timer'}</span>
     </button>
   {:else if book.activeTimer}
     <button
@@ -820,7 +825,7 @@
                 onclick={() => stopTimer(book)}>
                 <Icon data={stop} scale={0.9} />
                 <span>Stop</span>
-                <span class="mobile-elapsed">{timerElapsed(book.activeTimer)}</span>
+                <span class="mobile-elapsed">{timerElapsed(book.activeTimer, book.activeTimerClock)}</span>
               </button>
             {:else}
               <button

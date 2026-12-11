@@ -29,16 +29,22 @@ import {
   decodeTimerIntent,
   decodeClaimV2,
   decodeQueueV2,
+  decodeStopClock,
   decodeTimerControls,
+  decodeTimerStartClock,
   decodeTimerV2,
   idleV2,
   initialQueue,
+  NO_CLOCK,
   operationAck,
+  stopClockFields,
 } from "./shared/timeTracking";
 import type {
   PreparedRequest,
   QueueV2,
   RemoteReference,
+  StopClock,
+  TimerStartClock,
   TimerIntent,
   TimerV2,
   TimerInterval,
@@ -148,20 +154,29 @@ export function leaseReleased(
   });
 }
 
+// A call's clock as the accept callable trusts it (timeTracking.ts): server
+// clock minus the device clock (null from a client that sends no sentAt),
+// and the calling install.
+export type RequestClock = { offset: number | null; installId: string | null };
+export const NO_REQUEST_CLOCK: RequestClock = { offset: null, installId: null };
+// A claimed row, with the clocks its device times are corrected by.
+export type ClaimedRow = { item: QueueV2; clock: StopClock };
+
 // Accepting a remote operation also claims its first delivery in the same
 // transaction. The callable then delivers it inline, and the queue trigger
 // sees a leased row instead of racing the callable for a pending one.
-// `clockOffset` is this delivery's server clock minus the device clock it
-// was sent at (null from a client that does not send it). The row keeps the
-// offset of the delivery that created it: a replay of an accepted operation
-// changes nothing, and every later delivery of the row (retry, sweep, lease
-// takeover) corrects the device's times by the stored offset.
+// A stop's acknowledgement keeps the clocks of the delivery that created it
+// (StopClock): a replay of an accepted operation changes nothing, and every
+// later delivery of the row (retry, sweep, lease takeover) corrects the
+// device's times by them. A local start keeps its device's offset beside the
+// timer on the book (activeTimerClock), for whichever device stops it.
 export async function acceptTimerIntent(
   uid: string,
   submitted: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
-  clockOffset: number | null,
-): Promise<QueueV2 | null> {
+  requestClock: RequestClock,
+): Promise<ClaimedRow | null> {
+  const clockOffset = requestClock.offset;
   const intent = decodeTimerIntent(submitted);
   const p = paths(uid),
     book = db.doc(`users/${uid}/books/${intent.bookId}`);
@@ -197,6 +212,7 @@ export async function acceptTimerIntent(
     const controls = decodeTimerControls(controlsSnap.data());
     const now = Date.now();
     let queue: QueueV2 | null = null;
+    let stopClock: StopClock = NO_CLOCK;
     if (intent.action === "start") {
       if (
         intent.connection.provider === "threeggle" &&
@@ -227,15 +243,21 @@ export async function acceptTimerIntent(
         remote: null,
         queueId: local ? null : intent.operationId,
         errorCode: null,
-        // A local timer's start is this device's tap: whichever device
-        // stops it corrects that start by this device's offset.
-        ...(local && clockOffset !== null
-          ? { startClockOffset: clockOffset }
-          : {}),
       };
+      // A local timer's start is this device's tap: whichever device stops
+      // it corrects that start by this device's offset. A remote start
+      // begins at the server's clock and keeps none.
+      const startClock: TimerStartClock | null =
+        local && clockOffset !== null && requestClock.installId !== null
+          ? {
+              timerId: intent.timerId,
+              startClockOffset: clockOffset,
+              installId: requestClock.installId,
+            }
+          : null;
       if (!local) {
         // A remote start begins at the server's clock, never the device's.
-        queue = initialQueue(intent, now, clockOffset, null);
+        queue = initialQueue(intent, now);
         const start = new Date(now).toISOString();
         if (intent.connection.provider === "threeggle")
           queue.prepared = {
@@ -260,7 +282,7 @@ export async function acceptTimerIntent(
             entryId: null,
           };
       }
-      tx.update(book, { activeTimer: timer });
+      tx.update(book, { activeTimer: timer, activeTimerClock: startClock });
       tx.set(p.claim, claimV2(intent.bookId, timer));
     } else {
       const current = decodeTimerV2(bookSnap.get("activeTimer"));
@@ -287,21 +309,22 @@ export async function acceptTimerIntent(
           "failed-precondition",
           "Resolve this timer before stopping it.",
         );
-      // The start may have been stamped by another device's clock: the row
-      // keeps that device's offset for it (startClockOffset).
+      // The start may have been stamped by another device's clock: the
+      // acknowledgement keeps that device's offset for it.
+      stopClock = {
+        clockOffset,
+        startClockOffset:
+          decodeTimerStartClock(bookSnap.get("activeTimerClock"), current)
+            ?.startClockOffset ?? null,
+      };
       if (intent.connection.provider !== "none")
-        queue = initialQueue(
-          intent,
-          now,
-          clockOffset,
-          current.startClockOffset ?? null,
-        );
+        queue = initialQueue(intent, now);
       // The tap on the server's clock. Callable stops happen online. Offline
       // batches retain their recorded end, corrected the same way in prepare.
       const stopped = correctedStop(
         intent,
-        clockOffset,
-        current.startClockOffset ?? null,
+        stopClock.clockOffset,
+        stopClock.startClockOffset,
       );
       if (
         queue &&
@@ -346,7 +369,7 @@ export async function acceptTimerIntent(
         tx.update(book, { activeTimer: stopping });
         tx.set(p.claim, claimV2(intent.bookId, stopping));
       } else {
-        tx.update(book, { activeTimer: null });
+        tx.update(book, { activeTimer: null, activeTimerClock: null });
         tx.set(
           p.claim,
           idleV2(intent.bookId, {
@@ -359,11 +382,12 @@ export async function acceptTimerIntent(
     tx.create(p.acks.doc(intent.operationId), {
       ...operationAck(intent, now),
       intent,
+      ...stopClockFields(stopClock),
     });
     if (queue === null) return null;
     const { next, claimed } = claimRow(queue);
     tx.create(p.queues.doc(intent.operationId), next);
-    return claimed ? next : null;
+    return claimed ? { item: next, clock: stopClock } : null;
   });
 }
 
@@ -377,13 +401,13 @@ export async function acceptAndDeliver(
   uid: string,
   intent: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
-  clockOffset: number | null,
+  clock: RequestClock,
 ): Promise<void> {
   const timing = phaseTimer("timetracking.accept_timing");
   const [claimed, token] = await Promise.all([
     timing.span(
       "transaction",
-      acceptTimerIntent(uid, intent, expectedRunning, clockOffset),
+      acceptTimerIntent(uid, intent, expectedRunning, clock),
     ),
     timing.span("credential", timerCredential(uid, intent.connection)),
   ]);
@@ -392,7 +416,7 @@ export async function acceptAndDeliver(
     await processTimerQueue(
       uid,
       intent.operationId,
-      claimed === null ? undefined : { item: claimed, token },
+      claimed === null ? undefined : { ...claimed, token },
     );
   timing.mark("deliver");
   timing.log({ operationId: intent.operationId, action: intent.action });
@@ -460,6 +484,7 @@ function normalizedInterval(
 }
 async function prepare(
   item: QueueV2,
+  clock: StopClock,
   token: string,
 ): Promise<PreparedRequest | Outcome> {
   if (item.prepared !== null) return item.prepared;
@@ -476,8 +501,8 @@ async function prepare(
     // order once each end is on the server's clock.
     const stopped = correctedStop(
       intent,
-      item.clockOffset,
-      item.startClockOffset,
+      clock.clockOffset,
+      clock.startClockOffset,
     );
     if (stopped.end <= stopped.start)
       return { status: "terminal", code: "invalid_time" };
@@ -519,7 +544,7 @@ async function prepare(
     // A completed target is sent to stop as well: its immutable receipt then
     // records already_stopped without changing the user's remote edits.
     const cappedEnd = Math.min(
-      correctedStop(intent, item.clockOffset, item.startClockOffset).end,
+      correctedStop(intent, clock.clockOffset, clock.startClockOffset).end,
       Date.now(),
     );
     if (entry.endTime === null && cappedEnd <= entry.startTime)
@@ -538,7 +563,7 @@ async function prepare(
   if (connection.provider !== "toggl" || intent.remote.provider !== "toggl")
     throw new Error("Timer provider mismatch.");
   const end = Math.min(
-    correctedStop(intent, item.clockOffset, item.startClockOffset).end,
+    correctedStop(intent, clock.clockOffset, clock.startClockOffset).end,
     Date.now(),
   );
   if (end <= Date.parse(intent.start))
@@ -802,15 +827,21 @@ async function send(
 export async function processTimerQueue(
   uid: string,
   operationId: string,
-  inline?: { item: QueueV2; token: string | null },
+  inline?: ClaimedRow & { token: string | null },
 ): Promise<void> {
   const p = paths(uid),
     ref = p.queues.doc(operationId),
     timing = phaseTimer("timetracking.queue_timing");
-  const item =
-    inline?.item ??
+  const delivery: ClaimedRow | null =
+    inline ??
     (await db.runTransaction(async (tx) => {
-      const [snap, user] = await tx.getAll(ref, p.user);
+      // The acknowledgement holds the clocks the row's device times are
+      // corrected by; it is read in the same getAll, so it costs no trip.
+      const [snap, user, ack] = await tx.getAll(
+        ref,
+        p.user,
+        p.acks.doc(operationId),
+      );
       if (!snap.exists || snap.get("resolution")) return null;
       const row = decodeQueueV2(snap.data());
       if (
@@ -831,13 +862,14 @@ export async function processTimerQueue(
       assertConnectionSnapshot(user, row.intent.connection);
       const { next, claimed } = claimRow(row);
       tx.set(ref, next);
-      return claimed ? next : null;
+      return claimed ? { item: next, clock: decodeStopClock(ack.data()) } : null;
     }));
   timing.mark("claim");
-  if (item === null) {
+  if (delivery === null) {
     timing.log({ operationId, status: "skipped" });
     return;
   }
+  const { item, clock } = delivery;
   const token = inline
     ? inline.token
     : await timerCredential(uid, item.intent.connection);
@@ -846,7 +878,7 @@ export async function processTimerQueue(
   if (token === null)
     outcome = { status: "paused", code: "credential_missing" };
   else {
-    const prepared = await prepare(item, token);
+    const prepared = await prepare(item, clock, token);
     timing.mark("prepare");
     if (!("provider" in prepared)) outcome = prepared;
     else {

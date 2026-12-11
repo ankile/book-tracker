@@ -7,7 +7,7 @@ import { FirebaseError } from 'firebase/app';
 import { get } from 'svelte/store';
 import { TIME_TRACKING_ACTIONS } from '../shared/time-tracking-api.ts';
 import { initialQueue } from '../shared/timeTracking.ts';
-import type { Connection, TimerIntent } from '../shared/timeTracking.ts';
+import type { Connection, TimerIntent, TimerStartClock } from '../shared/timeTracking.ts';
 
 // The real client timer modules (timerStart, timerWarmup, timeTracking,
 // timer-recovery) run against the fixture's callables and server documents.
@@ -38,13 +38,22 @@ const documentTarget = new Target();
 Object.defineProperty(globalThis, 'window', { value: windowTarget, configurable: true });
 Object.defineProperty(globalThis, 'document', { value: documentTarget, configurable: true });
 Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurable: true });
+// installId() keeps this install's id in localStorage.
+const stored = new Map<string, string>();
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => void stored.set(key, value),
+  },
+});
 
 const mocks = await import(fixture);
 const { state, reset, userStore, booksStore } = mocks;
 const { startTimerV2 } = await import('../src/lib/firebase/timerStart.ts');
 const { warmTimerCallables, forgetTimerContext, CONTEXT_FRESH_MS, WARMUP_WAIT_MS } = await import('../src/lib/firebase/timerWarmup.ts');
 const { reconcileTimerOutbox, pendingOperation, legacyAcknowledgeable, RECEIPT_TIMEOUT_MS, START_REPLAY_MS, REFUSAL_RECENT_MS } = await import('../src/lib/firebase/timeTracking.ts');
-const { rememberClockOffset, knownClockOffset, forgetClockOffset, serverNow, CLOCK_JUMP_MS } = await import('../src/lib/firebase/timerClock.ts');
+const { clockProbe, rememberClockSample, knownClockOffset, forgetClockOffset, installId, serverNow, CLOCK_JUMP_MS } = await import('../src/lib/firebase/timerClock.ts');
 const { startTimerRecovery, recoveryNeeded } = await import('../src/lib/timer-recovery.ts');
 const { errors, clearErrors } = await import('../src/lib/stores/errors.ts');
 
@@ -347,6 +356,15 @@ test('an offline Threeggle tap starts a local timer without asking the server', 
     await start(threeggle).done;
   } finally {
     Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurable: true });
+// installId() keeps this install's id in localStorage.
+const stored = new Map<string, string>();
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => void stored.set(key, value),
+  },
+});
   }
   assert.equal(state.calls.length, 0);
   assert.equal(state.batches.length, 1);
@@ -477,7 +495,7 @@ test('a stale local start still replays: it starts nothing remotely', async () =
 
 function refusedRow(intent: TimerIntent, current: Entry | null, resolution: string | null = null) {
   state.docs.set(`users/reader/timeTrackingQueue/${intent.operationId}`, {
-    ...initialQueue(intent, Date.now(), null, null), status: 'terminal', errorCode: 'running_changed', resolution,
+    ...initialQueue(intent, Date.now()), status: 'terminal', errorCode: 'running_changed', resolution,
   });
   state.docs.set(`users/reader/timeTrackingResults/${intent.operationId}`, { response: runningChanged(current)(intent.operationId) });
 }
@@ -521,14 +539,14 @@ test('recovery leaves alone rows that are not a terminal start refused as runnin
   const otherCode = savedIntent('start', Date.now());
   refusedRow(otherCode, entry('work', 'Deep work'));
   state.docs.set(`users/reader/timeTrackingQueue/${otherCode.operationId}`, {
-    ...initialQueue(otherCode, Date.now(), null, null), status: 'terminal', errorCode: 'rate_limited', resolution: null,
+    ...initialQueue(otherCode, Date.now()), status: 'terminal', errorCode: 'rate_limited', resolution: null,
   });
   const stop = savedIntent('stop', Date.now() - 60_000);
   refusedRow(stop, entry('work', 'Deep work'));
   const pending = savedIntent('start', Date.now());
   refusedRow(pending, entry('work', 'Deep work'));
   state.docs.set(`users/reader/timeTrackingQueue/${pending.operationId}`, {
-    ...initialQueue(pending, Date.now(), null, null), status: 'pending', errorCode: 'running_changed', resolution: null,
+    ...initialQueue(pending, Date.now()), status: 'pending', errorCode: 'running_changed', resolution: null,
   });
   await recovering(settle);
   assert.equal(callsNamed('acknowledge').length, 0);
@@ -803,7 +821,7 @@ test('the recent-refusal cutoff is on the server clock when this device has meas
   userStore.set({ timeTracking: threeggle });
   booksStore.set([]);
   const ahead = 2 * 3_600_000;
-  rememberClockOffset({ warm: true, clockOffset: -ahead });
+  measure(-ahead);
   const serverClock = Date.now() - ahead;
   const old = savedIntent('start', serverClock - 25 * 3_600_000);
   const recent = savedIntent('start', serverClock - 23 * 3_600_000);
@@ -815,13 +833,6 @@ test('the recent-refusal cutoff is on the server clock when this device has meas
   await recovering(settle);
   assert.deepEqual(callsNamed('acknowledge').map((call: { data: unknown }) => call.data),
     [{ operationId: recent.operationId, remoteChecked: true }]);
-});
-
-test('serverNow moves this device clock by the measured offset, and is the device clock without one', () => {
-  assert.equal(serverNow(1_000_000, 500), 1_000_000);
-  rememberClockOffset({ warm: true, clockOffset: -7_200_000 }, 1_000_000, 500);
-  assert.equal(serverNow(1_060_000, 60_500), 1_060_000 - 7_200_000);
-  assert.equal(serverNow(1_060_000 + CLOCK_JUMP_MS + 1, 60_500), 1_060_000 + CLOCK_JUMP_MS + 1, 'a jumped clock forgets it');
 });
 
 test('a legacy Toggl create is offered for acknowledgement by the server clock', () => {
@@ -849,35 +860,49 @@ test('the recent-refusal query has its composite index', () => {
 
 // --- This device's clock ------------------------------------------------------
 
-test('accepts and warm-ups send the device time, and an offline stop batch carries the measured offset', async () => {
+// An answer from a server whose clock is `offset` ahead of this device, as
+// if the call took no time.
+const serverClock = (offset: number) => {
+  const now = Date.now() + offset;
+  return { clock: { receivedAt: now, repliedAt: now } };
+};
+// A measurement of `offset`, taken with no network delay.
+function measure(offset: number): void {
+  const probe = clockProbe();
+  rememberClockSample({ clock: { receivedAt: probe.sentAt + offset, repliedAt: probe.sentAt + offset } }, probe, probe.sentAt, probe.sentMonotonic);
+}
+const near = (actual: number | null | undefined, expected: number, what: string) =>
+  assert.ok(typeof actual === 'number' && Math.abs(actual - expected) < 1_000, `${what}: ${actual}`);
+const ackOf = (operationId: string) => (state.batches.flat().find((op: unknown) =>
+  (op as string[])[1] === `users/reader/timerOperations/${operationId}`) as [string, string, Record<string, unknown>])[2];
+const rowOf = (operationId: string) => (state.batches.flat().find((op: unknown) =>
+  (op as string[])[1] === `users/reader/timeTrackingQueue/${operationId}`) as [string, string, Record<string, unknown>])[2];
+const RELEASED_ROW_KEYS = ['attempts', 'claimedAt', 'createdAt', 'errorCode', 'intent', 'prepared', 'resolution', 'retryAt', 'rowCounted', 'status', 'successorId', 'version'];
+
+test('warm-ups and accepts send their clock, and the answers measure it', async () => {
   state.handlers.set('accept', (data: unknown) =>
-    (data as { warmup?: true }).warmup ? { warm: true, clockOffset: 7_200_000 } : { accepted: true, clockOffset: 3_600_000 });
+    (data as { warmup?: true }).warmup ? { warm: true, ...serverClock(7_200_000) } : { accepted: true, ...serverClock(7_200_000) });
   const before = Date.now();
   warmTimerCallables(false, Date.now() + 365 * 86_400_000);
   await settle();
-  const warmup = callsNamed('accept')[0].data as { warmup: true; sentAt: number };
+  const warmup = callsNamed('accept')[0].data as { warmup: true; sentAt: number; installId: string; clockOffset?: number };
   assert.ok(warmup.sentAt >= before && warmup.sentAt <= Date.now());
-  assert.equal(knownClockOffset(), 7_200_000);
-  const intent = savedIntent('stop', Date.now() - 600_000);
-  const timer = {
-    version: 2, timerId: intent.timerId, operationId: crypto.randomUUID(), connection: threeggle, state: 'remote',
-    start: intent.start, claimedAt: Date.parse(intent.start), remote: intent.remote, queueId: null, errorCode: null,
-  } as const;
-  state.outbox.set(intent.operationId, pendingOperation('reader', intent, 'batch', timer));
-  await reconcileTimerOutbox('reader');
-  const queued = state.batches[0].find((op: unknown) => (op as string[])[1] === `users/reader/timeTrackingQueue/${intent.operationId}`) as [string, string, { clockOffset: number; intent: TimerIntent }];
-  assert.equal(queued[2].clockOffset, 7_200_000);
-  assert.deepEqual(queued[2].intent, intent, 'the intent keeps the device time');
+  assert.equal(warmup.installId, installId());
+  assert.equal(Object.hasOwn(warmup, 'clockOffset'), false, 'nothing measured yet');
+  near(knownClockOffset(), 7_200_000, 'the warm-up measured the clock');
   const stop = savedIntent('stop', Date.now() - 600_000);
   state.outbox.set(stop.operationId, pendingOperation('reader', stop, 'accept'));
   await reconcileTimerOutbox('reader');
-  const sent = accepts().at(-1)?.data as AcceptData & { sentAt: number };
+  const sent = accepts().at(-1)?.data as AcceptData & { sentAt: number; installId: string; clockOffset: number };
   assert.equal(sent.intent.operationId, stop.operationId);
   assert.ok(sent.sentAt >= before && sent.sentAt <= Date.now());
-  assert.equal(knownClockOffset(), 3_600_000, 'the accept answer replaces the warm-up measurement');
+  assert.equal(sent.installId, installId());
+  assert.equal(sent.clockOffset, knownClockOffset(), 'the estimate goes with the call');
+  assert.equal(installId(), installId(), 'one id per install');
 });
 
-test('an offline stop batch from a device never measured carries no offset', async () => {
+test('an offline stop carries the measured offset on its acknowledgement, never on its queue row', async () => {
+  measure(7_200_000);
   const intent = savedIntent('stop', Date.now() - 600_000);
   const timer = {
     version: 2, timerId: intent.timerId, operationId: crypto.randomUUID(), connection: threeggle, state: 'remote',
@@ -885,19 +910,31 @@ test('an offline stop batch from a device never measured carries no offset', asy
   } as const;
   state.outbox.set(intent.operationId, pendingOperation('reader', intent, 'batch', timer));
   await reconcileTimerOutbox('reader');
-  const queued = state.batches[0].find((op: unknown) => (op as string[])[1] === `users/reader/timeTrackingQueue/${intent.operationId}`) as [string, string, { clockOffset: unknown }];
-  assert.equal(queued[2].clockOffset, null);
+  assert.equal(ackOf(intent.operationId).clockOffset, 7_200_000);
+  assert.equal(Object.hasOwn(ackOf(intent.operationId), 'startClockOffset'), false);
+  assert.deepEqual(Object.keys(rowOf(intent.operationId)).sort(), RELEASED_ROW_KEYS);
+  assert.deepEqual(rowOf(intent.operationId).intent, intent, 'the intent keeps the device time');
+
+  // Never measured: no offset at all.
+  forgetClockOffset();
+  state.batches.length = 0;
+  const next = savedIntent('stop', Date.now() - 600_000);
+  state.outbox.set(next.operationId, pendingOperation('reader', next, 'batch', { ...timer, timerId: next.timerId }));
+  await reconcileTimerOutbox('reader');
+  assert.equal(Object.hasOwn(ackOf(next.operationId), 'clockOffset'), false);
+  assert.deepEqual(Object.keys(rowOf(next.operationId)).sort(), RELEASED_ROW_KEYS);
 });
 
 // A local timer may be stopped on another device; its start keeps the
-// offset of the clock that stamped it.
-test('a local start keeps this device\'s measured offset, and its stop row carries it beside the stopping device\'s', async () => {
+// offset of the clock that stamped it beside the timer, on the book.
+test('a local start keeps this device\'s offset and install beside the timer, never in it', async () => {
   const none: Connection = { provider: 'none', revision: 'r' };
-  rememberClockOffset({ warm: true, clockOffset: -7_200_000 });
+  measure(-7_200_000);
   await start(none).done;
   await settle();
-  const [, , started] = state.batches[0].find((op: unknown) => (op as string[])[0] === 'update') as [string, string, { activeTimer: Record<string, unknown> }];
-  assert.equal(started.activeTimer.startClockOffset, -7_200_000);
+  const [, , started] = state.batches[0].find((op: unknown) => (op as string[])[0] === 'update') as [string, string, { activeTimer: Record<string, unknown>; activeTimerClock: unknown }];
+  assert.deepEqual(started.activeTimerClock, { timerId: started.activeTimer.timerId, startClockOffset: -7_200_000, installId: installId() });
+  assert.equal(Object.keys(started.activeTimer).length, 10, 'the released timer shape');
   const claim = state.batches[0].find((op: unknown) => (op as string[])[1] === 'users/reader/timerLifecycle/current') as [string, string, { timer: unknown }];
   assert.deepEqual(claim[2].timer, started.activeTimer);
 
@@ -905,47 +942,105 @@ test('a local start keeps this device\'s measured offset, and its stop row carri
   state.batches.length = 0;
   await start(none).done;
   await settle();
-  const [, , unmeasured] = state.batches[0].find((op: unknown) => (op as string[])[0] === 'update') as [string, string, { activeTimer: Record<string, unknown> }];
-  assert.equal(Object.hasOwn(unmeasured.activeTimer, 'startClockOffset'), false);
+  const [, , unmeasured] = state.batches[0].find((op: unknown) => (op as string[])[0] === 'update') as [string, string, { activeTimerClock: unknown }];
+  assert.equal(unmeasured.activeTimerClock, null);
+});
 
-  // Stopped on another device, which measured its own clock.
-  state.batches.length = 0;
-  rememberClockOffset({ warm: true, clockOffset: 3_600_000 });
+function localStop(startClock: TimerStartClock) {
   const stop = { ...savedIntent('stop', Date.now() - 600_000), remote: null };
   const timer = {
     version: 2, timerId: stop.timerId, operationId: crypto.randomUUID(), connection: threeggle, state: 'local',
     start: stop.start, claimedAt: Date.parse(stop.start), remote: null, queueId: null, errorCode: null,
-    startClockOffset: -7_200_000,
   } as const;
-  state.outbox.set(stop.operationId, pendingOperation('reader', stop, 'batch', timer));
+  state.outbox.set(stop.operationId, pendingOperation('reader', stop, 'batch', timer, null, { ...startClock, timerId: stop.timerId }));
+  return stop;
+}
+
+test('a local timer stopped on another device carries both clocks: the start\'s and the stopping device\'s', async () => {
+  measure(3_600_000);
+  const stop = localStop({ timerId: '', startClockOffset: -7_200_000, installId: crypto.randomUUID() });
   await reconcileTimerOutbox('reader');
-  const queued = state.batches.flat().find((op: unknown) => (op as string[])[1] === `users/reader/timeTrackingQueue/${stop.operationId}`) as [string, string, { clockOffset: unknown; startClockOffset: unknown }];
-  assert.equal(queued[2].clockOffset, 3_600_000);
-  assert.equal(queued[2].startClockOffset, -7_200_000);
+  assert.equal(ackOf(stop.operationId).clockOffset, 3_600_000);
+  assert.equal(ackOf(stop.operationId).startClockOffset, -7_200_000);
+  const book = state.batches.flat().find((op: unknown) => (op as string[])[1] === 'users/reader/books/book-1') as [string, string, Record<string, unknown>];
+  assert.deepEqual(book[2], { activeTimer: null, activeTimerClock: null });
+  // Unmeasured here, and started elsewhere: only the start is known.
+  forgetClockOffset();
+  state.batches.length = 0;
+  const unmeasured = localStop({ timerId: '', startClockOffset: -7_200_000, installId: crypto.randomUUID() });
+  await reconcileTimerOutbox('reader');
+  assert.equal(Object.hasOwn(ackOf(unmeasured.operationId), 'clockOffset'), false);
+  assert.equal(ackOf(unmeasured.operationId).startClockOffset, -7_200_000);
 });
 
-test('a measured offset is dropped once the wall clock jumps against the monotonic clock', () => {
-  rememberClockOffset({ warm: true, clockOffset: 7_200_000 }, 1_000_000, 500);
+// The red-team case: a phone two minutes fast, measured at the start, then
+// locked (the measurement is gone) before an offline stop on the same phone.
+test('a local timer started and stopped on this install, unmeasured at the stop, puts both ends on the start\'s clock', async () => {
+  const stop = localStop({ timerId: '', startClockOffset: -120_000, installId: installId() });
+  await reconcileTimerOutbox('reader');
+  assert.equal(ackOf(stop.operationId).clockOffset, -120_000);
+  assert.equal(ackOf(stop.operationId).startClockOffset, -120_000);
+  // A live measurement still wins.
+  state.batches.length = 0;
+  measure(-118_000);
+  const measured = localStop({ timerId: '', startClockOffset: -120_000, installId: installId() });
+  await reconcileTimerOutbox('reader');
+  assert.equal(ackOf(measured.operationId).clockOffset, -118_000);
+});
+
+test('the round trip measures the offset without its network delay, keeps the best sample, and drops it after a clock jump', () => {
+  // The device is 7 200 s behind. The call takes 100 ms each way, and the
+  // server spends 50 ms on it.
+  const sent = { sentAt: 1_000_000, sentMonotonic: 500 };
+  rememberClockSample({ clock: { receivedAt: 8_200_100, repliedAt: 8_200_150 } }, sent, 1_000_250, 750);
+  assert.equal(knownClockOffset(1_000_250, 750), 7_200_000);
+  // A slow call (20 s on the way in) is a worse sample and is not kept,
+  // though its one-way time alone would read 20 s of extra skew.
+  const slow = { sentAt: 2_000_000, sentMonotonic: 1_000_500 };
+  rememberClockSample({ clock: { receivedAt: 9_220_000, repliedAt: 9_220_000 } }, slow, 2_020_000, 1_020_500);
+  assert.equal(knownClockOffset(2_020_000, 1_020_500), 7_200_000);
+  // A faster one replaces it.
+  const fast = { sentAt: 3_000_000, sentMonotonic: 2_000_500 };
+  rememberClockSample({ clock: { receivedAt: 10_200_010, repliedAt: 10_200_010 } }, fast, 3_000_020, 2_000_520);
+  assert.equal(knownClockOffset(3_000_020, 2_000_520), 7_200_000);
+  rememberClockSample({ clock: { receivedAt: 10_200_515, repliedAt: 10_200_515 } }, { sentAt: 3_000_500, sentMonotonic: 2_001_000 }, 3_000_510, 2_001_010);
+  assert.equal(knownClockOffset(3_000_510, 2_001_010), 7_200_010, 'the 10 ms sample beat the 20 ms one');
+  // A wall clock moved during the call makes the sample meaningless.
+  forgetClockOffset();
+  rememberClockSample({ clock: { receivedAt: 8_200_100, repliedAt: 8_200_100 } }, sent, 1_000_200 + CLOCK_JUMP_MS + 1, 700);
+  assert.equal(knownClockOffset(1_000_200 + CLOCK_JUMP_MS + 1, 700), null);
+  // One measured, then the wall clock jumps against the monotonic clock.
+  rememberClockSample({ clock: { receivedAt: 8_200_000, repliedAt: 8_200_000 } }, { sentAt: 1_000_000, sentMonotonic: 500 }, 1_000_000, 500);
   assert.equal(knownClockOffset(1_060_000, 60_500), 7_200_000, 'both clocks moved a minute');
   assert.equal(knownClockOffset(1_060_000 + CLOCK_JUMP_MS + 1, 60_500), null, 'the wall clock was set forward');
   assert.equal(knownClockOffset(1_060_000, 60_500), null, 'and stays forgotten');
-  rememberClockOffset({ warm: true, clockOffset: -30_000 }, 1_000_000, 500);
-  assert.equal(knownClockOffset(1_000_000 - CLOCK_JUMP_MS - 1, 500), null, 'the wall clock was set back');
-  rememberClockOffset({ warm: true, clockOffset: 5 }, 0, 0);
-  rememberClockOffset({ warm: true }, 0, 0);
-  assert.equal(knownClockOffset(0, 0), 5, 'an answer from an older server keeps the last measurement');
-  assert.throws(() => rememberClockOffset({ clockOffset: '5' }));
+  // Once dropped, any sample is taken again.
+  rememberClockSample({ clock: { receivedAt: 8_200_000, repliedAt: 8_200_000 } }, { sentAt: 1_000_000, sentMonotonic: 500 }, 1_005_000, 5_500);
+  assert.equal(knownClockOffset(1_005_000, 5_500), 7_197_500);
+  rememberClockSample({ warm: true }, { sentAt: 0, sentMonotonic: 0 }, 1_005_000, 5_500);
+  assert.equal(knownClockOffset(1_005_000, 5_500), 7_197_500, 'an answer from an older server keeps the last measurement');
+  for (const clock of [{ receivedAt: '5', repliedAt: 5 }, { receivedAt: 6, repliedAt: 5 }, { receivedAt: 5 }])
+    assert.throws(() => rememberClockSample({ clock }, { sentAt: 0, sentMonotonic: 0 }), JSON.stringify(clock));
 });
 
-test('the stop form, the review and the recovered reading use the corrected stop times', () => {
+test('serverNow moves this device clock by the measured offset, and is the device clock without one', () => {
+  assert.equal(serverNow(1_000_000, 500), 1_000_000);
+  rememberClockSample({ clock: { receivedAt: 1_000_000 - 7_200_000, repliedAt: 1_000_000 - 7_200_000 } }, { sentAt: 1_000_000, sentMonotonic: 500 }, 1_000_000, 500);
+  assert.equal(serverNow(1_060_000, 60_500), 1_060_000 - 7_200_000);
+  assert.equal(serverNow(1_060_000 + CLOCK_JUMP_MS + 1, 60_500), 1_060_000 + CLOCK_JUMP_MS + 1, 'a jumped clock forgets it');
+});
+
+test('the stop form, the running display, the review and the recovered reading use the corrected times', () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
   const list = read('../src/lib/components/BookList.svelte');
-  assert.match(list, /correctedStop\(intent, knownClockOffset\(\), timer\.startClockOffset \?\? null\)/);
+  assert.match(list, /const startClock = book\.activeTimerClock;\s*const stopped = correctedStop\(intent, deviceOffset\(startClock, knownClockOffset\(\), installId\(\)\), startClock\?\.startClockOffset \?\? null\);/);
+  assert.match(list, /pendingOperation\(userId,intent,[^)]*,timer,null,book\.activeTimerClock\)/);
   // The running display reads v2 timers on the server's clock.
-  assert.equal((list.match(/timerElapsed\(book\.activeTimer\)/g) ?? []).length, 2);
-  assert.match(list, /formatElapsed\(runningElapsed\(timer, now, knownClockOffset\(\)\)\)/);
+  assert.equal((list.match(/timerElapsed\(book\.activeTimer, book\.activeTimerClock\)/g) ?? []).length, 2);
+  assert.match(list, /formatElapsed\(runningElapsed\(timer, startClock, now, deviceOffset\(startClock, knownClockOffset\(\), installId\(\)\)\)\)/);
   const settings = read('../src/lib/components/TimeTrackingSettings.svelte');
-  assert.match(settings, /correctedStop\(\s*row\.intent,\s*row\.clockOffset,\s*row\.startClockOffset,\s*\)/);
+  assert.match(settings, /const clock = decodeStopClock\(\s*\(\s*await getDocFromServer\(\s*doc\(db, "users", uid, "timerOperations", row\.intent\.operationId\),/);
+  assert.match(settings, /correctedStop\(\s*row\.intent,\s*clock\.clockOffset,\s*clock\.startClockOffset,\s*\)/);
   assert.match(settings, /correctedStop\(row\.intent, clockOffset, startClockOffset\)/);
-  assert.match(settings, /recoverReading\(\s*row,\s*null,\s*knownClockOffset\(\),\s*row\.timer\?\.startClockOffset \?\? null,\s*\)/);
+  assert.match(settings, /recoverReading\(\s*row,\s*null,\s*deviceOffset\(row\.startClock, knownClockOffset\(\), installId\(\)\),\s*row\.startClock\?\.startClockOffset \?\? null,\s*\)/);
 });

@@ -8,6 +8,12 @@ import {
   correctedStop,
   runningElapsed,
   decodeConnection,
+  decodeStopClock,
+  decodeTimerStartClock,
+  deviceOffset,
+  NO_CLOCK,
+  operationAck,
+  stopClockFields,
   decodeTimerV2,
   decodeClaimV2,
   decodeTimerIntent,
@@ -22,7 +28,9 @@ import {
 } from "../shared/timeTracking.ts";
 import type {
   Connection,
+  StopClock,
   TimerIntent,
+  TimerStartClock,
   TimerV2,
 } from "../shared/timeTracking.ts";
 import {
@@ -143,7 +151,7 @@ test("v2 timers and claims decode known states and reject provider-reference con
   );
 });
 test("retained queues keep original intent independently of normalized frozen requests", () => {
-  const row = initialQueue(intent, Date.now(), null, null);
+  const row = initialQueue(intent, Date.now());
   row.prepared = {
     provider: "threeggle",
     request: {
@@ -274,32 +282,96 @@ test("the time-tracking contract files match the copies pinned with Threeggle", 
   }
 });
 
-// A row keeps the device's intent; clockOffset (server minus device clock,
-// measured on delivery) is what the worker adds to the device's times.
-test("queue rows decode with clock offsets, without them (older rows), and refuse a malformed one", () => {
-  const measured = initialQueue(intent, Date.now(), 7_200_000, -3_600_000);
-  assert.deepEqual(decodeQueueV2(measured), measured);
-  assert.equal(decodeQueueV2({ ...measured, clockOffset: null }).clockOffset, null);
-  assert.equal(decodeQueueV2({ ...measured, startClockOffset: null }).startClockOffset, null);
-  const { clockOffset: _dropped, startClockOffset: _start, ...older } = measured;
-  assert.equal(decodeQueueV2(older).clockOffset, null);
-  assert.equal(decodeQueueV2(older).startClockOffset, null);
-  assert.equal(decodeQueueV2({ ...older, clockOffset: 5 }).startClockOffset, null);
-  for (const value of ["7200000", 1.5, Number.MAX_SAFE_INTEGER + 2, undefined]) {
-    assert.throws(() => decodeQueueV2({ ...measured, clockOffset: value }), String(value));
-    assert.throws(() => decodeQueueV2({ ...measured, startClockOffset: value }), String(value));
-  }
+// Released clients decode a queue row and a timer with an exact key list,
+// so neither carries a clock offset: a decoder that let one through would
+// let a writer put one there.
+test("queue rows and timers decode only the released keys, refusing any clock offset", () => {
+  const row = initialQueue({ ...intent, action: "stop" }, Date.now());
+  assert.deepEqual(Object.keys(row).sort(), [
+    "attempts", "claimedAt", "createdAt", "errorCode", "intent", "prepared",
+    "resolution", "retryAt", "rowCounted", "status", "successorId", "version",
+  ]);
+  assert.deepEqual(decodeQueueV2(row), row);
+  for (const key of ["clockOffset", "startClockOffset"])
+    for (const value of [null, 5])
+      assert.throws(() => decodeQueueV2({ ...row, [key]: value }), `${key} ${value}`);
+  assert.deepEqual(decodeTimerV2(timer), timer);
+  for (const key of ["startClockOffset", "clockOffset"])
+    assert.throws(() => decodeTimerV2({ ...timer, [key]: 5 }), key);
 });
 
-// The rules compare a stored timer map exactly, and a client writes back
-// the decoded timer: an absent offset must stay absent.
-test("a timer decodes with its start clock offset, keeps it absent when absent, and refuses a malformed one", () => {
-  const measured: TimerV2 = { ...timer, startClockOffset: -7_200_000 };
-  assert.deepEqual(decodeTimerV2(measured), measured);
-  assert.equal(Object.hasOwn(decodeTimerV2(timer), "startClockOffset"), false);
-  assert.deepEqual(decodeClaimV2(claimV2("book", measured)), claimV2("book", measured));
-  for (const startClockOffset of [null, "7200000", 1.5, Number.MAX_SAFE_INTEGER + 2, undefined])
-    assert.throws(() => decodeTimerV2({ ...timer, startClockOffset }), String(startClockOffset));
+test("a stop's clocks round-trip through its acknowledgement, absent when unknown", () => {
+  const ack = { ...operationAck({ ...intent, action: "stop" }, 1), intent };
+  assert.deepEqual(decodeStopClock(ack), NO_CLOCK);
+  const clock: StopClock = { clockOffset: 7_200_000, startClockOffset: -3_600_000 };
+  assert.deepEqual(decodeStopClock({ ...ack, ...stopClockFields(clock) }), clock);
+  assert.deepEqual(stopClockFields(NO_CLOCK), {});
+  assert.deepEqual(stopClockFields({ clockOffset: 5, startClockOffset: null }), { clockOffset: 5 });
+  assert.deepEqual(stopClockFields({ clockOffset: null, startClockOffset: 5 }), { startClockOffset: 5 });
+  assert.deepEqual(decodeStopClock({ ...ack, clockOffset: 0 }), { clockOffset: 0, startClockOffset: null });
+  for (const value of ["7200000", 1.5, Number.MAX_SAFE_INTEGER + 2])
+    assert.throws(() => decodeStopClock({ ...ack, clockOffset: value }), String(value));
+  assert.throws(() => decodeStopClock(undefined), "a queued operation always has an acknowledgement");
+});
+
+test("a book's start clock is its running local timer's, or null", () => {
+  const install = "33333333-3333-4333-8333-333333333333";
+  const clock: TimerStartClock = { timerId: timer.timerId, startClockOffset: -7_200_000, installId: install };
+  assert.deepEqual(decodeTimerStartClock(clock, timer), clock);
+  assert.equal(decodeTimerStartClock(undefined, timer), null);
+  assert.equal(decodeTimerStartClock(null, timer), null);
+  // Left behind by an earlier timer (released clients never clear it).
+  assert.equal(decodeTimerStartClock(clock, { ...timer, timerId: "44444444-4444-4444-8444-444444444444" }), null);
+  assert.equal(decodeTimerStartClock(clock, null), null);
+  // A remote timer's start is the provider's.
+  assert.equal(decodeTimerStartClock(clock, { ...timer, state: "remote", remote: { provider: "threeggle", entryKey: "k" } }), null);
+  for (const bad of [
+    { ...clock, startClockOffset: 1.5 },
+    { ...clock, startClockOffset: null },
+    { ...clock, installId: "device" },
+    { ...clock, extra: 1 },
+    { timerId: clock.timerId, startClockOffset: 1 },
+  ])
+    assert.throws(() => decodeTimerStartClock(bad, timer), JSON.stringify(bad));
+});
+
+test("this device's offset is its live one, or its own start's when it started the timer", () => {
+  const install = "33333333-3333-4333-8333-333333333333";
+  const clock: TimerStartClock = { timerId: timer.timerId, startClockOffset: -120_000, installId: install };
+  assert.equal(deviceOffset(clock, 60_000, install), 60_000);
+  assert.equal(deviceOffset(clock, null, install), -120_000);
+  assert.equal(deviceOffset(clock, null, "55555555-5555-4555-8555-555555555555"), null);
+  assert.equal(deviceOffset(null, null, install), null);
+  assert.equal(deviceOffset(null, 5, install), 5);
+});
+
+// The red-team case: the phone runs two minutes fast, its start was
+// measured (−120 s), and it is locked for 30 minutes before an offline stop
+// with no fresh measurement. Both ends are on the phone's clock.
+test("a timer started and stopped on one device, unmeasured at the stop, keeps its length", () => {
+  const install = "33333333-3333-4333-8333-333333333333";
+  const minute = 60_000;
+  const start = Date.parse("2026-12-01T10:00:00.000Z");
+  const local: TimerIntent = {
+    ...intent,
+    action: "stop",
+    remote: null,
+    start: new Date(start).toISOString(),
+    end: new Date(start + 30 * minute).toISOString(),
+  };
+  const clock: TimerStartClock = { timerId: local.timerId, startClockOffset: -2 * minute, installId: install };
+  const stopped = correctedStop(local, deviceOffset(clock, null, install), clock.startClockOffset);
+  assert.equal(stopped.end - stopped.start, 30 * minute);
+  assert.equal(stopped.start, start - 2 * minute);
+  // While it runs, the elapsed time is the same 30 minutes.
+  const running: TimerV2 = { ...timer, timerId: local.timerId, start: local.start };
+  assert.equal(
+    runningElapsed(running, clock, start + 30 * minute, deviceOffset(clock, null, install)),
+    30 * minute,
+  );
+  // Stopped on another device with no measurement, only the start moves.
+  const other = correctedStop(local, deviceOffset(clock, null, "55555555-5555-4555-8555-555555555555"), clock.startClockOffset);
+  assert.equal(other.end - other.start, 32 * minute);
 });
 
 test("a stop is moved onto the server's clock beyond the tolerance only, its start only for a local timer", () => {
@@ -340,14 +412,19 @@ test("a running timer's elapsed time is read on the server's clock", () => {
     now = start + 10 * 60_000;
   // This device runs two hours behind the server.
   const remote: TimerV2 = { ...timer, state: "remote", remote: { provider: "threeggle", entryKey: "k" } };
-  assert.equal(runningElapsed(remote, now - 2 * hour, 2 * hour), 10 * 60_000);
-  assert.equal(runningElapsed(remote, now, null), 10 * 60_000);
+  assert.equal(runningElapsed(remote, null, now - 2 * hour, 2 * hour), 10 * 60_000);
+  assert.equal(runningElapsed(remote, null, now, null), 10 * 60_000);
   // A local timer started here, by the same clock running behind.
   const here: TimerV2 = { ...timer, start: new Date(start - 2 * hour).toISOString() };
-  assert.equal(runningElapsed(here, now - 2 * hour, 2 * hour), 10 * 60_000);
+  assert.equal(runningElapsed(here, null, now - 2 * hour, 2 * hour), 10 * 60_000);
   // Started on a device an hour ahead (so stamped an hour late) and read here.
-  const elsewhere: TimerV2 = { ...timer, start: new Date(start + hour).toISOString(), startClockOffset: -hour };
-  assert.equal(runningElapsed(elsewhere, now - 2 * hour, 2 * hour), 10 * 60_000);
+  const elsewhere: TimerV2 = { ...timer, start: new Date(start + hour).toISOString() };
+  const clock: TimerStartClock = {
+    timerId: timer.timerId,
+    startClockOffset: -hour,
+    installId: "55555555-5555-4555-8555-555555555555",
+  };
+  assert.equal(runningElapsed(elsewhere, clock, now - 2 * hour, 2 * hour), 10 * 60_000);
 });
 
 test("timer controls hold only the Threeggle kill switch; a stored timerWriteVersion is ignored", () => {
