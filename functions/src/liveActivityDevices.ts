@@ -55,15 +55,25 @@ async function currentClaim(uid: string): Promise<unknown> {
   return (await claimRef(uid).get()).data();
 }
 
+// How long to wait before sending a push again after APNs answered that it
+// did not take it for now (429, 500, 503). An answer means the push was not
+// delivered, so sending again cannot start a second activity. A request
+// that got no answer is not sent again: it may have been delivered.
+export const PUSH_RETRY_DELAYS_MS = [1000, 3000];
+const REFUSED_FOR_NOW = [429, 500, 503];
+
 async function send(deps: LiveActivityDeps, push: ApnsPush) {
-  const result = await deps.transport(push);
-  logger.info("liveactivity.push", {
-    kind: push.kind,
-    environment: push.environment,
-    status: result.status,
-    reason: result.reason,
-  });
-  return result;
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await deps.transport(push);
+    logger.info("liveactivity.push", {
+      kind: push.kind,
+      environment: push.environment,
+      status: result.status,
+      reason: result.reason,
+    });
+    if (!REFUSED_FOR_NOW.includes(result.status) || attempt === PUSH_RETRY_DELAYS_MS.length) return result;
+    await deps.wait(PUSH_RETRY_DELAYS_MS[attempt]);
+  }
 }
 
 export async function registerDevice(uid: string, deviceId: string): Promise<{secret: string}> {

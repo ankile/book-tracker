@@ -212,7 +212,8 @@ removes `liveActivityDevices/{uid}` recursively.
   `updateToken` for it, and remove that `activities` entry from every device.
 
 APNs answering 410, or 400 with `BadDeviceToken`, removes that token from the
-device record.
+device record. APNs answering 429, 500 or 503 did not take the push for now:
+it is sent again after 1 second and again after 3 more, then given up.
 
 ## APNs requests
 
@@ -289,8 +290,11 @@ The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
   tested against a stand-in for the Keychain; a restarted phone has not been
   tried.
 - The Stop button has been tried on iOS 26 only.
-- The trigger does not retry. A start or end push lost to a crash or an APNs
-  failure is not sent again; the shell corrects itself when the app is opened.
+- The trigger is not redelivered, and a push that got no answer from APNs is
+  not sent again, because either could start a second activity on a phone
+  that cannot remove it. A start or end push lost that way, to a crash, or to
+  APNs refusing it for more than a few seconds stays lost; the shell corrects
+  itself when the app is opened.
 
 ## Seen in production
 

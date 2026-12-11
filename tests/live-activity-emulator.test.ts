@@ -67,12 +67,14 @@ const UPDATE_TOKEN = "cd".repeat(32);
 
 let pushes: Push[] = [];
 let answers = new Map<string, Result>();
+// Answers given first, one per send, before `answers` applies.
+let answersInOrder = new Map<string, Result[]>();
 let duringWait: (() => Promise<void>) | null = null;
 let waits: number[] = [];
 const deps: Deps = {
   transport: async (push) => {
     pushes.push(push);
-    return answers.get(push.token) ?? { status: 200, reason: null };
+    return answersInOrder.get(push.token)?.shift() ?? answers.get(push.token) ?? { status: 200, reason: null };
   },
   wait: async (ms) => {
     waits.push(ms);
@@ -132,6 +134,7 @@ beforeEach(async () => {
   await claim.set(idle);
   pushes = [];
   answers = new Map();
+  answersInOrder = new Map();
   duringWait = null;
   waits = [];
 });
@@ -296,18 +299,58 @@ test("a reported activity for the shown timer is stored, and ended removes it", 
 test("APNs 410 or 400 BadDeviceToken removes the push-to-start token; other failures keep it", async () => {
   const gone = await device("production", { pushToStartToken: PUSH_TOKEN });
   const bad = await device("production", { pushToStartToken: OTHER_PUSH_TOKEN });
-  const throttledToken = "12".repeat(80);
-  const throttled = await device("production", { pushToStartToken: throttledToken });
+  const refusedToken = "12".repeat(80);
+  const refused = await device("production", { pushToStartToken: refusedToken });
   answers.set(PUSH_TOKEN, { status: 410, reason: "Unregistered" });
   answers.set(OTHER_PUSH_TOKEN, { status: 400, reason: "BadDeviceToken" });
-  answers.set(throttledToken, { status: 429, reason: "TooManyRequests" });
+  answers.set(refusedToken, { status: 403, reason: "ExpiredProviderToken" });
   const timerId = randomUUID();
   await claim.set(active(timerId));
   await devices.syncClaimChange(uid, idle, active(timerId), NOW, deps);
-  assert.equal(pushes.length, 3);
+  assert.equal(pushes.length, 3, "none of these answers is sent again");
+  assert.deepEqual(waits, [devices.START_PUSH_DELAY_MS]);
   assert.equal((await gone.ref.get()).get("pushToStartToken"), null);
   assert.equal((await bad.ref.get()).get("pushToStartToken"), null);
-  assert.equal((await throttled.ref.get()).get("pushToStartToken"), throttledToken);
+  assert.equal((await refused.ref.get()).get("pushToStartToken"), refusedToken);
+});
+
+test("a push APNs refuses for now is sent again after a wait, twice at most", async () => {
+  assert.deepEqual(devices.PUSH_RETRY_DELAYS_MS, [1000, 3000]);
+  const phone = await device("production", { pushToStartToken: PUSH_TOKEN });
+  const first = randomUUID();
+  await claim.set(active(first));
+
+  // Taken on the second try.
+  answersInOrder.set(PUSH_TOKEN, [{ status: 503, reason: "ServiceUnavailable" }]);
+  await devices.syncClaimChange(uid, idle, active(first), NOW, deps);
+  assert.deepEqual(pushes.map((push) => push.kind), ["start", "start"]);
+  assert.deepEqual(pushes[1], pushes[0], "the same push");
+  assert.deepEqual(waits, [devices.START_PUSH_DELAY_MS, 1000]);
+
+  // Refused every time: three sends, and the token stays.
+  for (const status of [429, 500, 503]) {
+    pushes = [];
+    waits = [];
+    answers.set(PUSH_TOKEN, { status, reason: null });
+    await devices.syncClaimChange(uid, idle, active(first), NOW, deps);
+    assert.equal(pushes.length, 3, `status ${status}`);
+    assert.deepEqual(waits, [devices.START_PUSH_DELAY_MS, 1000, 3000]);
+  }
+  assert.equal((await phone.ref.get()).get("pushToStartToken"), PUSH_TOKEN);
+
+  // An end push is sent again the same way, and its entry is cleared.
+  answers = new Map();
+  assert.equal(await report({
+    deviceId: phone.deviceId, secret: phone.secret, activities: [{ timerId: first, updateToken: UPDATE_TOKEN }],
+  }), 204);
+  pushes = [];
+  waits = [];
+  answersInOrder.set(UPDATE_TOKEN, [{ status: 500, reason: "InternalServerError" }]);
+  await claim.set(cleared(first));
+  await devices.syncClaimChange(uid, active(first), cleared(first), NOW, deps);
+  assert.deepEqual(pushes.map((push) => push.kind), ["end", "end"]);
+  assert.deepEqual(waits, [1000]);
+  assert.deepEqual((await phone.ref.get()).get("activities"), {});
 });
 
 test("a wrong secret or an unknown device gets 401 and changes nothing", async () => {
