@@ -118,7 +118,7 @@ const accessSvgPath = join(architectureDir, 'site-access.svg');
 const accessPngPath = join(architectureDir, 'site-access.png');
 assert(existsSync(accessSvgPath), 'site-access.svg has not been rendered');
 assert(existsSync(accessPngPath), 'site-access.png has not been rendered');
-// Each image is the render of its current source and shared styles.
+// Each image is the render of its current source, shared styles and render settings.
 const renderProblemList = renderProblems(architectureDir);
 assert(renderProblemList.length === 0, renderProblemList.join('\n'));
 const accessSvg = readFileSync(accessSvgPath, 'utf8');

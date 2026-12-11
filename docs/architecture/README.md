@@ -157,13 +157,17 @@ The renderer writes SVG and PNG versions, then verifies that:
 
 - every application page appears in the navigation diagram and route matrix;
 - every Mermaid source has an accessible title and description;
-- every SVG and PNG exists and is the render of its current source and shared
-  styles: the renderer records a hash of each image's inputs (its source, the
-  shared styles and `render.sh`'s settings) and of the image itself in
-  `rendered-from.json`, and the verifier recomputes both, so a source edited
-  without a render, or an image replaced by hand or by a merge, fails. Commit
-  `rendered-from.json` with the images. `node docs/architecture/rendered.ts`
-  records whatever is on disk, so run it only through `render.sh`;
+- every SVG and PNG exists and is the render of its current source, shared
+  styles and render settings: the renderer records a hash of each image's
+  inputs (its source, the shared styles and `render-settings.sh`, which holds
+  the sizes, backgrounds and the pinned mermaid and mermaid-cli versions; any
+  edit to it, comments included, marks every image stale) and of the image
+  itself in `rendered-from.json`, and the verifier recomputes both, so a
+  source edited without a render, or an image replaced by hand or by a merge,
+  fails. Commit `rendered-from.json` with the images.
+  `node docs/architecture/rendered.ts` records whatever is on disk, so run it
+  only through `render.sh`, which renders into a temporary directory and
+  replaces the committed images only once every render has succeeded;
 - the public sources do not contain common forms of infrastructure identifiers.
 
 Run the verifier directly when checking an existing render:

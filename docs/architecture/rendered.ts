@@ -11,9 +11,10 @@ import { join } from 'node:path';
 
 export const DIAGRAM_STEMS = ['system-context', 'app-architecture', 'backend-runtime', 'site-functionality'];
 export const SHARED_STYLES = ['mermaid-config.json', 'mermaid.css'];
-// The renderer holds each image's size, scale, background and the
-// mermaid-cli version, so an image is rendered from it too.
-export const RENDERER = 'render.sh';
+// Each image's size, scale and background and the mermaid and
+// mermaid-cli versions, which render.sh sources, so an image is rendered
+// from them too. render.sh's own logic and comments are not inputs.
+export const RENDERER = 'render-settings.sh';
 export const MANIFEST = 'rendered-from.json';
 
 export interface RenderedImage {

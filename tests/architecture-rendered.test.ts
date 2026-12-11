@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -103,8 +103,9 @@ test('every rendered image in the architecture docs is recorded with all its inp
     }
   }
   assert.deepEqual(SHARED_STYLES, ['mermaid-config.json', 'mermaid.css']);
-  // render.sh holds the sizes, scales, backgrounds and mermaid-cli version.
-  assert.equal(RENDERER, 'render.sh');
+  // The sizes, scales, backgrounds and mermaid versions render.sh sources;
+  // its own logic and comments are not inputs.
+  assert.equal(RENDERER, 'render-settings.sh');
   assert.deepEqual(images.find((image) => image.output === 'site-access.svg')?.inputs, ['site-access.ts', RENDERER]);
   assert.deepEqual(images.find((image) => image.output === 'site-access.png')?.inputs, ['site-access.svg', RENDERER]);
   const onDisk = readdirSync(architectureDir).filter((name) => /\.(svg|png)$/.test(name)).sort();
@@ -112,27 +113,42 @@ test('every rendered image in the architecture docs is recorded with all its inp
   // The renderer records after it renders, and the verifier checks it.
   const render = readFileSync(join(architectureDir, 'render.sh'), 'utf8');
   assert.match(render, /\nnode docs\/architecture\/rendered\.ts\nnode docs\/architecture\/verify\.ts\n$/);
-  // It removes every image before rendering, so a step that writes nothing
-  // leaves nothing for the record to bless.
-  const removal = /\nrm -f docs\/architecture\/\{([a-z,-]+)\}\.\{svg,png\}\n/.exec(render);
-  assert.ok(removal !== null, 'render.sh removes the images first');
-  assert.ok(render.indexOf(removal[0]) < render.indexOf('render_diagram system-context'), 'before the first render');
-  const removed = removal[1].split(',').flatMap((stem) => [`${stem}.svg`, `${stem}.png`]).sort();
-  assert.deepEqual(removed, images.map((image) => image.output).sort());
-  // Chrome's screenshot errors are shown, not discarded.
-  assert.match(render, /\/site-access\.svg" \\\n {2}>\/dev\/null\n/);
+  assert.match(render, /\nsource "\$\{SCRIPT_DIR\}\/render-settings\.sh"\n/);
+  // Every render goes to an empty temporary directory, and every image is
+  // moved into place only after all of them were written: a step that
+  // writes nothing fails the move instead of leaving an old image for the
+  // record to bless, and a failed render leaves the committed images alone.
+  assert.match(render, /\nOUT="\$\(mktemp -d\)"\ntrap 'rm -rf "\$\{OUT\}"' EXIT\n/);
+  assert.equal((render.match(/-o "\$\{OUT\}\/\$\{stem\}\.(svg|png)"/g) ?? []).length, 2);
+  assert.match(render, /\nnode docs\/architecture\/site-access\.ts "\$\{OUT\}\/site-access\.svg"\n/);
+  assert.match(render, /--screenshot="\$\{OUT\}\/site-access\.png"/);
+  assert.doesNotMatch(render, /\brm -f\b|-o "docs\/architecture\/|--screenshot="\$\{REPO_ROOT\}/);
+  const moved = /\nfor image in \{([a-z,-]+)\}\.\{svg,png\}; do\n {2}mv "\$\{OUT\}\/\$\{image\}" "docs\/architecture\/\$\{image\}"\ndone\n+node docs\/architecture\/rendered\.ts\n/.exec(render);
+  assert.ok(moved !== null, 'render.sh moves the images into place, then records');
+  assert.ok(render.indexOf(moved[0]) > render.indexOf('render_diagram site-functionality'), 'after the last render');
+  assert.deepEqual(moved[1].split(',').flatMap((stem) => [`${stem}.svg`, `${stem}.png`]).sort(), images.map((image) => image.output).sort());
+  // Chrome exits 0 without a screenshot; its log is shown then, and the
+  // render stops.
+  assert.match(render, /\nif \[\[ ! -s "\$\{OUT\}\/site-access\.png" \]\]; then\n {2}cat "\$\{OUT\}\/chrome\.log" >&2\n/);
+  // mermaid is pinned beside mermaid-cli, which accepts any mermaid ^11.14.
+  assert.equal((render.match(/--package "@mermaid-js\/mermaid-cli@\$\{MERMAID_CLI_VERSION\}" --package "mermaid@\$\{MERMAID_VERSION\}"/g) ?? []).length, 2);
+  const settings = readFileSync(join(architectureDir, RENDERER), 'utf8');
+  assert.match(settings, /\nMERMAID_CLI_VERSION="\d+\.\d+\.\d+"\nMERMAID_VERSION="\d+\.\d+\.\d+"\n/);
   const verify = readFileSync(join(architectureDir, 'verify.ts'), 'utf8');
   assert.match(verify, /const renderProblemList = renderProblems\(architectureDir\);\s*assert\(renderProblemList\.length === 0, renderProblemList\.join\('\\n'\)\);/);
 });
 
 // The recorder runs as a script (render.sh), also through a symlinked
-// path (macOS keeps the temporary directory behind /var -> /private/var),
-// and an import never records: verify.ts imports it, and recording there
-// would bless whatever is on disk before checking it.
+// path, and an import never records: verify.ts imports it, and recording
+// there would bless whatever is on disk before checking it.
 test('running the recorder records, through a symlinked path too, and importing it does not', () => {
-  const directory = join(mkdtempSync(join(tmpdir(), 'architecture-recorder-')), 'architecture');
+  const scratchRoot = mkdtempSync(join(tmpdir(), 'architecture-recorder-'));
+  const real = join(scratchRoot, 'real');
+  mkdirSync(real);
+  symlinkSync(real, join(scratchRoot, 'link'));
+  const directory = join(scratchRoot, 'link', 'architecture');
   try {
-    cpSync(architectureDir, directory, { recursive: true });
+    cpSync(architectureDir, join(real, 'architecture'), { recursive: true });
     appendFileSync(join(directory, 'system-context.mmd'), '\n%% edited\n');
     assert.equal(renderProblems(directory).length, 2, 'the svg and png are stale');
     execFileSync(process.execPath, [join(directory, 'rendered.ts')]);
@@ -142,15 +158,27 @@ test('running the recorder records, through a symlinked path too, and importing 
     execFileSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(directory, 'rendered.ts')).href)});`]);
     assert.deepEqual(readFileSync(join(directory, MANIFEST)), recorded);
   } finally {
-    rmSync(join(directory, '..'), { recursive: true, force: true });
+    rmSync(scratchRoot, { recursive: true, force: true });
   }
+});
+
+// import.meta.main, which the recorder's guard reads, exists from Node
+// 22.18 and 24.2; 23.6 to 24.1 run .ts files without it.
+test('the Node versions the app admits all have import.meta.main', async () => {
+  assert.equal(typeof import.meta.main, 'boolean');
+  const pkg = JSON.parse(readFileSync(join(repositoryRoot, 'package.json'), 'utf8')) as { engines: { node: string } };
+  assert.equal(pkg.engines.node, '^22.18.0 || >=24.2.0');
 });
 
 // A checkout that converts line endings would hash other bytes than were
 // rendered.
-test('git converts no line endings in the architecture docs', () => {
-  const attributes = execFileSync('git', ['check-attr', 'text', '--', 'docs/architecture/system-context.mmd', 'docs/architecture/rendered-from.json', 'docs/architecture/site-access.svg'], { cwd: repositoryRoot, encoding: 'utf8' });
-  assert.deepEqual(attributes.trim().split('\n').map((line) => line.split(': ').at(-1)), ['unset', 'unset', 'unset']);
+test('git converts no line endings in any file the architecture hashes cover', () => {
+  const paths = [...new Set([MANIFEST, ...renderedImages().flatMap(({ output, inputs }) => [output, ...inputs])])]
+    .map((path) => `docs/architecture/${path}`);
+  const attributes = execFileSync('git', ['check-attr', 'text', '--', ...paths], { cwd: repositoryRoot, encoding: 'utf8' });
+  const states = attributes.trim().split('\n').map((line) => line.split(': ').at(-1));
+  assert.equal(states.length, paths.length);
+  assert.deepEqual(new Set(states), new Set(['unset']));
 });
 
 test('the committed architecture docs verify', () => {

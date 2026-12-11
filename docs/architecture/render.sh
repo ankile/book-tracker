@@ -3,7 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-MERMAID_CLI_VERSION="11.16.0"
+# The settings every image is rendered with (hashed by rendered.ts).
+source "${SCRIPT_DIR}/render-settings.sh"
 
 if [[ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ]]; then
   CHROME_BIN="${PUPPETEER_EXECUTABLE_PATH}"
@@ -21,43 +22,58 @@ fi
 cd "${REPO_ROOT}"
 export PUPPETEER_EXECUTABLE_PATH="${CHROME_BIN}"
 
-# Every image is removed first: a step that writes nothing (Chrome can
-# exit 0 without its screenshot) must leave no previous image behind for
-# rendered.ts to record as the render of the new sources.
-rm -f docs/architecture/{system-context,app-architecture,backend-runtime,site-functionality,site-access}.{svg,png}
+# Every image is rendered into an empty directory and moved into place
+# only once all of them exist: a step that writes nothing (Chrome can exit
+# 0 without its screenshot) leaves no previous image for rendered.ts to
+# record, and a failed render (offline, a registry error) leaves the
+# committed images untouched.
+OUT="$(mktemp -d)"
+trap 'rm -rf "${OUT}"' EXIT
 
+# mermaid is pinned too: mermaid-cli accepts any mermaid ^11.14.
 render_diagram() {
   local stem="$1"
   local width="$2"
-  npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" -- \
+  npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" --package "mermaid@${MERMAID_VERSION}" -- \
     mmdc -i "docs/architecture/${stem}.mmd" \
-    -o "docs/architecture/${stem}.svg" \
+    -o "${OUT}/${stem}.svg" \
     -c "docs/architecture/mermaid-config.json" \
     -C "docs/architecture/mermaid.css" \
-    -b transparent -w "${width}"
-  npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" -- \
+    -b "${SVG_BACKGROUND}" -w "${width}"
+  npm exec --yes --package "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}" --package "mermaid@${MERMAID_VERSION}" -- \
     mmdc -i "docs/architecture/${stem}.mmd" \
-    -o "docs/architecture/${stem}.png" \
+    -o "${OUT}/${stem}.png" \
     -c "docs/architecture/mermaid-config.json" \
     -C "docs/architecture/mermaid.css" \
-    -b white -w "${width}" -s 2
+    -b "${PNG_BACKGROUND}" -w "${width}" -s "${PNG_SCALE}"
 }
 
-render_diagram system-context 1600
-render_diagram app-architecture 2200
-render_diagram backend-runtime 2000
-render_diagram site-functionality 1800
+render_diagram system-context "${SYSTEM_CONTEXT_WIDTH}"
+render_diagram app-architecture "${APP_ARCHITECTURE_WIDTH}"
+render_diagram backend-runtime "${BACKEND_RUNTIME_WIDTH}"
+render_diagram site-functionality "${SITE_FUNCTIONALITY_WIDTH}"
 
-node docs/architecture/site-access.ts
+node docs/architecture/site-access.ts "${OUT}/site-access.svg"
+# Chrome logs harmless errors on a healthy run; its log is shown only when
+# it wrote no screenshot.
 "${CHROME_BIN}" \
   --headless=new \
   --disable-gpu \
   --hide-scrollbars \
-  --force-device-scale-factor=2 \
-  --window-size=1600,1200 \
-  --screenshot="${REPO_ROOT}/docs/architecture/site-access.png" \
-  "file://${REPO_ROOT}/docs/architecture/site-access.svg" \
-  >/dev/null
+  --force-device-scale-factor="${ACCESS_SCALE_FACTOR}" \
+  --window-size="${ACCESS_WINDOW_SIZE}" \
+  --screenshot="${OUT}/site-access.png" \
+  "file://${OUT}/site-access.svg" \
+  >/dev/null 2>"${OUT}/chrome.log"
+if [[ ! -s "${OUT}/site-access.png" ]]; then
+  cat "${OUT}/chrome.log" >&2
+  echo "Chrome wrote no site-access.png." >&2
+  exit 1
+fi
+
+for image in {system-context,app-architecture,backend-runtime,site-functionality,site-access}.{svg,png}; do
+  mv "${OUT}/${image}" "docs/architecture/${image}"
+done
 
 node docs/architecture/rendered.ts
 node docs/architecture/verify.ts
