@@ -13,6 +13,7 @@ import {
 } from '../src/lib/utils/bookForm.ts';
 import type { Author, AuthorChip } from '../src/lib/interfaces/author.ts';
 import type { Book } from '../src/lib/interfaces/book.ts';
+import type { TimerV2 } from '../shared/timeTracking.ts';
 import { EMPTY_METADATA } from '../src/lib/utils/bookMetadata.ts';
 import { editableBookAuthorChips } from '../src/lib/utils/authors.ts';
 
@@ -348,45 +349,41 @@ test('a concurrently repaired author with the same id is no longer blocked', () 
   assert.equal(result.valid, true);
 });
 
-test('book deletion distinguishes local timer loss from remote timer risk', () => {
-  assert.deepEqual(bookDeletionPolicy(null), {
-    allowed: true,
-    confirmationWarning: null,
-  });
-  assert.deepEqual(bookDeletionPolicy({
+test('a book can be deleted only without a timer, local timers included', () => {
+  assert.deepEqual(bookDeletionPolicy(null), { allowed: true });
+  const v2 = (state: TimerV2['state']): TimerV2 => ({
+    version: 2,
+    timerId: 'timer',
+    operationId: 'operation',
+    connection: { provider: 'none', revision: 'revision' },
+    state,
     start: '2026-08-24T12:00:00.000Z',
-  }), {
-    allowed: true,
-    confirmationWarning:
-      'This book has a local timer running. Its elapsed time has not been saved and will be lost.',
+    claimedAt: 1,
+    remote: null,
+    queueId: null,
+    errorCode: null,
   });
-  assert.deepEqual(bookDeletionPolicy({
-    entryId: 42,
-    start: '2026-08-24T12:00:00.000Z',
-  }), {
-    allowed: false,
-    guidance:
-      'Stop this book\'s Toggl timer before deleting it, so the remote timer is not left running.',
-  });
-  assert.deepEqual(bookDeletionPolicy({
+  const guidance = (timer: Book['activeTimer']) => {
+    const policy = bookDeletionPolicy(timer);
+    assert.equal(policy.allowed, false);
+    return policy.allowed ? null : policy.guidance;
+  };
+  assert.equal(guidance(v2('local')),
+    'Stop this book\'s timer before deleting it, so its reading time is saved.');
+  assert.equal(guidance({ start: '2026-08-24T12:00:00.000Z' }), guidance(v2('local')));
+  assert.equal(guidance(v2('remote')),
+    'Stop this book\'s timer before deleting it, so the remote timer is not left running.');
+  assert.equal(guidance({ entryId: 42, start: '2026-08-24T12:00:00.000Z' }), guidance(v2('remote')));
+  assert.equal(guidance(v2('starting')),
+    'Wait for the timer start to finish. If it stalls, resolve the start before deleting this book.');
+  assert.equal(guidance({
     state: 'starting',
     operationId: 'operation',
     start: '2026-08-24T12:00:00.000Z',
     claimedAt: Timestamp.fromMillis(1),
-  }), {
-    allowed: false,
-    guidance:
-      'Wait for the Toggl timer start to finish. If it stalls, resolve the start before deleting this book.',
-  });
-  assert.deepEqual(bookDeletionPolicy({
-    state: 'outcome-unknown',
-    operationId: 'operation',
-    start: '2026-08-24T12:00:00.000Z',
-    claimedAt: Timestamp.fromMillis(1),
-    error: 'Check Toggl.',
-  }), {
-    allowed: false,
-    guidance:
-      'Check Toggl, stop or delete any timer created there, then clear the unresolved timer before deleting this book.',
-  });
+  }), guidance(v2('starting')));
+  assert.equal(guidance(v2('stopping')),
+    'This timer stop is queued. Reconnect and wait for it to finish before deleting the book.');
+  assert.equal(guidance(v2('outcome-unknown')),
+    'Check Toggl, stop or delete any timer created there, then clear the unresolved timer before deleting this book.');
 });

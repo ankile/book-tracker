@@ -4,6 +4,43 @@ import { basename, join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 
+// Vite's build manifest: every chunk with its static imports, so the code a
+// route loads before it can render is the static closure of its entries.
+interface ManifestChunk { file: string; imports?: string[]; dynamicImports?: string[]; isEntry?: boolean; name?: string; src?: string }
+const manifest: Record<string, ManifestChunk> = JSON.parse(
+  readFileSync('.svelte-kit/output/client/.vite/manifest.json', 'utf8')
+);
+const routeNodes = Object.fromEntries(
+  [...readFileSync('.svelte-kit/generated/client-optimized/app.js', 'utf8').matchAll(/"([^"]+)": \[(\d+)/g)]
+    .map(([, route, node]) => [route, `.svelte-kit/generated/client-optimized/nodes/${node}.js`])
+);
+
+function staticClosureKeys(keys: string[]): Set<string> {
+  const seen = new Set<string>();
+  const visit = (key: string) => {
+    const chunk = manifest[key];
+    assert.ok(chunk, `${key} is not in the build manifest`);
+    if (seen.has(key)) return;
+    seen.add(key);
+    for (const imported of chunk.imports ?? []) visit(imported);
+  };
+  keys.forEach(visit);
+  return seen;
+}
+
+function staticClosure(keys: string[]): string[] {
+  return [...staticClosureKeys(keys)].map((key) => join('public', manifest[key].file));
+}
+
+// A chunk's stable name: its source path, or for a merged chunk (keyed by
+// content hash) the name Rollup gave it.
+const label = (key: string) => manifest[key].src ?? `chunk:${manifest[key].name}`;
+
+const entryKeys = Object.keys(manifest).filter((key) => manifest[key].file.startsWith('_app/immutable/entry/'));
+const rootLayout = '.svelte-kit/generated/client-optimized/nodes/0.js';
+const gzipTotal = (files: string[]) => files.reduce((total, file) => total + gzipSync(readFileSync(file)).byteLength, 0);
+const contains = (files: string[], marker: string) => files.some((file) => readFileSync(file, 'utf8').includes(marker));
+
 const chunksDirectory = 'public/_app/immutable';
 const javascriptFiles = readdirSync(chunksDirectory, { recursive: true })
   .filter((file): file is string => typeof file === 'string' && file.endsWith('.js'))
@@ -89,18 +126,79 @@ test('the production JavaScript bundle stays within its transfer budget', () => 
   // plan stores, decoders, rank arithmetic, the catalog draft shared with
   // the add-book dialog, and the navigation entry. Measured 368.1 -> 387.4
   // KiB; the rest is headroom. No dependency was added.
-  // Total raised 390 -> 396 KiB for the iPhone shell bridge
-  // (docs/ios-live-activity.md): the timer mirror, registration and message
-  // decoders are 2.2 KiB compressed in chunks that load only inside the
-  // shell, and the Reading list's stop hook adds 0.4 KiB elsewhere. Master
-  // had reached 389.4 KiB (words per minute, time left in words); measured
-  // 389.4 -> 392.0 KiB, the rest is headroom. No dependency was added.
+  // Total raised 390 -> 400 KiB for the launch-path split (W4 perf audit):
+  // the root layout no longer imports Auth, App Check, Firestore or the
+  // add-book dialog, so Auth, Database and Functions code that used to share
+  // one 38.6 KiB chunk now ship as separate chunks (each compressed on its
+  // own), plus ~1.5 KiB of launch timing, update and recovery code. Measured
+  // 388.7 -> 396.4 KiB. This sum is not a download any visitor makes: the
+  // per-route budgets below bound what each kind of visitor actually loads.
+  // Total raised 400 -> 410 KiB for the red-team fixes to that audit: timer
+  // recovery (refused-start banner, stale-start rows, bounded receipt and
+  // warm-up waits), the admin gate moved into the layout component, the
+  // capped Firestore recovery and per-edition word-estimate stamps.
+  // Measured 396.4 -> 400.2 KiB. No dependency was added.
+  // The iPhone shell bridge (docs/ios-live-activity.md), merged from
+  // master, fits under it: its timer mirror, registration and message
+  // decoders load only inside the shell, and the Reading list's stop hook
+  // adds a little elsewhere. Measured 400.2 -> 402.0 KiB.
   assert.ok(
-    totalBytes <= 396 * 1024,
-    `Expected at most 396 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
+    totalBytes <= 410 * 1024,
+    `Expected at most 410 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
   );
   assert.ok(
     largestChunk.bytes <= 170 * 1024,
     `Largest compressed chunk is ${largestChunk.file} at ${(largestChunk.bytes / 1024).toFixed(1)} KiB`
   );
+});
+
+test('every route starts from a small shared entry that loads no Firebase service', () => {
+  const files = staticClosure([...entryKeys, rootLayout]);
+  const bytes = gzipTotal(files);
+  // The root layout used to import Auth, App Check, Firestore and the
+  // add-book dialog for every route: 274.3 KiB. Measured 38.8 KiB after the
+  // split; AppShell loads the signed-in app separately.
+  assert.ok(bytes <= 45 * 1024, `Shared entry is ${(bytes / 1024).toFixed(1)} KiB`);
+  for (const marker of ['identitytoolkit.googleapis.com', 'recaptcha', 'firestore.googleapis.com']) {
+    assert.ok(!contains(files, marker), `the shared entry loads ${marker}`);
+  }
+});
+
+test('an anonymous public profile visit loads neither Auth nor App Check', () => {
+  const profileNode = routeNodes['/profiles/[username]'];
+  assert.ok(profileNode, 'profile route node not found');
+  const files = staticClosure([...entryKeys, rootLayout, profileNode]);
+  for (const marker of ['identitytoolkit.googleapis.com', 'recaptcha', 'firestore.googleapis.com']) {
+    assert.ok(!contains(files, marker), `the public profile route loads ${marker}`);
+  }
+  // 294.7 KiB before the launch-path split, 239.9 KiB after it, and
+  // 65.2 KiB once the profile decoders moved to
+  // firebase/profileDecoders.ts, which imports nothing from Firestore.
+  const bytes = gzipTotal(files);
+  assert.ok(bytes <= 75 * 1024, `Public profile route is ${(bytes / 1024).toFixed(1)} KiB`);
+});
+
+test('the public profile route can reach only its known dynamic imports', () => {
+  // The static closure above bounds what loads before the page renders; a
+  // dynamic import run on every visit would load just the same but escape it.
+  // SvelteKit's router (app.js) holds one lazy import per route node plus
+  // the error template and loads only the matched route's. Beyond those the
+  // closure may reach exactly two, both conditional: the root layout's
+  // AppShell (signed-in routes only) and the profile page's Database owner
+  // fallback (an owner whose profile the renderer did not inline). A new
+  // entry here is code a profile visit can load: check it is conditional
+  // before adding it.
+  const appRouter = '.svelte-kit/generated/client-optimized/app.js';
+  const closure = staticClosureKeys([...entryKeys, rootLayout, routeNodes['/profiles/[username]']]);
+  const fromRouter = new Set<string>();
+  const fromApp = new Set<string>();
+  for (const key of closure) {
+    for (const imported of manifest[key].dynamicImports ?? []) {
+      (key === appRouter ? fromRouter : fromApp).add(label(imported));
+    }
+  }
+  for (const imported of fromRouter) {
+    assert.match(imported, /^\.svelte-kit\/generated\/(?:client-optimized\/nodes\/\d+|shared\/error-template)\.js$/);
+  }
+  assert.deepEqual([...fromApp].sort(), ['chunk:db', 'src/lib/components/AppShell.svelte']);
 });

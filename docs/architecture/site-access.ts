@@ -1,5 +1,4 @@
 import { writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 
 type AccessKind = 'owner' | 'public' | 'privileged';
 
@@ -276,4 +275,7 @@ const svg = `<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby=
 </svg>
 `;
 
-writeFileSync(fileURLToPath(new URL('site-access.svg', import.meta.url)), svg);
+// render.sh passes where to write it.
+const output = process.argv[2];
+if (output === undefined) throw new Error('Usage: node site-access.ts <output.svg>');
+writeFileSync(output, svg);

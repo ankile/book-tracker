@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { EXPIRY_SLACK_MS, MIN_PRIMED_MS, PRIME_ATTEMPTS, RENDERED_EDGE_TTL_MS } from '../release-check.ts';
 
 const readmeUrl = new URL('../README.md', import.meta.url);
 const migrationsUrl = new URL('../MIGRATIONS.md', import.meta.url);
@@ -8,7 +9,7 @@ const packageUrl = new URL('../package.json', import.meta.url);
 const functionsPackageUrl = new URL('../functions/package.json', import.meta.url);
 const firebaseRcUrl = new URL('../.firebaserc', import.meta.url);
 const functionsIndexUrl = new URL('../functions/src/index.ts', import.meta.url);
-const progressMigrationUrl = new URL('../migrate-reading-progress-sources.ts', import.meta.url);
+const progressMigrationUrl = new URL('../scripts/migrations/migrate-reading-progress-sources.ts', import.meta.url);
 const firestoreIndexesUrl = new URL('../firestore.indexes.json', import.meta.url);
 
 function section(source: string, start: string, end: string): string {
@@ -85,11 +86,104 @@ test('the README documents the current routine release without completed migrati
     'npm run validate',
     'artifact checks compare',
     'npm run release',
+    'npm run release:guard -- --firestore-indexes',
+    'npm run pages:check',
+    'npm run release:appcheck',
+    'npm run deploy:firestore',
+    'firebase-tools@15.24.0',
+    'npm run release:indexes',
     'npm run pages:deploy',
     'npm run deploy:backend',
-    'firebase-tools@15.24.0',
+    'npm run pages:activate',
     'npm run release:verify',
+    'None\n   of them asks a question',
+    'npm run release:guard',
   ]);
+  // The step list, the order table and the script table follow the
+  // release script, step for step.
+  const scripts = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
+  const steps = scripts.release.split(' && ').map((step) => step.replace(/^npm run /, ''));
+  assert.equal(steps.length, 9);
+  const stepList = section(deployment, '7. Release with `npm run release`', 'None\n   of them asks a question');
+  assertOrdered(stepList.replace(/\s+/g, ' '), steps.map((step) => `\`npm run ${step}\``));
+  const orderTable = section(deployment, 'The order follows what each side needs of the other', 'A release ships only what is committed');
+  assertOrdered(orderTable, steps.map((step) => `\`${step}\``));
+  const scriptRow = readme.split('\n').find((line) => line.startsWith('| `npm run release` |'));
+  assert.ok(scriptRow);
+  assertOrdered(scriptRow, steps.map((step) => `\`${step}\``));
+  // Each recovery command resumes at the step that stopped.
+  assert.ok(deployment.includes('npm run deploy:backend && npm run pages:activate && npm run release:verify'), 'the post-pages:deploy recovery command');
+  assert.match(deployment, /accepts that worker while the live edge still\s+serves the staged one/);
+  // A stop before the upload may need a fix commit; only the later
+  // recovery commands need the same commit.
+  const beforeUpload = section(deployment, 'If `npm run release` stops before `pages:deploy` uploads the site', 'If it stops after');
+  assert.match(beforeUpload, /commit the fix if it needs one[\s\S]*run `npm run release` again from the resulting\s+commit/);
+  assert.doesNotMatch(beforeUpload, /same commit/);
+  // Only the steps that deploy nothing come before "before anything is
+  // deployed", and the README says what can still stop a release later.
+  const order = section(deployment, 'The order follows what each side needs of the other', 'A release ships only what is committed');
+  const claims = order.split('\n').filter((line) => line.includes('before anything is deployed'));
+  assert.deepEqual(claims.map((line) => line.split(' | ')[0]), ['| `release:guard -- --firestore-indexes`', '| `pages:check`']);
+  assert.ok(steps.indexOf('pages:check') < steps.indexOf('release:appcheck'), 'pages:check runs before the first production write');
+  assert.match(order, /a later step can still stop a release once the\s+Firestore rules and indexes are live/);
+  assert.match(deployment, /`pages:check`, `pages:deploy` and\s+`pages:activate` use the operator's own wrangler login/);
+  assert.match(deployment, /waits until every entry it read\s+has expired, not only the short one, and primes again/);
+  assert.match(deployment, /first read\s+hits and whose second read misses \(the entry expired or was evicted, or\s+another edge location answered\) is a short priming too/);
+  assert.match(deployment, /refuses when\s+neither read of a path carries an `Age` header/);
+  // The waits the README promises are the ones the constants make: each
+  // waits out the edge's TTL plus the slack, and a refusal comes after
+  // every attempt but the last has waited.
+  const words = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen'];
+  const waitMinutes = Math.round((RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS) / 60_000);
+  const refusalMinutes = Math.round(((PRIME_ATTEMPTS - 1) * (RENDERED_EDGE_TTL_MS + EXPIRY_SLACK_MS)) / 60_000);
+  assert.match(
+    deployment,
+    new RegExp(`Each wait lasts up to about ${words[waitMinutes]} minutes \\(the edge's TTL plus\\s+a few seconds\\), so a refusal can take about ${words[refusalMinutes]}\\.`),
+  );
+  assert.match(deployment, new RegExp(`After ${words[PRIME_ATTEMPTS]} short primings\\s+it refuses`));
+  assert.equal(MIN_PRIMED_MS % 60_000, 0);
+  assert.match(deployment, new RegExp(`When they last less\\s+than ${words[MIN_PRIMED_MS / 60_000]} minutes more, \`pages:activate\` waits`));
+  // The wrangler login's remedy, since wrangler's own error asks for a
+  // token, with the wrangler every Pages step pins.
+  const loginScript = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts['pages:login'];
+  const wrangler = /wrangler@\S+/.exec(loginScript)?.[0];
+  assert.ok(wrangler !== undefined, loginScript);
+  assert.match(
+    deployment,
+    new RegExp(`log in instead with\\s+\`npm exec --package ${wrangler.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} -- wrangler login\``),
+    `the README's login remedy names ${wrangler}`,
+  );
+  // Activation's own login check, which the script pins below.
+  assert.match(readme, /\| `npm run pages:activate` \| Check the wrangler login \(`pages:login`\), so a lapsed one stops it before minutes of priming/);
+  assert.match(deployment, /refuses a working tree with\s+staged, unstaged or untracked changes/i);
+  assert.match(deployment, /carries the live release's bundle files into the upload/i);
+  // No purge and no Cloudflare API token: the edge reads through a
+  // per-release key, and a release stopped before activation is finished
+  // from the same commit.
+  assert.doesNotMatch(readme, /pages:purge|CLOUDFLARE_API_TOKEN|purge-edge/);
+  assert.match(deployment, /every renderer request carries\s+the worker's release key as a fixed query parameter/);
+  assert.match(deployment, /cached under that staged key only/);
+  assert.ok(deployment.includes('npm run pages:activate && npm run release:verify'), 'the activation recovery command');
+  // deploy:backend runs unattended; README says why --force is safe and needed.
+  assert.ok(deployment.includes('npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force'));
+  assert.match(deployment, /required to deploy event triggers that declare\s+`retry: true`, and to delete a function that was removed from source/);
+  // --force also deletes Firestore indexes and field overrides the file
+  // lacks; the README says so, and that the guard refuses first.
+  assert.match(deployment, /`--force` deletes more than functions/);
+  assert.match(deployment, /deletes every\s+Firestore composite index and every field override in the default database\s+that production has and `firestore\.indexes\.json` lacks/);
+  assert.match(deployment, /takes its TTL policy and its per-field index settings with it/);
+  assert.ok(deployment.includes('`npm run release:guard --\n--firestore-indexes`'), 'deploy:backend runs the index guard');
+  // The rendered-for echo is a proof only against a primed cache, within
+  // its TTL, and activation checks what is live first.
+  assert.match(deployment, /`pages:activate` does not trust `\.pages-dist\/` alone/);
+  assert.match(deployment, /no other release has shipped since/);
+  assert.match(deployment, /echo alone proves nothing on a cold cache/);
+  assert.match(deployment, /waits up to\s+a minute for the edge to serve the activated worker/);
+  assert.match(deployment, /fails if it reads the edge after they\s+expire/);
+  assert.doesNotMatch(deployment, /Run it on its own whenever the two sides may have\s+drifted/);
+  assert.match(deployment, /App Check token lifetime at 24 hours/);
+  assert.match(deployment, /ack\s+deadline is at least the trigger's 540-second timeout/);
+  assert.match(deployment, /reads those too\s+and refuses one that sets `THREEGGLE_LOCAL_MODE`/);
   assert.match(deployment, /site and the public profile renderer are coupled/i);
   assert.match(deployment, /release both together,\s+never one\s+by\s+itself/i);
   assert.match(deployment, /site-only release[\s\S]*blank/i);
@@ -97,7 +191,7 @@ test('the README documents the current routine release without completed migrati
   assert.match(deployment, /retired Firebase Hosting\s+site, which only redirects/i);
   assert.doesNotMatch(deployment, /migrate-timer-claims|migrate-reading-progress-sources/i);
   assert.doesNotMatch(deployment, /7-day|old-bundle overlap|let old in-flight invocations drain/i);
-  assert.doesNotMatch(deployment, /functions:config:export|--force/i);
+  assert.doesNotMatch(deployment, /functions:config:export/i);
 });
 
 test('local setup is emulator-first and refuses repository reinitialization', async () => {
@@ -171,16 +265,34 @@ test('migration docs mark one-time rollouts complete and prescribe idempotency',
   assert.match(migrations, /proposed waiting period was superseded[^\n]*completed in the same release window/i);
   assert.match(migrations, /strict-TypeScript[\s\S]*?rollouts are complete/i);
   assert.equal(
-    migrations.match(/node <migration>\.ts --prod --apply/g)?.length,
+    migrations.match(/node scripts\/migrations\/<migration>\.ts --prod --apply/g)?.length,
     2,
     'the production procedure must prove an idempotent second apply',
   );
   assertOrdered(migrations, [
-    'node <migration>.ts --prod',
+    'node scripts/migrations/<migration>.ts --prod',
     'node db-snapshot.ts --prod',
-    'node <migration>.ts --prod --apply',
+    'node scripts/migrations/<migration>.ts --prod --apply',
     'node db-audit.ts --prod',
   ]);
+});
+
+// The 66e0232 bundle's decodeTimerControls requires timerWriteVersion, and a
+// device keeps that bundle after the deploy until it navigates, so deleting
+// the field is gated on every device having loaded the new release.
+test('the timerWriteVersion retirement waits for every device, not the deploy', async () => {
+  const migrations = await readFile(migrationsUrl, 'utf8');
+  const row = migrations.split('\n').find((line) => line.startsWith('| `migrate-retire-timer-write-version.ts`'));
+  assert.ok(row);
+  assert.match(row, /only after every device has loaded the release/);
+  assert.match(row, /a deploy alone is not enough/);
+  const script = await readFile(new URL('../scripts/migrations/migrate-retire-timer-write-version.ts', import.meta.url), 'utf8');
+  const header = script.slice(0, script.indexOf('\nimport '));
+  assert.match(header, /Run it only after every device has loaded the release/);
+  assert.doesNotMatch(header, /any time/i);
+  const runbook = await readFile(new URL('../docs/time-tracking-release.md', import.meta.url), 'utf8');
+  assert.match(runbook, /only after every device has loaded the release that stopped reading it/);
+  assert.match(runbook, /never a set that drops it/);
 });
 
 test('README lists every package script', async () => {
@@ -231,4 +343,80 @@ test('the progress migration traverses phantom users and logs its transaction pa
   const appliedLog = migration.indexOf('appliedPatch.currentPageUpdateId', transaction);
   assert.notEqual(transaction, -1, 'apply mode must return the patch chosen inside the transaction');
   assert.ok(appliedLog > transaction, 'apply mode must log the transaction-applied patch');
+});
+
+// The new client needs the new rules and indexes, so they go first and the
+// site waits for the indexes; the renderer's shell needs the new bundle, so
+// the functions follow the site. The index guard and the Pages check (the
+// artifacts and the wrangler login) run before anything is deployed:
+// stopping after pages:deploy would leave the new client live against the
+// old rules.
+test('the release script guards, checks the Pages artifacts and login, sets App Check, deploys rules and indexes, waits, deploys both sides, activates the edge key, then verifies', async () => {
+  const scripts = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
+  assert.equal(
+    scripts.release,
+    'npm run release:guard -- --firestore-indexes && npm run pages:check && npm run release:appcheck && npm run deploy:firestore && ' +
+      'npm run release:indexes && npm run pages:deploy && npm run deploy:backend && npm run pages:activate && npm run release:verify',
+  );
+  assert.equal(
+    scripts['deploy:firestore'],
+    'npm run release:guard -- --firestore-indexes && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only firestore --force',
+  );
+  assert.equal(scripts['release:appcheck'], 'node release-appcheck.ts');
+  assert.equal(scripts['pages:deploy'], 'npm run release:guard && npm run pages:check && npm run pages:assemble && npm run pages:upload');
+  // The artifact check and a read that needs the operator's wrangler login
+  // to reach the Pages account, before anything is deployed. A bare
+  // `wrangler whoami` exits 0 when logged out, so it would not stop anything.
+  // Its stdin is closed: wrangler is interactive only when stdin is a TTY,
+  // and an interactive wrangler without a login opens its browser login and
+  // waits instead of failing.
+  assert.equal(
+    scripts['pages:login'],
+    'CLOUDFLARE_ACCOUNT_ID=a4fbfab9b7c5684af44072de53f22b88 npm exec --yes --package wrangler@4.127.1 -- wrangler pages project list < /dev/null',
+  );
+  assert.equal(scripts['pages:check'], 'npm run test:artifacts && npm run pages:login');
+  // Activation, often rerun on its own, checks the login before it primes
+  // for minutes, so a lapsed one cannot stop it at the upload with the
+  // priming deadline running.
+  assert.equal(
+    scripts['pages:activate'],
+    'npm run release:guard && npm run pages:login && node cloudflare/activate.ts && npm run pages:upload',
+  );
+  // One wrangler version and one account for every Pages step.
+  const wranglers = Object.values(scripts).flatMap((script) => [...script.matchAll(/wrangler@[^\s]+/g)].map((match) => match[0]));
+  assert.deepEqual([...new Set(wranglers)], ['wrangler@4.127.1']);
+  const accounts = Object.values(scripts).flatMap((script) => [...script.matchAll(/CLOUDFLARE_ACCOUNT_ID=(\S+)/g)].map((match) => match[1]));
+  assert.equal(accounts.length, 2);
+  assert.equal(new Set(accounts).size, 1);
+  // Activation re-uploads the directory pages:deploy assembled; it never reassembles.
+  assert.match(scripts['pages:upload'], /^cd \.pages-dist && .*wrangler@4\.127\.1 -- wrangler pages deploy \. /);
+  // `firebase deploy` asks before deploying retry-enabled event triggers
+  // and before deleting a function removed from source; --force answers so
+  // an unattended release cannot stop at a prompt.
+  // --force also deletes the Firestore indexes and field overrides that
+  // firestore.indexes.json lacks, so the guard first refuses while
+  // production has any (release-check.ts, firestoreIndexDeletions).
+  assert.equal(
+    scripts['deploy:backend'],
+    'npm run release:guard -- --firestore-indexes && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --force',
+  );
+  // The functions-only deploy answers the same prompts the same way.
+  const functionsScripts = (JSON.parse(await readFile(functionsPackageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts;
+  // Like deploy:backend, it ships the working tree, so it refuses anything
+  // but the committed tree first.
+  assert.equal(functionsScripts.deploy, 'npm --prefix .. run release:guard && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only functions --force');
+  assert.equal(scripts['pages:purge'], undefined);
+  // Each deploy refuses an uncommitted tree before it builds or uploads anything.
+  assert.match(scripts['pages:deploy'], /^npm run release:guard && /);
+  assert.match(scripts['deploy:backend'], /^npm run release:guard -- --firestore-indexes && /);
+  assert.doesNotMatch(scripts['pages:deploy'], /--commit-dirty/);
+  assert.equal(scripts['release:guard'], 'node release-guard.ts');
+});
+
+test('one-off migrations live under scripts/migrations, not the repository root', async () => {
+  const {readdir} = await import('node:fs/promises');
+  const root = await readdir(new URL('../', import.meta.url));
+  const stragglers = root.filter((name) =>
+    /^migrate-.*\.ts$/.test(name) && name !== 'migrate-lib.ts' || /-backfill\.ts$/.test(name));
+  assert.deepEqual(stragglers, []);
 });

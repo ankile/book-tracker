@@ -48,7 +48,7 @@ export interface BookWriter {
 }
 
 export type BookDeletionPolicy =
-  | { allowed: true; confirmationWarning: string | null }
+  | { allowed: true }
   | { allowed: false; guidance: string };
 
 export function fillMissingText(currentText: string, lookupText: string): string {
@@ -67,44 +67,27 @@ export function fillMissingPageCount(
   return lookupPageCounts.find((pageCount) => pageCount !== undefined) ?? currentPageCount;
 }
 
+// The rules refuse deleting a book while it has any timer, so every timer
+// must be stopped or resolved first; the guidance says how for each state.
 export function bookDeletionPolicy(activeTimer: Book['activeTimer']): BookDeletionPolicy {
-  if (activeTimer === null) {
-    return { allowed: true, confirmationWarning: null };
-  }
-  if (!('state' in activeTimer)) {
-    if (activeTimer.entryId === undefined) {
-      return {
-        allowed: true,
-        confirmationWarning:
-          'This book has a local timer running. Its elapsed time has not been saved and will be lost.',
-      };
-    }
-    return {
-      allowed: false,
-      guidance:
-        'Stop this book\'s Toggl timer before deleting it, so the remote timer is not left running.',
-    };
-  }
-  if (activeTimer.state === 'starting') {
-    return {
-      allowed: false,
-      guidance:
-        'Wait for the Toggl timer start to finish. If it stalls, resolve the start before deleting this book.',
-    };
-  }
-  if (activeTimer.state === 'stopping') {
-    return {
-      allowed: false,
-      guidance:
-        'This Toggl stop is queued. Reconnect and wait for it to finish before deleting the book.',
-    };
-  }
-  return {
-    allowed: false,
-    guidance:
-      'Check Toggl, stop or delete any timer created there, then clear the unresolved timer before deleting this book.',
-  };
+  if (activeTimer === null) return { allowed: true };
+  const state = 'state' in activeTimer
+    ? activeTimer.state
+    : activeTimer.entryId === undefined ? 'local' : 'remote';
+  return { allowed: false, guidance: DELETION_GUIDANCE[state] };
 }
+
+const DELETION_GUIDANCE = {
+  local: 'Stop this book\'s timer before deleting it, so its reading time is saved.',
+  remote:
+    'Stop this book\'s timer before deleting it, so the remote timer is not left running.',
+  starting:
+    'Wait for the timer start to finish. If it stalls, resolve the start before deleting this book.',
+  stopping:
+    'This timer stop is queued. Reconnect and wait for it to finish before deleting the book.',
+  'outcome-unknown':
+    'Check Toggl, stop or delete any timer created there, then clear the unresolved timer before deleting this book.',
+} as const;
 
 // Mirrors the rules cap on `isbn` (validBookShape); the modal closes
 // optimistically, so a rules denial here would discard the whole edit

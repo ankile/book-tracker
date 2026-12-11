@@ -15,6 +15,9 @@ import { app } from './index.ts';
 import { browser } from '$app/environment';
 import { clearErrors } from '../stores/errors.ts';
 import { refreshVerification, sendVerificationEmail, syncVerifiedClaim } from './emailVerification.ts';
+import { markLaunch } from '../launch-timing.ts';
+import { hasPersistedUser } from './persistedSession.ts';
+import { emulatorPorts } from './emulatorPorts.ts';
 
 // Pin the browser to the existing localStorage backend at initialization. Do
 // not call setPersistence during module startup: that operation temporarily
@@ -30,7 +33,16 @@ export const auth = browser
 
 // Migration-rehearsal hook, paired with the one in db.ts.
 if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
-  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+  connectAuthEmulator(auth, `http://127.0.0.1:${emulatorPorts(import.meta.env).auth}`, { disableWarnings: true });
+}
+
+// True when this device holds a signed-in session that Auth is restoring.
+// Restoring it waits on the network (Auth re-reads the account, refreshing an
+// expired ID token and App Check token first), so the app shell is drawn
+// from this alone; nothing acts on the user until onAuthStateChanged says who
+// it is, and a session Auth then rejects falls back to sign-in.
+export function hasPersistedSession(): boolean {
+  return hasPersistedUser(app, localStorage);
 }
 
 interface UserStore extends Readable<User | null | undefined> {
@@ -48,6 +60,7 @@ function createUserStore(): UserStore {
 
   if (browser) {
     onAuthStateChanged(auth, (u) => {
+      markLaunch('auth-first', { signedIn: u !== null });
       clearErrors();
       current = u;
       set(u);

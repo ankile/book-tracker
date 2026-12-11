@@ -1,6 +1,4 @@
-import { consumeQuota } from "./quota";
 import { phaseTimer } from "./phaseTiming";
-import { logAppCheckPresence } from "./appCheck";
 import * as functions from "firebase-functions/v1";
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import {
@@ -18,8 +16,14 @@ import {
   connectionQuota,
   inspectThreeggle,
   timerCredential,
+  warmCredentialStore,
 } from "./timeTrackingConnections";
-import { acceptAndDeliver, processTimerQueue } from "./timeTrackingQueue";
+import {
+  acceptAndDeliver,
+  leaseReleased,
+  processTimerQueue,
+} from "./timeTrackingQueue";
+import type { RequestClock } from "./timeTrackingQueue";
 import {
   acknowledgeTimerFailure,
   acknowledgeRecoveredReading,
@@ -32,6 +36,10 @@ import { decodeConnection, decodeTimerIntent } from "./shared/timeTracking";
 import { isOperationId, wireRecord } from "./shared/time-tracking-api";
 import { getFirestore } from "firebase-admin/firestore";
 
+// Every callable here sits behind a reader's tap. gen1 ties CPU to memory:
+// 256 MB runs at 400 MHz, 1 GB at 1.4 GHz, which shortens the ~2 s cold
+// boot (mostly loading firebase-admin) and every request's CPU work. At one
+// reader's volume this stays inside the free tier.
 const callable = functions
   .region("europe-west1")
   .runWith({
@@ -39,6 +47,7 @@ const callable = functions
     maxInstances: CALLABLE_MAX_INSTANCES,
     enforceAppCheck: true,
     timeoutSeconds: 120,
+    memory: "1GB",
   });
 function input(value: unknown): Record<string, unknown> {
   if (!wireRecord(value))
@@ -56,6 +65,62 @@ function text(value: unknown, max = 500): string {
     );
   return value;
 }
+// The clock evidence a call carries, as the server can trust it. A client
+// sends the device time it sent the call at (sentAt), its own estimate of
+// server clock minus device clock (clockOffset, from round trips: see
+// src/lib/firebase/timerClock.ts) and its install id. Clients from before
+// sentAt send none and are taken at their word, as before.
+//
+// Why the estimate is bounded by sentAt: with the device clock θ behind the
+// server's (θ = server − device) and the call taking L ≥ 0 to arrive,
+// receivedAt − sentAt = θ + L. So this call proves θ ≤ receivedAt − sentAt,
+// and nothing about a lower bound: the latency is unknown. A slow call
+// (a cold boot, a 20 s mobile network) inflates receivedAt − sentAt by its
+// latency, and taking that as the offset would read latency as skew and
+// move the tap to the call's arrival. The client's estimate comes from
+// round trips with their latency removed (NTP's midpoint), so it is used,
+// but never past the bound this call proves: a device cannot be further
+// behind than receivedAt − sentAt. A stale estimate that claims more (the
+// device clock moved since it was measured) falls back to that bound,
+// which is then the best evidence there is. Without an estimate (no round
+// trip finished yet on this device) the bound itself is used: it errs by
+// this call's latency, within CLOCK_TOLERANCE_MS for an ordinary call.
+function requestClock(data: unknown, receivedAt: number): RequestClock {
+  const invalid = () =>
+    new functions.https.HttpsError("invalid-argument", "Invalid clock.");
+  if (!wireRecord(data)) return { offset: null, installId: null };
+  if (data.installId !== undefined && !isOperationId(data.installId))
+    throw invalid();
+  const installId = data.installId === undefined ? null : data.installId;
+  if (data.sentAt === undefined) {
+    if (data.clockOffset !== undefined) throw invalid();
+    return { offset: null, installId };
+  }
+  const sentAt = data.sentAt;
+  if (
+    typeof sentAt !== "number" ||
+    !Number.isSafeInteger(sentAt) ||
+    sentAt <= 0
+  )
+    throw invalid();
+  const bound = receivedAt - sentAt;
+  if (data.clockOffset === undefined) return { offset: bound, installId };
+  const estimate = data.clockOffset;
+  if (typeof estimate !== "number" || !Number.isSafeInteger(estimate))
+    throw invalid();
+  // A request may carry -0 (JSON.parse keeps it). `+ 0` makes it 0: the
+  // Admin SDK stores -0 as a double, and a device that stops this timer
+  // copies the start's offset into an acknowledgement the rules type as int.
+  return { offset: Math.min(estimate, bound) + 0, installId };
+}
+// The server's side of a round trip: when the call arrived and when it is
+// answered, so the client can take the server's processing time out of its
+// measured round trip (timerClock.ts).
+function clockReply(receivedAt: number): {
+  clock: { receivedAt: number; repliedAt: number };
+} {
+  return { clock: { receivedAt, repliedAt: Date.now() } };
+}
 function operation(value: unknown): string {
   if (!isOperationId(value))
     throw new functions.https.HttpsError(
@@ -65,25 +130,28 @@ function operation(value: unknown): string {
   return value;
 }
 // A reader-visible timer list starts the start/stop callables before the
-// tap, so the ~2 s instance boot and the first Firestore channel setup are
-// already paid. It reads only the caller's own user document.
+// tap, so the ~2 s instance boot and the first channel setup of both
+// Firestore databases (default and secrets) are already paid. It reads
+// only the caller's own user document and credential parent.
 async function warmUp(
   data: unknown,
   context: functions.https.CallableContext,
 ): Promise<{ warm: true } | null> {
   if (!wireRecord(data) || data.warmup !== true) return null;
-  await getFirestore().doc(`users/${requireVerifiedUid(context)}`).get();
+  const uid = requireVerifiedUid(context);
+  await Promise.all([
+    getFirestore().doc(`users/${uid}`).get(),
+    warmCredentialStore(uid),
+  ]);
   return { warm: true };
 }
 exports.inspect = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.inspect", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   await connectionQuota(uid);
   return inspectThreeggle(text(d.token, 4096));
 });
 exports.connect = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.connect", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (
@@ -114,7 +182,6 @@ exports.connect = callable.https.onCall(async (data: unknown, context) => {
   return { connection };
 });
 exports.context = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.context", context);
   const warm = await warmUp(data, context);
   if (warm) return warm;
   const timing = phaseTimer("timetracking.context_timing");
@@ -128,21 +195,8 @@ exports.context = callable.https.onCall(async (data: unknown, context) => {
       "Threeggle is not connected.",
     );
   timing.mark("live");
-  const [quota, token] = await Promise.all([
-    consumeQuota(
-      getFirestore(),
-      `users/${uid}/functionQuotas/timeTrackingContext`,
-      60,
-      3600000,
-    ),
-    timerCredential(uid, connection),
-  ]);
-  if (!quota.granted)
-    throw new functions.https.HttpsError(
-      "resource-exhausted",
-      "Too many timer context requests. Try again later.",
-    );
-  timing.mark("quota");
+  const token = await timerCredential(uid, connection);
+  timing.mark("credential");
   if (!token)
     throw new functions.https.HttpsError(
       "failed-precondition",
@@ -164,10 +218,14 @@ exports.context = callable.https.onCall(async (data: unknown, context) => {
   timing.log({});
   return inspected;
 });
+// Both answers carry the server's clock (clockReply), from which the client
+// measures its offset for later calls and for timer stops it can only write
+// as an offline batch, which the server cannot time itself.
 exports.accept = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.accept", context);
+  const receivedAt = Date.now();
+  const clock = requestClock(data, receivedAt);
   const warm = await warmUp(data, context);
-  if (warm) return warm;
+  if (warm) return { ...warm, ...clockReply(receivedAt) };
   const uid = requireVerifiedUid(context),
     d = input(data),
     intent = decodeTimerIntent(d.intent);
@@ -179,14 +237,14 @@ exports.accept = callable.https.onCall(async (data: unknown, context) => {
       version: text(running.version, 256),
     };
   }
-  const timing = phaseTimer("timetracking.accept_timing");
-  await acceptAndDeliver(uid, intent, expectedRunning);
-  timing.mark("deliver");
-  timing.log({ operationId: intent.operationId, action: intent.action });
-  return { accepted: true, operationId: intent.operationId };
+  await acceptAndDeliver(uid, intent, expectedRunning, clock);
+  return {
+    accepted: true,
+    operationId: intent.operationId,
+    ...clockReply(receivedAt),
+  };
 });
 exports.retry = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.retry", context);
   const uid = requireVerifiedUid(context),
     id = operation(input(data).operationId);
   await retryTimerOperation(uid, id);
@@ -194,7 +252,6 @@ exports.retry = callable.https.onCall(async (data: unknown, context) => {
   return { accepted: true };
 });
 exports.replace = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.replace", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (d.reviewed !== true)
@@ -213,7 +270,6 @@ exports.replace = callable.https.onCall(async (data: unknown, context) => {
   return { accepted: true };
 });
 exports.clear = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.clear", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (d.remoteChecked !== true)
@@ -226,7 +282,6 @@ exports.clear = callable.https.onCall(async (data: unknown, context) => {
 });
 exports.acknowledgelegacy = callable.https.onCall(
   async (data: unknown, context) => {
-    logAppCheckPresence("timetracking.acknowledgelegacy", context);
     const uid = requireVerifiedUid(context),
       d = input(data);
     if (d.remoteChecked !== true)
@@ -244,11 +299,22 @@ exports.acknowledgelegacy = callable.https.onCall(
     return { accepted: true };
   },
 );
+// timeoutSeconds covers waiting out a full 180 s lease and then one
+// delivery, including Toggl's 429 backoff on this queue path.
+// Invariant: 540 s lets a worker here outlive its own 180 s lease, so
+// another worker can reclaim the row and send the same request while this
+// one is still mid-request. That is safe only because every request on the
+// reclaimable path is idempotent (Threeggle writes carry requestId, Toggl
+// stops target one entry by id, and an ambiguous Toggl POST is marked
+// outcome-unknown before it is sent, so it is never reclaimed), and the
+// record transaction is fenced on claimedAt/attempts, so the late worker's
+// outcome is dropped. Never add a non-idempotent request to a reclaimable
+// row; give it an outcome-unknown marker first, as the POST has.
 exports.syncqueue = onDocumentWritten(
   {
     document: "users/{uid}/timeTrackingQueue/{operationId}",
     region: "europe-west1",
-    timeoutSeconds: 120,
+    timeoutSeconds: 540,
     maxInstances: 5,
     concurrency: 1,
     serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
@@ -272,9 +338,13 @@ exports.syncqueue = onDocumentWritten(
       claimedAt > Date.now() - 180000
     ) {
       // An accepted operation is claimed by its callable in the creating
-      // transaction. A plain read, not a claim transaction, checks whether
-      // that worker finished, so this delivery never contends with it.
-      const leased = await ref.get();
+      // transaction, and a queue worker's own claim write lands here too.
+      // Watch the row, without a claim transaction, until that worker
+      // finishes (usually about a second) or its lease runs out. A worker
+      // that died leaves an expired lease, which processTimerQueue below
+      // reclaims; if this delivery dies while waiting, Eventarc redelivers
+      // it. So the row is never acknowledged while still open.
+      const leased = await leaseReleased(ref, claimedAt);
       if (
         !leased.exists ||
         leased.get("resolution") ||
@@ -282,8 +352,6 @@ exports.syncqueue = onDocumentWritten(
         !["pending", "processing"].includes(leased.get("status"))
       )
         return;
-      if (leased.get("status") === "processing")
-        throw new Error("Timer operation is leased by an active worker.");
     }
     await requireLiveUser(event.params.uid);
     await processTimerQueue(event.params.uid, event.params.operationId);
@@ -304,7 +372,6 @@ exports.syncqueue = onDocumentWritten(
 );
 
 exports.acknowledge = callable.https.onCall(async (data: unknown, context) => {
-  logAppCheckPresence("timetracking.acknowledge", context);
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (d.readingChecked === true) {
@@ -321,25 +388,15 @@ exports.acknowledge = callable.https.onCall(async (data: unknown, context) => {
 });
 
 exports.sweep = callable.https.onCall(async (_data: unknown, context) => {
-  logAppCheckPresence("timetracking.sweep", context);
   const uid = requireVerifiedUid(context);
-  await requireLiveUser(uid);
-  if (
-    !(
-      await consumeQuota(
-        getFirestore(),
-        `users/${uid}/functionQuotas/timeTrackingSweep`,
-        30,
-        3600000,
-      )
-    ).granted
-  )
-    return { processed: 0 };
-  const rows = await getFirestore()
-    .collection(`users/${uid}/timeTrackingQueue`)
-    .where("status", "in", ["pending", "processing"])
-    .limit(60)
-    .get();
+  const [, rows] = await Promise.all([
+    requireLiveUser(uid),
+    getFirestore()
+      .collection(`users/${uid}/timeTrackingQueue`)
+      .where("status", "in", ["pending", "processing"])
+      .limit(60)
+      .get(),
+  ]);
   let processed = 0;
   for (const row of rows.docs) {
     const retryAt: unknown = row.get("retryAt"),

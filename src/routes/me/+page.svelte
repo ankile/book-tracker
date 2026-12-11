@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { user, signOut } from '$lib/firebase/auth.ts';
   import { ADMIN_UID } from '$lib/admin-uid.ts';
   import { page } from '$app/state';
@@ -12,7 +13,7 @@
   import ProfileLinks from '$lib/components/ProfileLinks.svelte';
   import StatCard from '$lib/components/StatCard.svelte';
   import StatGrid from '$lib/components/StatGrid.svelte';
-  import { Database, type BookSharingSettings } from '$lib/firebase/db.ts';
+  import { Database, type BookSharingSettings, type ListenerState } from '$lib/firebase/db.ts';
   import TimeTrackingSettings from '$lib/components/TimeTrackingSettings.svelte';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
@@ -26,6 +27,8 @@
     computeBooksByYear,
     aggregateSessionsByDay,
     buildProfilePayload,
+    profileEditPayload,
+    profileInputsConfirmed,
     profilePayloadEqual,
     USERNAME_PATTERN,
   } from '$lib/utils/stats.ts';
@@ -39,6 +42,9 @@
   import { wordEstimatesFor } from '$lib/firebase/wordEstimates.svelte.ts';
   import { LINK_TYPES, MAX_PROFILE_LINKS } from '$lib/utils/links.ts';
   import { acceptReportedWrite } from '$lib/utils/offlineWrite.ts';
+  import {
+    changedNames, defaultProfileSlug, followServerProfile, profileFormOf, profileNameInput, profileSlugInput, settleSavedField, type ProfileEdits, type ProfileForm,
+  } from '$lib/firebase/profileWrites.ts';
   import { FirebaseError } from 'firebase/app';
   import type { Author } from '$lib/interfaces/author.ts';
   import type { Book } from '$lib/interfaces/book.ts';
@@ -47,6 +53,7 @@
     ProfileDiscovery,
     ProfileLink,
     ProfileLinkType,
+    ProfilePayload,
     ProfileRecords,
   } from '$lib/interfaces/profile.ts';
   import type { BookUpdate } from '$lib/interfaces/reading.ts';
@@ -131,9 +138,11 @@
   // over ~3.5k session docs.
   const timelines = $derived(buildBookTimelines(allSessions ?? []));
   const months = $derived(monthlyAggregates(allSessions ?? []));
+  // Computed once here: the records tiles and the published profile both
+  // read them.
+  const momentum = $derived(computeMomentum(allSessions ?? [], new Date()));
+  const superlatives = $derived(computeSuperlatives(allSessions ?? [], analyticsBooks, timelines));
   const profileRecords = $derived.by((): ProfileRecords | null => {
-    const momentum = computeMomentum(allSessions ?? [], new Date());
-    const superlatives = computeSuperlatives(allSessions ?? [], analyticsBooks, timelines);
     if (!superlatives) return null;
     return {
       momentum,
@@ -207,18 +216,18 @@
   let bookSharing = $state<BookSharingSettings | null | undefined>(undefined);
   let bookSharingSeeded = false;
   $effect(() => {
-    const userId = $user?.uid;
-    if (!userId) {
+    const uid = userId;
+    if (!uid) {
       bookSharing = undefined;
       return;
     }
-    const sharingStore = Database.getBookSharingSettings(userId);
+    const sharingStore = Database.getBookSharingSettings(uid);
     return sharingStore.subscribe((data) => {
       bookSharing = data;
       if (data === null && !bookSharingSeeded) {
         bookSharingSeeded = true;
         void Database.setBookSharing({
-          userId, enabled: true, timeZone: browserTimeZone(), existing: false,
+          userId: uid, enabled: true, timeZone: browserTimeZone(), existing: false,
         }).catch((error: unknown) => { profileError = errorMessage(error); });
       }
     });
@@ -256,14 +265,39 @@
   let profileFamilyName = $state('');
   let profileSlug = $state('');
   let profileFormSeeded = $state(false);
+  // The last profile snapshot the form saw, as an untouched form shows it
+  // (profileFormOf). A later snapshot moves each field the user has not
+  // edited (followServerProfile), so the form shows what the server has:
+  // another device's new names or slug, or the profile itself when the
+  // form was seeded from a cached "no profile". A save then writes the
+  // names that differ from the latest snapshot and renames only when the
+  // slug differs from it (saveProfile), so it cannot write back a name or
+  // slug another device changed, and a name the user typed back is written.
+  let profileServerForm: ProfileForm = { givenName: '', familyName: '', slug: '' };
   $effect(() => {
-    if (!profileFormSeeded && myProfile !== undefined && $user) {
-      profileGivenName = myProfile?.givenName ?? '';
-      profileFamilyName = myProfile?.familyName ?? '';
-      profileSlug = myProfile?.username
-        ?? username.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 30);
-      profileFormSeeded = true;
-    }
+    const profile = myProfile;
+    if (profile === undefined || !$user) return;
+    untrack(() => {
+      if (!profileFormSeeded) {
+        const seeded = profileFormOf(profile, defaultProfileSlug(username));
+        profileGivenName = seeded.givenName;
+        profileFamilyName = seeded.familyName;
+        profileSlug = seeded.slug;
+        profileServerForm = seeded;
+        profileFormSeeded = true;
+        return;
+      }
+      const next = followServerProfile(
+        { givenName: profileGivenName, familyName: profileFamilyName, slug: profileSlug },
+        profileServerForm,
+        profile,
+        defaultProfileSlug(username),
+      );
+      profileGivenName = next.form.givenName;
+      profileFamilyName = next.form.familyName;
+      profileSlug = next.form.slug;
+      profileServerForm = next.previous;
+    });
   });
 
   let profileError = $state('');
@@ -282,17 +316,31 @@
     ) {
       throw new Error('Profile saving requires an authenticated user and loaded library data.');
     }
-    const chosenSlug = profileSlug.trim().toLowerCase();
-    const chosenGiven = profileGivenName.trim().replace(/\s+/g, ' ').slice(0, 50);
-    const chosenFamily = profileFamilyName.trim().replace(/\s+/g, ' ').slice(0, 50);
+    const typedSlug = profileSlug, typedGiven = profileGivenName, typedFamily = profileFamilyName;
+    const chosenSlug = profileSlugInput(typedSlug);
+    const chosenGiven = profileNameInput(typedGiven);
+    const chosenFamily = profileNameInput(typedFamily);
     if (!USERNAME_PATTERN.test(chosenSlug)) {
       profileError = 'Profile slug: 3–30 characters, lowercase letters, numbers, and dashes.';
+      return;
+    }
+    // "No profile" from a cache that may be behind is no proof there is
+    // none: a create under a slug this account already holds (made on
+    // another device) reads to the rules as an update of our own doc, and
+    // would replace it, links, visibility and stats included.
+    if (!myProfile && !profileInputsConfirmed([profileState])) {
+      profileError = profileState === 'failed'
+        ? 'Your profile could not be loaded. Reload the page and try again.'
+        : 'Still checking with the server whether you already have a profile. Try again in a moment.';
       return;
     }
     savingProfile = true;
     profileError = '';
     profileSaved = false;
     const names = { givenName: chosenGiven, familyName: chosenFamily };
+    const editedNames = myProfile
+      ? changedNames({ givenName: myProfile.givenName, familyName: myProfile.familyName }, names)
+      : {};
     try {
       if (!myProfile) {
         // Born private: the page is only ever opened to the world by the
@@ -303,21 +351,19 @@
         });
       } else if (chosenSlug === myProfile.username) {
         await Database.updateProfile({
-          userId: currentUser.uid, username: chosenSlug, ...names,
-          links: myProfile.links ?? [], isPublic: myProfile.public,
-          ...buildProfilePayload(books, sessionDays, profileRecords),
+          userId: currentUser.uid, username: chosenSlug, edits: editedNames,
+          payload: editPayload(books),
         });
       } else {
         await Database.renameProfile({
           userId: currentUser.uid, oldUsername: myProfile.username, newUsername: chosenSlug,
-          ...names, links: myProfile.links ?? [], isPublic: myProfile.public,
-          isDiscoverable: profileDiscoverable,
-          ...buildProfilePayload(books, sessionDays, profileRecords),
+          edits: editedNames,
+          payload: editPayload(books),
         });
       }
-      profileGivenName = chosenGiven;
-      profileFamilyName = chosenFamily;
-      profileSlug = chosenSlug;
+      profileGivenName = settleSavedField(profileGivenName, typedGiven, chosenGiven);
+      profileFamilyName = settleSavedField(profileFamilyName, typedFamily, chosenFamily);
+      profileSlug = settleSavedField(profileSlug, typedSlug, chosenSlug);
       profileSaved = true;
       setTimeout(() => (profileSaved = false), 2000);
     } catch (error) {
@@ -356,16 +402,18 @@
     }
   }
 
-  // Full-doc rewrite from the current profile plus fresh stats; overrides
-  // carry the one field an immediate-write control (visibility checkbox,
-  // handle add/remove) is changing.
-  interface ProfileOverrides {
-    isPublic?: boolean;
-    links?: ProfileLink[];
-    removeDiscovery?: boolean;
+  // The stats an explicit edit of an existing profile writes: fresh from
+  // server-confirmed inputs, else none, leaving the server's stats alone
+  // (profileEditPayload).
+  function editPayload(books: typeof analyticsBooks): ProfilePayload | null {
+    return profileEditPayload(syncInputsConfirmed, () => buildProfilePayload(books, sessionDays, profileRecords));
   }
 
-  function persistProfile(overrides: ProfileOverrides = {}) {
+  // An update of the current profile writing only what an immediate-write
+  // control (visibility checkbox, handle removal) changes, plus its stats
+  // when the inputs are confirmed (editPayload); with no edits, the stats
+  // sync alone.
+  function persistProfile(edits: ProfileEdits = {}, removeDiscovery = false) {
     const currentUser = $user;
     const books = analyticsBooks;
     if (
@@ -377,21 +425,19 @@
     return Database.updateProfile({
       userId: currentUser.uid,
       username: myProfile.username,
-      givenName: myProfile.givenName ?? '',
-      familyName: myProfile.familyName ?? '',
-      links: myProfile.links ?? [],
-      isPublic: myProfile.public,
-      ...buildProfilePayload(books, sessionDays, profileRecords),
-      ...overrides,
+      edits,
+      removeDiscovery,
+      payload: editPayload(books),
     });
   }
 
   async function persistProfileWithFeedback(
-    overrides: ProfileOverrides = {},
+    edits: ProfileEdits = {},
+    removeDiscovery = false,
   ): Promise<boolean> {
     profileError = '';
     try {
-      await persistProfile(overrides);
+      await persistProfile(edits, removeDiscovery);
       return true;
     } catch (error) {
       profileError = errorMessage(error);
@@ -400,10 +446,7 @@
   }
 
   async function setProfileVisibility(input: HTMLInputElement) {
-    const saved = await persistProfileWithFeedback({
-      isPublic: input.checked,
-      removeDiscovery: !input.checked,
-    });
+    const saved = await persistProfileWithFeedback({ isPublic: input.checked }, !input.checked);
     if (!saved) input.checked = myProfile?.public ?? false;
   }
 
@@ -510,7 +553,7 @@
 
   async function removeLink(index: number) {
     if (!myProfile) throw new Error('A loaded profile is required to remove a link.');
-    await persistProfileWithFeedback({ links: myProfile.links.filter((_, i) => i !== index) });
+    await persistProfileWithFeedback({ removeLink: myProfile.links[index] });
   }
 
   async function copyProfileLink() {
@@ -527,12 +570,42 @@
     return error instanceof Error ? error.message : String(error);
   }
 
-  // Keep the published doc in step with live stats: whenever this page
-  // recomputes and the public copy differs, overwrite it. The equality
-  // check excludes updatedAt, so the listener echo of our own write reads
-  // as clean and the effect settles instead of looping.
+  // Snapshot state of every listener the published doc is built from: the
+  // books, the sessions and the author catalog feed the stats, and the
+  // profile itself supplies names, links and visibility.
+  let booksState = $state<ListenerState>(undefined);
+  let sessionsState = $state<ListenerState>(undefined);
+  let authorsState = $state<ListenerState>(undefined);
+  let profileState = $state<ListenerState>(undefined);
   $effect(() => {
-    if (!$user || !myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined) return;
+    if (!userId) return;
+    return Database.getAllBooksState(userId).subscribe((state) => (booksState = state));
+  });
+  $effect(() => {
+    if (!userId) return;
+    return Database.getReadingHistoryState(userId).subscribe((state) => (sessionsState = state));
+  });
+  $effect(() => {
+    if (!userId) return;
+    return Database.getAuthorsState().subscribe((state) => (authorsState = state));
+  });
+  $effect(() => {
+    if (!userId) return;
+    return Database.getMyProfileState(userId).subscribe((state) => (profileState = state));
+  });
+  const syncInputsConfirmed = $derived(
+    profileInputsConfirmed([booksState, sessionsState, authorsState, profileState]),
+  );
+
+  // Keep the published doc in step with live stats: whenever this page
+  // recomputes and the public copy differs, overwrite it — but only from
+  // server-confirmed inputs (profileInputsConfirmed), never from a cache
+  // that may be behind the copy already published. The equality check
+  // excludes updatedAt, so the listener echo of our own write reads as
+  // clean and the effect settles instead of looping.
+  $effect(() => {
+    if (!userId || !syncInputsConfirmed) return;
+    if (!myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined) return;
     const payload = buildProfilePayload(analyticsBooks, sessionDays, profileRecords);
     if (profilePayloadEqual(myProfile, payload)) return;
     void persistProfileWithFeedback();
@@ -1375,7 +1448,7 @@
     </StatGrid>
 
     <ReadingHeatmap days={sessionDays} />
-    <SuperlativesRow sessions={allSessions ?? []} books={analyticsBooks} {timelines} />
+    <SuperlativesRow {momentum} {superlatives} />
     <SpeedSection sessions={allSessions ?? []} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
     <ClockSection sessions={allSessions ?? []} />
     <CadenceSection {months} />

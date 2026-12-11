@@ -33,8 +33,17 @@ requires both flags and an interactive confirmation.
 | `db-snapshot.ts` | Read-only JSON snapshot before a migration |
 | `db-restore.ts` | Last-resort restore aid, not a routine rollback command |
 | `migrate-lib.ts` | Shared target selection, confirmation, and connection helpers |
-| `migrate-cross-user-works.ts` | Create the shared author, work, and edition catalog and link personal books |
-| `migrate-*.ts` | Data-shape migrations and bounded maintenance tasks |
+| `scripts/migrations/migrate-cross-user-works.ts` | Create the shared author, work, and edition catalog and link personal books |
+| `scripts/migrations/migrate-*.ts` | Data-shape migrations and bounded maintenance tasks |
+| `scripts/migrations/*-backfill.ts`, `*-migration.ts` | Pure planners the migrations above run, unit-tested in `tests/` |
+
+The operational tools (audit, snapshot, restore, `migrate-lib.ts`) and the
+planners the audit shares (`cross-user-work-migration.ts`,
+`reading-progress-source-migration.ts`, `timer-claim-migration.ts`,
+`sharing-consent.ts`, `rules-shape.ts`) stay at the repository root. Every
+one-off migration and its own planner lives under `scripts/migrations/`, and
+every command below runs from the repository root, so the scripts' local
+caches and snapshots land in the root's ignored files.
 
 ## Standard migration loop
 
@@ -82,12 +91,13 @@ npm --prefix functions run serve
 ```
 
 In another terminal, run the migration dry-run, apply it twice, and audit the
-result. Replace `<migration>` with the reviewed script name.
+result. Replace `<migration>` with the reviewed script's name under
+`scripts/migrations/`.
 
 ```bash
-node <migration>.ts
-node <migration>.ts --apply
-node <migration>.ts --apply
+node scripts/migrations/<migration>.ts
+node scripts/migrations/<migration>.ts --apply
+node scripts/migrations/<migration>.ts --apply
 node db-audit.ts
 ```
 
@@ -113,10 +123,10 @@ artifact. Do not deploy the site alone during a migration.
 After the compatible code is live and verified:
 
 ```bash
-node <migration>.ts --prod
+node scripts/migrations/<migration>.ts --prod
 node db-snapshot.ts --prod
-node <migration>.ts --prod --apply
-node <migration>.ts --prod --apply
+node scripts/migrations/<migration>.ts --prod --apply
+node scripts/migrations/<migration>.ts --prod --apply
 node db-audit.ts --prod
 ```
 
@@ -167,7 +177,8 @@ script header. Do not infer them from another migration.
 ## Migration status
 
 The status table prevents completed one-time work from being mistaken for
-current deployment instructions.
+current deployment instructions. Every script it names lives under
+`scripts/migrations/`.
 
 | Script or group | Purpose | Status |
 |---|---|---|
@@ -189,6 +200,7 @@ current deployment instructions.
 | `migrate-catalog-creators.ts` | Stamp `createdBy` on every work, edition and catalog author that has none, from the earliest personal book standing on it | Completed historical rollout (2026-09-02: dry-run matched the apply — 541 creators stamped: 203 works, 174 editions, 164 authors, nothing for review — second apply 0, audit back at its 11 known baselines). Idempotent; a record that carries a creator is left alone. See [Catalog creators backfill](#catalog-creators-backfill). |
 | `migrate-work-languages.ts` | Stamp a default `language` on every work that has none, inferred from its editions' overrides or ISBN registration groups, and the carried copy on every personal book that has none | Completed historical rollout (2026-09-02: dry-run matched the apply — 203 works stamped, 174 from ISBN registration groups (156 en, 17 no, 1 de) and 29 without an ISBN left unknown for review in the console; 222 books stamped — second apply 0, audit back at its 11 known baselines). Idempotent; a work that carries the field and a book that carries a language are left alone. See [Work languages backfill](#work-languages-backfill). |
 | `migrate-catalog-creation-dates.ts` | Move `createdAt` on every work, edition and catalog author back to the creation of its creator's first book standing on it, where that is earlier | Completed historical rollout (2026-09-02: dry-run matched the apply — 583 of 587 records redated: 203 works, 218 editions, 162 authors, from the build's 2026-09-01 and the edition backfill's 2026-09-02 to dates from 2020-11 on; second apply 0, audit back at its 11 known baselines). Idempotent; a record dated no later than that book is left alone. See [Catalog creation dates backfill](#catalog-creation-dates-backfill). |
+| `migrate-retire-timer-write-version.ts` | Delete the retired `timerWriteVersion` field from `configuration/timeTracking`, keeping `threeggleEnabled` | Not run. Optional cleanup: current readers accept and ignore the field, but the released bundle at 66e0232 requires it and stops rendering timers without it. Run only after every device has loaded the release that stopped reading it (reload the app on each, as in step 3 of [the time-tracking release runbook](docs/time-tracking-release.md#coordinated-release)); a deploy alone is not enough, and no check can prove it because devices do not report their release. A rerun reports it already retired. |
 | `migrate-enrich-books.ts` | Fill gaps from the open catalog | Optional metadata maintenance |
 | `migrate-enrich-google.ts` | Fill remaining gaps from the metered catalog | Optional metadata maintenance; requires approved private credential handling |
 | `migrate-enrich-nb.ts` | Fill remaining gaps from the national catalog | Optional metadata maintenance |
@@ -285,13 +297,13 @@ firebase deploy --only firestore:rules,firestore:indexes,functions
 
 # 3. catalog migration: dry run must match the reviewed numbers exactly,
 #    then apply twice — the second apply must report no writes
-npx tsx migrate-cross-user-works.ts reviewed-cross-user-works.json --expect-overlap-groups=<N> --prod
-npx tsx migrate-cross-user-works.ts reviewed-cross-user-works.json --expect-overlap-groups=<N> --prod --apply
-npx tsx migrate-cross-user-works.ts reviewed-cross-user-works.json --expect-overlap-groups=<N> --prod --apply
+npx tsx scripts/migrations/migrate-cross-user-works.ts reviewed-cross-user-works.json --expect-overlap-groups=<N> --prod
+npx tsx scripts/migrations/migrate-cross-user-works.ts reviewed-cross-user-works.json --expect-overlap-groups=<N> --prod --apply
+npx tsx scripts/migrations/migrate-cross-user-works.ts reviewed-cross-user-works.json --expect-overlap-groups=<N> --prod --apply
 
-# 4. audit, then ship the client and purge the edge cache
+# 4. audit, then ship the client with its matching renderer shell
 node db-audit.ts --prod
-npm run pages:deploy && npm run pages:purge
+npm run release
 
 # 5. verify by hand: add-book search suggestion, edit an existing book,
 #    a work's reader page, the sharing toggle, the /admin catalog console
@@ -437,15 +449,15 @@ firebase deploy --only firestore:rules
 
 # 3. backfill: dry run, then apply twice — the second apply must stamp 0
 #    books. Compare the YEARS lines with the books-by-year table on /me.
-node migrate-finished-at.ts --prod
-node migrate-finished-at.ts --prod --apply
-node migrate-finished-at.ts --prod --apply
+node scripts/migrations/migrate-finished-at.ts --prod
+node scripts/migrations/migrate-finished-at.ts --prod --apply
+node scripts/migrations/migrate-finished-at.ts --prod --apply
 
 # 4. audit: zero finishedAt findings
 node db-audit.ts --prod
 
-# 5. ship the client and purge the edge cache
-npm run pages:deploy && npm run pages:purge
+# 5. ship the client with its matching renderer shell
+npm run release
 ```
 
 The migration writes one field per finished book and nothing else. Nothing
@@ -486,15 +498,15 @@ firebase deploy --only firestore:rules
 
 # 3. backfill: dry run, then apply twice — the second apply must write 0
 #    books. Every REVIEW line is a book a metadata edit had moved.
-node migrate-last-read-at.ts --prod
-node migrate-last-read-at.ts --prod --apply
-node migrate-last-read-at.ts --prod --apply
+node scripts/migrations/migrate-last-read-at.ts --prod
+node scripts/migrations/migrate-last-read-at.ts --prod --apply
+node scripts/migrations/migrate-last-read-at.ts --prod --apply
 
 # 4. audit: zero lastReadAt findings
 node db-audit.ts --prod
 
-# 5. ship the client and purge the edge cache
-npm run pages:deploy && npm run pages:purge
+# 5. ship the client with its matching renderer shell
+npm run release
 ```
 
 The migration writes one field per book and nothing else. Nothing is

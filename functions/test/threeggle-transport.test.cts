@@ -2,6 +2,7 @@ require("./setup.cts");
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const { test, afterEach }: typeof import("node:test") = require("node:test");
 const {
+  THREEGGLE_PRODUCTION_URL,
   threeggleEndpoint,
   threeggleRequest,
 }: typeof import("../src/threeggleTransport") = require("../lib/threeggleTransport");
@@ -35,8 +36,17 @@ test("emulator defaults to a no-network stub and rejects accidental production c
     ).status,
     200,
   );
+  // As on master: a URL without isolated mode is refused, not stubbed, and
+  // that holds for the production URL a stray functions/.env.<project>
+  // would load into the emulator.
   process.env.THREEGGLE_API_URL = "https://example.com/api/time-tracking/v1";
-  assert.throws(threeggleEndpoint);
+  assert.throws(threeggleEndpoint, /requires explicit isolated mode/);
+  process.env.THREEGGLE_API_URL = THREEGGLE_PRODUCTION_URL;
+  assert.throws(threeggleEndpoint, /requires explicit isolated mode/);
+  // Isolated mode never falls back to the production default.
+  process.env.THREEGGLE_LOCAL_MODE = "isolated";
+  delete process.env.THREEGGLE_API_URL;
+  assert.throws(threeggleEndpoint, /has not been configured/);
   isolated();
   assert.equal(threeggleEndpoint()?.port, "3321");
   for (const url of [
@@ -63,9 +73,23 @@ test("production accepts only configured HTTPS and never local modes or IP endpo
     assert.throws(threeggleEndpoint);
   }
   process.env.THREEGGLE_API_URL = "https://example.com/api/time-tracking/v1";
-  assert.equal(threeggleEndpoint()?.protocol, "https:");
+  assert.equal(threeggleEndpoint()?.href, "https://example.com/api/time-tracking/v1");
   process.env.THREEGGLE_LOCAL_MODE = "isolated";
   assert.throws(threeggleEndpoint);
+  delete process.env.THREEGGLE_API_URL;
+  assert.throws(threeggleEndpoint);
+  delete process.env.THREEGGLE_LOCAL_MODE;
+  process.env.THREEGGLE_API_URL = "";
+  assert.throws(threeggleEndpoint, /has not been configured/);
+});
+test("production without THREEGGLE_API_URL uses Threeggle's public production endpoint", () => {
+  delete process.env.FUNCTIONS_EMULATOR;
+  delete process.env.THREEGGLE_LOCAL_MODE;
+  delete process.env.THREEGGLE_API_URL;
+  assert.equal(
+    threeggleEndpoint()?.href,
+    "https://flexible-lapwing-141.convex.site/api/time-tracking/v1",
+  );
 });
 test("transport freezes canonical bytes, refuses redirects and bounds response bodies", async (t) => {
   isolated();
@@ -149,4 +173,60 @@ test("timer issue projection excludes descriptions, snapshots, tokens and raw er
     decodeIssueReport,
   }: typeof import("../src/decoders") = require("../lib/decoders");
   assert.throws(() => decodeIssueReport(issue));
+});
+
+// The client falls back to a durable local timer only on `unavailable`; a
+// `failed-precondition` tells the reader their connection is broken. A
+// throttled or failing Threeggle must read as the former.
+test("inspect maps a throttled or failing Threeggle context or projects call to unavailable, a refusal to failed-precondition", async (t) => {
+  const {inspectThreeggle}: typeof import("../src/timeTrackingConnections") =
+    require("../lib/timeTrackingConnections");
+  delete process.env.FUNCTIONS_EMULATOR;
+  delete process.env.THREEGGLE_LOCAL_MODE;
+  process.env.THREEGGLE_API_URL = "https://threeggle.example/api/time-tracking/v1";
+  const cases: Array<[number, string, string]> = [
+    [429, "rate_limited", "unavailable"],
+    [503, "index_not_ready", "unavailable"],
+    [500, "index_not_ready", "unavailable"],
+    [401, "unauthorized", "failed-precondition"],
+    [403, "forbidden", "failed-precondition"],
+  ];
+  const context = {
+    apiVersion: 1,
+    ok: true,
+    result: {
+      serviceId: "service",
+      accountId: "account",
+      actions: ["context", "projects", "entry", "operation", "start", "stop", "create_interval"],
+      serverTime: Date.now(),
+      current: null,
+      readiness: "ready",
+      limits: {maxIntervalDurationMs: 2678400000, maxOverlapReadDocuments: 256},
+    },
+  };
+  const reply = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
+  // The context call fails, and then, with a healthy context, the projects call.
+  for (const failing of ["context", "projects"]) {
+    for (const [status, code, expected] of cases) {
+      t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+        const {action} = JSON.parse(String(init.body)) as {action: string};
+        return action === failing
+          ? reply({apiVersion: 1, ok: false, error: {code, message: "x"}}, status)
+          : reply(context);
+      });
+      await assert.rejects(inspectThreeggle("synthetic", failing === "projects"), (error: unknown) => {
+        assert.ok(typeof error === "object" && error !== null && "code" in error && "message" in error);
+        assert.equal(error.code, expected, `${failing} HTTP ${status}`);
+        // An outage must not tell the reader Threeggle refused them.
+        assert.equal(
+          String(error.message).includes("refused"),
+          failing === "context" && expected === "failed-precondition",
+          `${failing} HTTP ${status}: ${String(error.message)}`,
+        );
+        return true;
+      });
+      t.mock.restoreAll();
+    }
+  }
 });

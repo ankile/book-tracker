@@ -42,10 +42,10 @@ async function waitForBookByTitle(
 }
 
 function requireLocalEmulators(): void {
-  if (!/^(?:127\.0\.0\.1|localhost):8080$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
+  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
     throw new Error('Catalog browser tests require the local Firestore emulator.');
   }
-  if (!/^(?:127\.0\.0\.1|localhost):9099$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '')) {
+  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '')) {
     throw new Error('Catalog browser tests require the local Auth emulator.');
   }
 }
@@ -255,6 +255,7 @@ test.describe.serial('shared catalog through Auth, Firestore, and Functions emul
       await page.getByLabel('ISBN number (optional)', {exact: true}).fill(isbn);
       await expect(page.getByText(/already have a reading record for this work/i)).toBeVisible();
       await page.getByRole('button', {name: 'Add book', exact: true}).click();
+      await expect(page.getByRole('dialog', {name: 'Add new book'})).toHaveCount(0);
       await page.goto('/');
       await expect(page.getByRole('link', {name: 'Linked work'})).toHaveCount(2);
 

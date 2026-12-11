@@ -61,7 +61,7 @@ test('/me owns one history source and leaving releases it despite global prefetc
 });
 
 test('global prefetch effect tracks scalar uid rather than user object emissions', () => {
-  const source = readFileSync(new URL('../src/routes/+layout.svelte', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../src/lib/components/AppShell.svelte', import.meta.url), 'utf8');
   assert.match(source, /const userId = \$derived\(\$user\?\.uid\)/);
   const effectStart = source.indexOf('$effect(() => {');
   assert.ok(effectStart >= 0);
@@ -111,7 +111,7 @@ test('catalog ownership excludes account-only and denied routes', async () => {
 
 test('admin layout reacts to scalar ownership changes and returns listener cleanup', () => {
   const source = readFileSync(new URL('../src/routes/admin/+layout.svelte', import.meta.url), 'utf8');
-  assert.match(source, /\$derived\(adminCatalogOwner\(\$user\?\.uid, page\.route\.id\)\)/);
+  assert.match(source, /\$derived\(confirmed \? adminCatalogOwner\(\$user\?\.uid, page\.route\.id\) : undefined\)/);
   assert.match(source, /\$effect\(\(\) => startAdminPrefetch\(catalogOwner\)\)/);
 });
 

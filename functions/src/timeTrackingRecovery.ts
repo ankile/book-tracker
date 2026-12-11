@@ -126,7 +126,7 @@ export async function clearReviewedTimer(
         "failed-precondition",
         "Stop the remote timer before clearing it.",
       );
-    tx.update(bookRef, { activeTimer: null });
+    tx.update(bookRef, { activeTimer: null, activeTimerClock: null });
     tx.set(
       claimRef,
       idleV2(intent.bookId, { ...timer, operationId: intent.operationId }),
@@ -261,6 +261,8 @@ export async function retryAsNewExport(
         "invalid-argument",
         "Repair a stopped entry's project in the remote app.",
       );
+    // A reviewed interval is the reader's statement of when they read, not
+    // a device stamp, so no clock offset applies to it.
     const successor: QueueV2 = initialQueue(intent, Date.now());
     if (correctedProjectId !== undefined) {
       if (intent.connection.provider !== "threeggle" || intent.end === null)

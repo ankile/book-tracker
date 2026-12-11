@@ -1,6 +1,7 @@
 <script lang="ts">
   import { FunctionsError } from 'firebase/functions';
-  import { adminCatalogApply, lookupIsbn } from '$lib/firebase/functions.ts';
+  import { lookupIsbn } from '$lib/firebase/functions.ts';
+  import { adminCatalogApply } from '$lib/firebase/adminFunctions.ts';
   import { normalizeIsbn } from '$lib/utils/isbn.ts';
   import { lookupIsbnSources, primaryLookup } from '$lib/utils/isbnLookup.ts';
   import { selectLookupMetadata } from '$lib/utils/bookMetadata.ts';

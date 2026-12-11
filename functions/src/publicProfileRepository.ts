@@ -36,6 +36,21 @@ export interface ProfileReadDiagnostic {
   phase: "initialization" | "lookup" | "decode";
   outcome: "success" | "missing" | "invalid" | "error";
   errorCode?: number;
+  // The first attempt failed UNAVAILABLE and the read was retried once.
+  retried?: true;
+}
+
+// gRPC UNAVAILABLE. A channel the server dropped while the instance sat
+// idle fails the first RPC on it with this code within milliseconds; the
+// client reconnects on the next call. Seen in production as 503s on the
+// first /profiles request after idle (8–30 ms, errorCode 14), so exactly
+// this code earns one retry inside the same deadline. Every other code —
+// DEADLINE_EXCEEDED above all — still fails on the first attempt.
+const UNAVAILABLE = 14;
+
+function grpcCode(error: unknown): number | undefined {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "number" ?
+    error.code : undefined;
 }
 
 class InvalidPublicProfileValue extends Error {}
@@ -80,6 +95,8 @@ export function createPublicProfileReader(
   async function read(operation: "profile" | "discovery", collection: string, username: string, signal?: AbortSignal) {
     const startedAt = performance.now();
     let phase: ProfileReadDiagnostic["phase"] = "initialization";
+    let retried = false;
+    const retriedField = (): {retried?: true} => retried ? {retried: true} : {};
     try {
       signal?.throwIfAborted();
       const projectId = await client.getProjectId();
@@ -87,21 +104,33 @@ export function createPublicProfileReader(
       await client.initialize();
       signal?.throwIfAborted();
       phase = "lookup";
-      const [document] = await client.getDocument({
-        name: `projects/${projectId}/databases/(default)/documents/${collection}/${username}`,
-      }, {timeout: options.timeoutMs ?? PROFILE_RPC_DEADLINE_MS, retry: null});
+      const request = {name: `projects/${projectId}/databases/(default)/documents/${collection}/${username}`};
+      const timeoutMs = options.timeoutMs ?? PROFILE_RPC_DEADLINE_MS;
+      const deadline = performance.now() + timeoutMs;
+      let document: {fields?: Record<string, WireValue> | null};
+      try {
+        [document] = await client.getDocument(request, {timeout: timeoutMs, retry: null});
+      } catch (error) {
+        // The retry gets what is left of the first attempt's deadline, so a
+        // read still answers or fails within timeoutMs in total.
+        const remainingMs = Math.floor(deadline - performance.now());
+        if (grpcCode(error) !== UNAVAILABLE || remainingMs <= 0) throw error;
+        signal?.throwIfAborted();
+        retried = true;
+        [document] = await client.getDocument(request, {timeout: remainingMs, retry: null});
+      }
       signal?.throwIfAborted();
       phase = "decode";
       const result = fieldsFromWire(document.fields ?? {});
-      diagnostic({operation, phase, durationMs: Math.round(performance.now() - startedAt), outcome: "success"});
+      diagnostic({operation, phase, durationMs: Math.round(performance.now() - startedAt), outcome: "success", ...retriedField()});
       return result;
     } catch (error) {
       if (error instanceof InvalidPublicProfileValue) {
-        diagnostic({operation, phase, durationMs: Math.round(performance.now() - startedAt), outcome: "invalid"});
+        diagnostic({operation, phase, durationMs: Math.round(performance.now() - startedAt), outcome: "invalid", ...retriedField()});
         return null;
       }
-      const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "number" ? error.code : undefined;
-      diagnostic({operation, phase, durationMs: Math.round(performance.now() - startedAt), outcome: phase === "lookup" && code === 5 ? "missing" : "error", ...(code === undefined ? {} : {errorCode: code})});
+      const code = grpcCode(error);
+      diagnostic({operation, phase, durationMs: Math.round(performance.now() - startedAt), outcome: phase === "lookup" && code === 5 ? "missing" : "error", ...(code === undefined ? {} : {errorCode: code}), ...retriedField()});
       if (phase === "lookup" && code === 5) return null;
       throw error;
     }

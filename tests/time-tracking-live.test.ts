@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Connection, TimerIntent } from "../shared/timeTracking.ts";
-import { decodeQueueV2, initialQueue } from "../shared/timeTracking.ts";
+import { decodeQueueV2, initialQueue, operationAck } from "../shared/timeTracking.ts";
 import { decodeTimeTrackingResponse } from "../shared/time-tracking-api.ts";
 
 // Explicit opt-in only: this suite writes disposable activity in the dedicated
@@ -26,15 +26,18 @@ requireFunctions("./lib");
 const { getFirestore } = requireFunctions(
   "firebase-admin/firestore",
 ) as typeof import("firebase-admin/firestore");
-const { acceptAndDeliver, processTimerQueue } = requireFunctions(
+type RequestClock = { offset: number | null; installId: string | null };
+const { acceptAndDeliver, processTimerQueue, NO_REQUEST_CLOCK } = requireFunctions(
   "./lib/timeTrackingQueue",
 ) as {
   acceptAndDeliver: (
     uid: string,
     intent: TimerIntent,
     expected: null,
+    clock: RequestClock,
   ) => Promise<void>;
   processTimerQueue: (uid: string, id: string) => Promise<void>;
+  NO_REQUEST_CLOCK: RequestClock;
 };
 const { activateConnection } = requireFunctions(
   "./lib/timeTrackingConnections",
@@ -90,7 +93,7 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
     .set({ version: 1, state: "idle", cleared: null });
   await db
     .doc("configuration/timeTracking")
-    .set({ timerWriteVersion: 2, threeggleEnabled: true });
+    .set({ threeggleEnabled: true });
   const connection = await activateConnection(uid, {
     provider: "threeggle",
     expectedRevision: "legacy",
@@ -110,7 +113,7 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
       description: "Isolated two-backend reading",
       remote: null,
     };
-    await acceptAndDeliver(uid, start, null);
+    await acceptAndDeliver(uid, start, null, NO_REQUEST_CLOCK);
     const active = (await book.get()).get("activeTimer");
     assert.equal(active.state, "remote");
     const stop: TimerIntent = {
@@ -121,7 +124,7 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
       end: new Date().toISOString(),
       remote: active.remote,
     };
-    await acceptAndDeliver(uid, stop, null);
+    await acceptAndDeliver(uid, stop, null, NO_REQUEST_CLOCK);
     assert.equal((await book.get()).get("activeTimer"), null);
     for (const id of [start.operationId, stop.operationId]) {
       const receipt = await request({
@@ -141,6 +144,11 @@ test("real Firestore and isolated Convex preserve start/stop receipts and comple
       end: new Date(Date.now() - 30000).toISOString(),
     };
     const row = user.collection("timeTrackingQueue").doc(interval.operationId);
+    // A device writes a queue row beside its acknowledgement.
+    await user
+      .collection("timerOperations")
+      .doc(interval.operationId)
+      .set({ ...operationAck(interval, Date.now()), intent: interval });
     await row.set(initialQueue(interval, Date.now()));
     await processTimerQueue(uid, interval.operationId);
     const done = decodeQueueV2((await row.get()).data());

@@ -17,11 +17,10 @@ const firebaseConfig = {
 export const app = initializeApp(firebaseConfig);
 
 // App Check (SEC-014): attach a reCAPTCHA Enterprise attestation to every
-// Firestore and callable request this app makes. Monitor phase first — the
-// backends stay UNENFORCED until the appcheck.monitor lines and the
-// Firestore App Check metrics show the genuine clients presenting tokens —
-// then enforcement makes an anonymous scripted invocation cheap to refuse
-// (SEC-068). The site key is a public identifier, like the API key above.
+// Firestore and callable request this app makes. Enforcement makes an
+// anonymous scripted invocation cheap to refuse (SEC-068); the per-call
+// appcheck.monitor log that preceded it is gone. The site key is a public
+// identifier, like the API key above.
 // Emulator runs skip App Check (nothing verifies tokens there); plain dev
 // against production uses the SDK's debug provider. Enforcement is ON
 // (2026-08-30), so dev must present a debug token that is registered in

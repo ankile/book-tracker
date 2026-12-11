@@ -8,6 +8,8 @@ import {
   buildProfilePayload,
   computeBooksByYear,
   computeStats,
+  profileEditPayload,
+  profileInputsConfirmed,
   profilePayloadEqual,
   USERNAME_PATTERN,
 } from "../src/lib/utils/stats.ts";
@@ -236,3 +238,33 @@ test("username pattern matches the rules' charset", () => {
   assert.equal(USERNAME_PATTERN.test("a".repeat(31)), false);
   assert.equal(USERNAME_PATTERN.test("has space"), false);
 });
+
+test("the profile sync waits until every input is server-confirmed", () => {
+  const server = { fromCache: false, hasPendingWrites: false };
+  const pending = { fromCache: false, hasPendingWrites: true };
+  const cached = { fromCache: true, hasPendingWrites: false };
+  assert.equal(profileInputsConfirmed([server, pending, server, server]), true);
+  // One cache-only input is enough to hold the sync: a stale library or
+  // history would overwrite newer published stats.
+  assert.equal(profileInputsConfirmed([server, cached, server, server]), false);
+  assert.equal(profileInputsConfirmed([cached, server, server, server]), false);
+  // No snapshot yet, or the listener stopped and its data is retained.
+  assert.equal(profileInputsConfirmed([server, server, undefined, server]), false);
+});
+
+test("an explicit profile edit writes no stats until the inputs are confirmed", () => {
+  const fresh = buildProfilePayload(books);
+  let built = 0;
+  const build = () => {
+    built += 1;
+    return fresh;
+  };
+  // From a cache that may be behind: no stats at all, so the edit leaves
+  // the server's alone, and the possibly stale inputs are never summarised.
+  assert.equal(profileEditPayload(false, build), null);
+  assert.equal(built, 0);
+  // From server-confirmed inputs: the fresh stats.
+  assert.equal(profileEditPayload(true, build), fresh);
+  assert.equal(built, 1);
+});
+

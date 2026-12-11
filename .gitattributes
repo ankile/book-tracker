@@ -1,0 +1,3 @@
+# The architecture images are checked by content hash (rendered-from.json):
+# no line-ending conversion, so a checkout hashes what was rendered.
+docs/architecture/** -text

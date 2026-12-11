@@ -61,6 +61,57 @@ test("only NOT_FOUND maps to null; error logging excludes paths and raw messages
 });
 
 export type {};
+test("a dropped idle channel (UNAVAILABLE) is retried once with what is left of the deadline", async () => {
+  const events: Event[] = [];
+  const timeouts: number[] = [];
+  let failures = 1;
+  const reader = createPublicProfileReader(fake(async (_request, options) => {
+    timeouts.push(options.timeout);
+    if (failures-- > 0) {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      throw Object.assign(new Error("Connection dropped"), {code: 14});
+    }
+    return [{fields: {public: {booleanValue: true}}}];
+  }), {timeoutMs: 200, onDiagnostic: event => events.push(event)});
+  assert.deepEqual(await reader.getProfile("example"), {public: true});
+  assert.equal(timeouts.length, 2);
+  assert.equal(timeouts[0], 200);
+  assert.ok(timeouts[1] > 0 && timeouts[1] <= 145, `retry deadline ${timeouts[1]}`);
+  assert.deepEqual(events.map(event => [event.outcome, event.retried]), [["success", true]]);
+
+  // A second UNAVAILABLE is the answer; nothing else is retried at all.
+  for (const [code, attempts] of [[14, 2], [4, 1], [13, 1], [8, 1]]) {
+    let calls = 0;
+    const failing = createPublicProfileReader(fake(async () => {
+      calls++;
+      throw Object.assign(new Error("failed"), {code});
+    }), {onDiagnostic: () => {}});
+    await assert.rejects(failing.getDiscovery("example"), {code});
+    assert.equal(calls, attempts, `code ${code}`);
+  }
+});
+
+test("no UNAVAILABLE retry once the deadline is spent or the request was abandoned", async () => {
+  let calls = 0;
+  const slow = createPublicProfileReader(fake(async () => {
+    calls++;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    throw Object.assign(new Error("unavailable"), {code: 14});
+  }), {timeoutMs: 20, onDiagnostic: () => {}});
+  await assert.rejects(slow.getProfile("example"), {code: 14});
+  assert.equal(calls, 1);
+
+  calls = 0;
+  const controller = new AbortController();
+  const abandoned = createPublicProfileReader(fake(async () => {
+    calls++;
+    controller.abort();
+    throw Object.assign(new Error("unavailable"), {code: 14});
+  }), {onDiagnostic: () => {}});
+  await assert.rejects(abandoned.getProfile("example", controller.signal), {name: "AbortError"});
+  assert.equal(calls, 1);
+});
+
 
 test("established stalled RPC is cancelled once at the deadline, without retries", async t => {
   const grpc: typeof import("@grpc/grpc-js") = require("@grpc/grpc-js");

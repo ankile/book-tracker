@@ -74,9 +74,11 @@ export function planReadingSessionDelete<T>(
     throw new Error('The preceding update does not establish the restored page.');
   }
   const finished = isFinished(session.fromPage, book.pageCount);
+  // `+ 0` turns the -0 that negating an empty session gives into 0: the SDK
+  // sends increment(-0) as a double, not an integer.
   return {
-    deltaPages: -session.pagesRead,
-    deltaTime: -session.timeRead,
+    deltaPages: -session.pagesRead + 0,
+    deltaTime: -session.timeRead + 0,
     progress: affectsProgress
       ? {
         currentPage: session.fromPage,

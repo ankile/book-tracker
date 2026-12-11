@@ -18,8 +18,9 @@ declare global {
 
 async function fixture() {
   if (
-    process.env.FIRESTORE_EMULATOR_HOST !== "127.0.0.1:8080" ||
-    process.env.FIREBASE_AUTH_EMULATOR_HOST !== "127.0.0.1:9099"
+    // Loopback only, on whatever ports the run chose (emulator-exec.ts).
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "") ||
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? "")
   )
     throw new Error("Local emulators required.");
   const uid = `shell-browser-${randomUUID()}`,
@@ -99,6 +100,29 @@ const messages = (page: Page) => page.evaluate(() => window.shellMessages);
 const timerMessages = async (page: Page) =>
   (await messages(page)).filter((message) => message.type === "timer");
 
+// The Firestore cache's primary lease (the SDK's "owner" record). Its
+// allowTabSynchronization is false when this page owns the cache outright
+// (single-tab manager, src/lib/firebase/cacheOwnership.ts), true under
+// multi-tab sync; null until the lease is written.
+const tabSynchronization = (page: Page) =>
+  page.evaluate(async () => {
+    const name = (await indexedDB.databases())
+      .map((database) => database.name)
+      .find((candidate) => candidate?.startsWith("firestore/") && candidate.endsWith("/main"));
+    if (name === undefined) return null;
+    const request = <T,>(open: () => IDBRequest<T>) =>
+      new Promise<T>((resolve, reject) => {
+        const pending = open();
+        pending.onsuccess = () => resolve(pending.result);
+        pending.onerror = () => reject(pending.error);
+      });
+    const database = await request(() => indexedDB.open(name));
+    const owner = await request<{ allowTabSynchronization: boolean } | undefined>(() =>
+      database.transaction("owner").objectStore("owner").get("owner"));
+    database.close();
+    return owner?.allowTabSynchronization ?? null;
+  });
+
 test("the shell mirrors the running timer and a lock-screen Stop opens the form at the tap time", async ({
   page,
 }) => {
@@ -139,6 +163,8 @@ test("the shell mirrors the running timer and a lock-screen Stop opens the form 
       exact: true,
     });
     await expect(start).toBeEnabled();
+    // The shell is one web view over the app's own storage: it owns the cache.
+    await expect.poll(() => tabSynchronization(page)).toBe(false);
     await expect
       .poll(async () => (await timerMessages(page)).at(-1))
       .toEqual({ v: 1, type: "timer", uid: f.uid, timer: null });
@@ -233,6 +259,8 @@ test("outside the shell the bridge loads nothing and the timer works as before",
       exact: true,
     });
     await expect(start).toBeEnabled();
+    // A browser tab keeps multi-tab sync.
+    await expect.poll(() => tabSynchronization(page)).toBe(true);
     await start.click();
     const stop = page.getByRole("button", {
       name: "Stop the reading timer for Shell reading book",

@@ -25,7 +25,7 @@ const app = initializeApp({ projectId: 'book-tracker-d8f24' }, `token-migration-
 const db = getFirestore(app);
 const secrets = getFirestore(app, 'secrets');
 const root = fileURLToPath(new URL('..', import.meta.url));
-const script = fileURLToPath(new URL('../migrate-toggl-tokens.ts', import.meta.url));
+const script = fileURLToPath(new URL('../scripts/migrations/migrate-toggl-tokens.ts', import.meta.url));
 
 const migrate = (...flags: string[]) => spawnSync('node', [script, ...flags], {
   cwd: root,

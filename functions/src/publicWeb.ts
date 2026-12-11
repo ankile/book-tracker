@@ -60,11 +60,13 @@ const RESPONSE_CACHE_STALE_MS = 300_000;
 // default of 80. All against the 256 MiB default.
 const RESPONSE_CACHE_MAX_ENTRIES = 100;
 const RESPONSE_CACHE_MAX_TRANSIENT_ENTRIES = 1000;
-// Uncached profile responses each cost one Firestore read (unknown or
-// private name) or two (public profile: document + marker) plus a decode
-// and render. 300 per minute per instance (2 instances) is far above real
+// Uncached profile page responses each cost two Firestore reads (document
+// + marker, issued together) and the JSON route one, plus a decode and
+// render. 300 per minute per instance (2 instances) is far above real
 // traffic and caps a rotating-name flood at 864k misses/day — up to 1.7M
-// reads (≈ $1/day) when the names are attacker-owned public profiles.
+// reads (≈ $1/day) on the page route, unknown names included — the same
+// ceiling as before the two reads ran in parallel, when it took
+// attacker-owned public profiles to reach it.
 // The sitemap is bounded separately below. None of this meters CDN hits:
 // a cached 93 KB JSON hit costs egress only, which no cap here bounds.
 const MISS_BUDGET_PER_WINDOW = 300;
@@ -128,6 +130,43 @@ export interface PublicWebRequest {
   // Whether the caller advertised gzip; the memo key is the path alone, so
   // both encodings share one entry and one Firestore load.
   acceptsGzip?: boolean;
+  // The release key the caller asked for (requestedRelease()), echoed in
+  // RENDERED_FOR_RELEASE_HEADER. Like gzip, it is not part of the memo key:
+  // it changes no body, only the header that says which edge key the
+  // response was rendered for.
+  release?: string;
+}
+
+// cloudflare/worker.ts appends its release key to every renderer request
+// as ?release=<key> (the visitor's own query is dropped there), so the
+// edge cache keeps one entry per path per release. The renderer echoes the
+// key it was asked for in this header, which the edge caches with the
+// body. `npm run release:verify` requires the edge's copy to carry HEAD's
+// final key while the staged-key entries `npm run pages:activate` primed
+// are still cached: an edge cache that ignored the query string would then
+// serve one of those, and the check would fail. (On a miss this echoes
+// whatever was asked, so without a primed entry it proves nothing; see
+// release-check.ts.) X-Release, stamped by the worker after the cache
+// lookup, cannot show that.
+export const RELEASE_PARAMETER = "release";
+export const RENDERED_FOR_RELEASE_HEADER = "X-Rendered-For-Release";
+// The worker's keys are a commit hash, optionally "-staged", or the source
+// placeholder "unreleased" (cloudflare/release-key.ts). The run.app origin
+// is directly reachable, so anyone can send any value: only a short
+// lowercase-alphanumeric-and-hyphen key is echoed, which cannot split a
+// header, and anything else (absent, repeated, oversized, other
+// characters) is not echoed at all. The response is otherwise unchanged,
+// and the memo is keyed by path alone, so the parameter cannot add origin
+// work or poison what another key is served.
+const RELEASE_KEY = /^[0-9a-z-]{1,64}$/;
+
+// The echoable release key in a request URL's query string, if any.
+export function requestedRelease(url: string): string | undefined {
+  const separator = url.indexOf("?");
+  if (separator === -1) return undefined;
+  const values = new URLSearchParams(url.slice(separator + 1)).getAll(RELEASE_PARAMETER);
+  if (values.length !== 1 || !RELEASE_KEY.test(values[0])) return undefined;
+  return values[0];
 }
 
 export interface PublicWebResponse {
@@ -203,6 +242,7 @@ const SECURITY_HEADERS: Record<string, string> = {
 export function encodeResponse(request: PublicWebRequest, response: PublicWebResponse): EncodedResponse {
   const headers = {...SECURITY_HEADERS, ...response.headers};
   if (response.gzipped !== undefined) headers["Vary"] = "Accept-Encoding";
+  if (request.release !== undefined) headers[RENDERED_FOR_RELEASE_HEADER] = request.release;
   if (request.method === "HEAD") return {status: response.status, headers, payload: ""};
   if (request.acceptsGzip === true && response.gzipped !== undefined) {
     headers["Content-Encoding"] = "gzip";
@@ -302,8 +342,12 @@ interface CacheEntry<T> {
 // and the least recently used key of the same pool is evicted past that
 // pool's cap. Concurrent callers for one key share the in-flight promise,
 // and a load only enters a response pool once it resolves. Failed loads
-// have a separate bounded cooldown pool; unfinished work retains its
-// in-flight slot even after the response deadline. Loads are metered: once
+// have a separate bounded cooldown pool; a load retains its in-flight slot
+// until it settles, even after the response deadline. Work a load leaves
+// behind when it settles is not counted: on a profile 404 the discovery
+// read that profileResponse started alongside the profile read can outlive
+// the slot by up to its own RPC deadline (PROFILE_RPC_DEADLINE_MS, 3 s),
+// one Firestore read already inside the miss budget. Loads are metered: once
 // maxMissesPerWindow uncached loads have started in the current window the
 // cache stops loading and reports MISS_BUDGET_EXHAUSTED, which is the
 // ceiling on what a flood of distinct keys can cost this instance — unless
@@ -681,8 +725,13 @@ function decodeStoredProfile(username: string, stored: unknown): PublicProfile |
   }
 }
 
-// Profile first, discovery marker only for a public profile: an unknown
-// name — the common case under a flood — costs one read, not two.
+// The profile and its discovery marker are read together: on a miss the
+// page waits for one round trip, not two in a row. The marker only matters
+// for a public profile, and the response for a missing, private or
+// malformed one is the same 404 whatever the marker read did — its result
+// and any failure are ignored then, so it reveals nothing the profile read
+// alone did not. The price is a second read for unknown names, inside the
+// miss budget's two-reads-per-miss bound.
 async function profileResponse(
   request: PublicWebRequest,
   repository: PublicWebRepository,
@@ -690,6 +739,10 @@ async function profileResponse(
   username: string,
   signal?: AbortSignal,
 ): Promise<PublicWebResponse> {
+  const discovery = repository.getDiscovery(username, signal);
+  // Observed here because it is awaited only for a public profile; on the
+  // 404 path (or when the profile read rejects) its outcome is unused.
+  discovery.catch(() => undefined);
   const storedProfile = await repository.getProfile(username, signal);
   signal?.throwIfAborted();
   const profile = storedProfile === null || !profileIsPublic(storedProfile)
@@ -703,7 +756,7 @@ async function profileResponse(
     };
   }
 
-  const storedDiscovery = await repository.getDiscovery(username, signal);
+  const storedDiscovery = await discovery;
   signal?.throwIfAborted();
   const searchable = storedDiscovery === null
     ? false
@@ -869,6 +922,19 @@ function profileShell(): string {
   return cachedShell;
 }
 
+// Hits ("fresh", "transient", "shared") and the "load" that always
+// precedes "loaded" were one info line per request. They are not logged:
+// the miss budget counts loads in createTtlCache, not here, and every miss
+// still logs once as "loaded" with its duration. What is kept is what a
+// diagnosis needs: misses, refusals (miss-budget, capacity, cooldown) and
+// failures (deadline, late-settlement, unavailable, error).
+const UNLOGGED_CACHE_OUTCOMES = new Set(["fresh", "transient", "shared", "load"]);
+
+export function logCacheEvent(event: {outcome: string; loadId?: number; durationMs?: number}): void {
+  if (UNLOGGED_CACHE_OUTCOMES.has(event.outcome)) return;
+  logger.info("publicweb.cache", event);
+}
+
 export const RESPONSE_CACHE_OPTIONS: TtlCacheOptions<PublicWebResponse> = {
   ttlMs: RESPONSE_CACHE_TTL_MS,
   staleTtlMs: RESPONSE_CACHE_STALE_MS,
@@ -881,9 +947,14 @@ export const RESPONSE_CACHE_OPTIONS: TtlCacheOptions<PublicWebResponse> = {
   pinnedTtlMs: SITEMAP_MEMO_TTL_MS,
   pinnedDegradedTtlMs: SITEMAP_PARTIAL_MEMO_TTL_MS,
   loadTimeoutMs: (path) => path === "/sitemap.xml" ? undefined : 8_000,
+  // A dropped idle channel (UNAVAILABLE) is retried inside the read
+  // (publicProfileRepository.ts), so when that retry answers the cache
+  // only ever sees the success. What reaches this cooldown is a deadline
+  // or a failure that survived the retry — a real outage, held off for the
+  // same 10 s the 503's Retry-After asks for.
   failureCooldownMs: 10_000,
   maxInflight: 16,
-  observe: (event) => logger.info("publicweb.cache", event),
+  observe: logCacheEvent,
 };
 
 const responseCache = createTtlCache<PublicWebResponse>(RESPONSE_CACHE_OPTIONS);
@@ -905,22 +976,40 @@ export const publicweb = onRequest(
     concurrency: 16,
     serviceAccount: PUBLICWEB_RUNTIME_SERVICE_ACCOUNT,
   },
-  async (request, response) => {
-    const web = {
-      method: request.method,
-      path: request.path,
-      acceptsGzip: acceptsGzip(request.header("accept-encoding")),
-    };
-    const encoded = encodeResponse(web, await cachedPublicWebResponse(
-      web,
-      firestoreRepository,
-      profileShell(),
-      responseCache,
-    ));
-    response.status(encoded.status);
-    for (const [name, value] of Object.entries(encoded.headers)) {
-      response.set(name, value);
-    }
-    response.send(encoded.payload);
-  },
+  (request, response) => servePublicWeb(request, response),
 );
+
+// The parts of Express's request and response the handler uses, so tests
+// can drive it without a server.
+export interface PublicWebHttpRequest {
+  method: string;
+  path: string;
+  url: string;
+  header(_name: string): string | undefined;
+}
+
+export interface PublicWebHttpResponse {
+  status(_code: number): unknown;
+  set(_name: string, _value: string): unknown;
+  send(_payload: string | Buffer): unknown;
+}
+
+export async function servePublicWeb(request: PublicWebHttpRequest, response: PublicWebHttpResponse): Promise<void> {
+  const web = {
+    method: request.method,
+    path: request.path,
+    acceptsGzip: acceptsGzip(request.header("accept-encoding")),
+    release: requestedRelease(request.url),
+  };
+  const encoded = encodeResponse(web, await cachedPublicWebResponse(
+    web,
+    firestoreRepository,
+    profileShell(),
+    responseCache,
+  ));
+  response.status(encoded.status);
+  for (const [name, value] of Object.entries(encoded.headers)) {
+    response.set(name, value);
+  }
+  response.send(encoded.payload);
+}

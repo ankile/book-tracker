@@ -4,7 +4,6 @@ import {defineSecret} from "firebase-functions/params";
 import {getFirestore} from "firebase-admin/firestore";
 import {env} from "node:process";
 import {setTimeout as delay} from "node:timers/promises";
-import {logAppCheckPresence} from "./appCheck";
 import {requireLiveUser, requireVerifiedUid} from "./callerGuards";
 import {consumeQuota} from "./quota";
 import {DataDecodeError} from "./decoders";
@@ -60,7 +59,6 @@ exports.registerdevice = functions
     enforceAppCheck: true,
   })
   .https.onCall(async (data: unknown, context) => {
-    logAppCheckPresence("liveactivity.registerdevice", context);
     const uid = requireVerifiedUid(context);
     const request = decodeOrNull(decodeRegisterDeviceRequest, data);
     if (request === null) {
