@@ -2,16 +2,11 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { renderedFrom } from './freshness.ts';
+import { DIAGRAM_STEMS, renderProblems } from './rendered.ts';
 
 const architectureDir = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(architectureDir, '../..');
-const diagramStems = [
-  'system-context',
-  'app-architecture',
-  'backend-runtime',
-  'site-functionality',
-];
+const diagramStems = DIAGRAM_STEMS;
 
 function filesBelow(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -108,11 +103,6 @@ function assertSanitizedText(path: string, extraPatterns: ForbiddenPattern[] = [
 
 for (const sourcePath of publicSourcePaths) assertSanitizedText(sourcePath);
 
-const sharedInputs = [
-  join(architectureDir, 'mermaid-config.json'),
-  join(architectureDir, 'mermaid.css'),
-];
-
 for (const stem of diagramStems) {
   const sourcePath = join(architectureDir, `${stem}.mmd`);
   const source = readFileSync(sourcePath, 'utf8');
@@ -122,10 +112,6 @@ for (const stem of diagramStems) {
   for (const extension of ['svg', 'png']) {
     const outputPath = join(architectureDir, `${stem}.${extension}`);
     assert(existsSync(outputPath), `${stem}.${extension} has not been rendered`);
-    assert(
-      renderedFrom(repositoryRoot, outputPath, [sourcePath, ...sharedInputs]),
-      `${stem}.${extension} is older than its source or shared styles`,
-    );
   }
 }
 
@@ -133,8 +119,9 @@ const accessSvgPath = join(architectureDir, 'site-access.svg');
 const accessPngPath = join(architectureDir, 'site-access.png');
 assert(existsSync(accessSvgPath), 'site-access.svg has not been rendered');
 assert(existsSync(accessPngPath), 'site-access.png has not been rendered');
-assert(renderedFrom(repositoryRoot, accessSvgPath, [accessSourcePath]), 'site-access.svg is older than its source');
-assert(renderedFrom(repositoryRoot, accessPngPath, [accessSvgPath]), 'site-access.png is older than its SVG');
+// Each image is the render of its current source and shared styles.
+const renderProblemList = renderProblems(architectureDir);
+assert(renderProblemList.length === 0, renderProblemList.join('\n'));
 const accessSvg = readFileSync(accessSvgPath, 'utf8');
 assert(accessSvg.includes('<title id="title">'), 'site-access.svg is missing an accessible title');
 assert(accessSvg.includes('<desc id="description">'), 'site-access.svg is missing an accessible description');

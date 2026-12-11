@@ -54,4 +54,5 @@ node docs/architecture/site-access.ts
   "file://${REPO_ROOT}/docs/architecture/site-access.svg" \
   >/dev/null 2>&1
 
+node docs/architecture/rendered.ts
 node docs/architecture/verify.ts

@@ -148,8 +148,9 @@ test('the README documents the current routine release without completed migrati
   const loginScript = (JSON.parse(await readFile(packageUrl, 'utf8')) as {scripts: Record<string, string>}).scripts['pages:login'];
   const wrangler = /wrangler@\S+/.exec(loginScript)?.[0];
   assert.ok(wrangler !== undefined, loginScript);
-  assert.ok(
-    deployment.includes(`log in instead with\n\`npm exec --package ${wrangler} -- wrangler login\``),
+  assert.match(
+    deployment,
+    new RegExp(`log in instead with\\s+\`npm exec --package ${wrangler.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} -- wrangler login\``),
     `the README's login remedy names ${wrangler}`,
   );
   // Activation's own login check, which the script pins below.
