@@ -8,7 +8,10 @@ import { timerAccept, timerContext } from './functions.ts';
 //
 // A gen1 instance serves one request at a time: a tap sent while the
 // warm-up is still in flight finds the warm instance busy and boots a second
-// one. The real call therefore waits for the warm-up to settle first.
+// one. The real call therefore waits for the warm-up to settle first, but
+// no longer than a cold boot takes: a hung warm-up must not hold every
+// accept, stops included, for its own ten-second deadline.
+export const WARMUP_WAIT_MS = 2_500;
 const ACCEPT_INTERVAL_MS = 5 * 60 * 1000;
 let acceptWarmedAt = 0;
 let acceptWarming: Promise<void> = Promise.resolve();
@@ -62,18 +65,25 @@ export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): 
   if (prefetchContext && !usable(context, now)) context = fetchContext(now);
 }
 
-// Settles when the latest accept warm-up has; never rejects.
+// Settles when the latest accept warm-up has, or after WARMUP_WAIT_MS;
+// never rejects.
 export function acceptWarmupSettled(): Promise<void> {
-  return acceptWarming;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<void>((resolve) => (timer = setTimeout(resolve, WARMUP_WAIT_MS)));
+  return Promise.race([acceptWarming, cap]).then(() => clearTimeout(timer));
 }
 
 // The running activity for a start: a fresh or in-flight prefetch, else a
 // new request. A snapshot answers one start, since the start (or a timer
-// from another device) changes what is running.
+// from another device) changes what is running. A prefetch that fails in
+// flight is asked once more on the tap: it often went out on
+// visibilitychange over sockets iOS had already dropped, and its failure
+// says nothing about whether Threeggle is reachable now.
 export function timerContextForStart(now = Date.now()): Promise<unknown> {
   const cached = context;
   context = null;
-  return usable(cached, now) ? cached.request : fetchContext(now).request;
+  if (!usable(cached, now)) return fetchContext(now).request;
+  return cached.request.catch(() => fetchContext(Date.now()).request);
 }
 
 export function forgetTimerContext(): void {

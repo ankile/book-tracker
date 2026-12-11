@@ -21,17 +21,32 @@ class FakeRequest<T> {
     });
     return this;
   }
+  fail(error: DOMException) {
+    queueMicrotask(() => {
+      this.error = error;
+      this.onerror?.();
+    });
+    return this;
+  }
 }
+const lost = () => new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
 class FakeTransaction {
   oncomplete: (() => void) | null = null;
   onerror: (() => void) | null = null;
   onabort: (() => void) | null = null;
   error: DOMException | null = null;
   aborted = false;
-  constructor() {
+  // WebKit after a lost server connection: every request and the
+  // transaction fail with UnknownError, and nothing is written.
+  readonly failure: DOMException | null;
+  constructor(failure: DOMException | null = null) {
+    this.failure = failure;
     // Completes after the requests queued in this turn and their callbacks.
     setTimeout(() => {
-      if (!this.aborted) this.oncomplete?.();
+      if (this.failure) {
+        this.error = this.failure;
+        this.onerror?.();
+      } else if (!this.aborted) this.oncomplete?.();
     }, 0);
   }
   abort() {
@@ -39,6 +54,14 @@ class FakeTransaction {
     queueMicrotask(() => this.onabort?.());
   }
   objectStore() {
+    const failure = this.failure;
+    if (failure)
+      return {
+        get: () => new FakeRequest<unknown>(),
+        put: () => new FakeRequest<undefined>(),
+        delete: () => new FakeRequest<undefined>(),
+        getAll: () => new FakeRequest<unknown[]>().fail(failure),
+      };
     return {
       get: (key: Key) => new FakeRequest<unknown>().succeed(rows.get(keyOf(key))),
       put: (value: { uid: string; id: string }) => {
@@ -57,6 +80,7 @@ class FakeTransaction {
   }
 }
 let refused = 0;
+let failTransactions = 0;
 class FakeDatabase {
   closed = false;
   onclose: (() => void) | null = null;
@@ -66,6 +90,10 @@ class FakeDatabase {
       refused++;
       throw new DOMException('The database connection is closing.', 'InvalidStateError');
     }
+    if (failTransactions > 0) {
+      failTransactions--;
+      return new FakeTransaction(lost());
+    }
     return new FakeTransaction();
   }
   close() {
@@ -74,14 +102,19 @@ class FakeDatabase {
   createObjectStore() {}
 }
 const connections: FakeDatabase[] = [];
-let failNextOpen = false;
+let failOpens = 0;
+let throwNextOpen = false;
 const indexedDB = {
   open() {
+    if (throwNextOpen) {
+      throwNextOpen = false;
+      throw new DOMException('IndexedDB is not allowed here.', 'SecurityError');
+    }
     const request = new FakeRequest<FakeDatabase>();
     setTimeout(() => {
-      if (failNextOpen) {
-        failNextOpen = false;
-        request.error = new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+      if (failOpens > 0) {
+        failOpens--;
+        request.error = lost();
         request.onerror?.();
         return;
       }
@@ -157,15 +190,48 @@ test('a version change closes and forgets the connection', async () => {
   assert.equal(connections.length, before + 1);
 });
 
-test('a failed open is not cached', async () => {
+test('a failed open is retried once, and a second failure is not cached', async () => {
+  const forgetCurrent = () => {
+    const current = connections.at(-1)!;
+    current.closed = true;
+    current.onclose?.();
+  };
+  forgetCurrent();
+  failOpens = 1;
+  let before = connections.length;
+  await ids();
+  assert.equal(connections.length, before + 1, 'the retry opened');
+
+  forgetCurrent();
+  failOpens = 2;
+  await assert.rejects(listOutbox('reader'), /Indexed Database server lost/);
+  before = connections.length;
+  await ids();
+  assert.equal(connections.length, before + 1, 'the next call opens again');
+});
+
+test('an open that throws synchronously is not cached', async () => {
   const current = connections.at(-1)!;
   current.closed = true;
   current.onclose?.();
-  failNextOpen = true;
-  await assert.rejects(listOutbox('reader'), /Indexed Database server lost/);
+  throwNextOpen = true;
+  await assert.rejects(listOutbox('reader'), /not allowed/);
   const before = connections.length;
   await ids();
   assert.equal(connections.length, before + 1, 'the next call opens again');
+});
+
+test('a transaction that fails with UnknownError is reopened once', async () => {
+  const before = connections.length;
+  failTransactions = 1;
+  const written = crypto.randomUUID();
+  await putOutbox(record(written));
+  assert.equal(connections.length, before + 1, 'one fresh connection');
+  assert.ok((await ids()).includes(written));
+
+  failTransactions = 1;
+  assert.ok((await ids()).includes(written), 'a failed read is retried too');
+  assert.equal(connections.length, before + 2);
 });
 
 test('other transaction failures are not retried', async () => {

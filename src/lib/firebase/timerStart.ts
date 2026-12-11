@@ -12,9 +12,12 @@ import { timerContextForStart } from "./timerWarmup.ts";
 import { addError } from "../stores/errors.ts";
 
 // Context failures that say nothing about the running activity: no route to
-// the server, the client deadline, a server-side throw (Threeggle down or
-// timing out), or the context quota. The start then takes the path an
-// offline tap takes: a local timer whose interval is exported on stop.
+// the server (the SDK reports a failed fetch as internal), the client
+// deadline, a server-side throw (Threeggle down or timing out), or the
+// platform's 429 when every one of the callable's instances is busy (the SDK
+// maps it to resource-exhausted; the context callable keeps no quota of its
+// own). The start then takes the path an offline tap takes: a local timer
+// whose interval is exported on stop.
 const UNREACHABLE = [
   "functions/unavailable",
   "functions/deadline-exceeded",
@@ -77,9 +80,12 @@ export async function startTimerV2(input: {
   // so a stale snapshot costs one more round trip, never a wrong switch.
   for (;;) {
     const { intent, delivery } = await submit("accept", expected);
+    // A pending or rejected delivery has no receipt to read yet. A refusal
+    // that lands later, and a receipt that cannot be read now, are surfaced
+    // by the recovery pass (surfaceRefusedStarts).
     if ((await delivery) !== "accepted") return;
     const refused = await refusedStart(uid, intent.operationId);
-    if (refused === null) return;
+    if (refused === null || refused === "unknown") return;
     // Nothing started remotely and the receipt says so, so there is no
     // remote outcome to check: settle the refused row instead of leaving it
     // in the recovery list.

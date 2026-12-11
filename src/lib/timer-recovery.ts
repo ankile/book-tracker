@@ -1,8 +1,13 @@
+import { FirebaseError } from "firebase/app";
 import { auth } from "./firebase/auth.ts";
 import { Database } from "./firebase/db.ts";
 import type { UserDocument } from "./firebase/decoders.ts";
 import { timerSweep } from "./firebase/functions.ts";
-import { isTimerV2, reconcileTimerOutbox } from "./firebase/timeTracking.ts";
+import {
+  isTimerV2,
+  reconcileTimerOutbox,
+  surfaceRefusedStarts,
+} from "./firebase/timeTracking.ts";
 import { listOutbox } from "./firebase/timerOutbox.ts";
 import type { Book } from "./interfaces/book.ts";
 import { addError } from "./stores/errors.ts";
@@ -38,19 +43,35 @@ export function startTimerRecovery(uid: string): () => void {
       running ||
       !navigator.onLine ||
       document.visibilityState !== "visible" ||
-      auth.currentUser?.uid !== uid ||
-      // Run once the profile and books are known; their first snapshot
-      // starts the pass.
-      user === undefined ||
-      books === undefined
+      auth.currentUser?.uid !== uid
     )
       return;
     running = true;
     try {
-      if (!recoveryNeeded((await listOutbox(uid)).length, user, books)) return;
+      // Saved operations replay whatever the listeners do. Only the
+      // nothing-saved shortcut needs the profile and books, so it waits for
+      // their first snapshot, which starts the pass again.
+      const saved = (await listOutbox(uid)).length;
+      if (
+        saved === 0 &&
+        (user === undefined ||
+          books === undefined ||
+          !recoveryNeeded(0, user, books))
+      )
+        return;
       await reconcileTimerOutbox(uid);
-      if (!stopped && navigator.onLine && auth.currentUser?.uid === uid)
-        await timerSweep({});
+      if (!stopped && navigator.onLine && auth.currentUser?.uid === uid) {
+        // The sweep runs on the server whether or not this client waits for
+        // it; at its deadline the next pass picks up whatever is left.
+        await timerSweep({}).catch((error: unknown) => {
+          if (
+            !(error instanceof FirebaseError) ||
+            error.code !== "functions/deadline-exceeded"
+          )
+            throw error;
+        });
+        await surfaceRefusedStarts(uid);
+      }
     } catch {
       if (!stopped && auth.currentUser?.uid === uid) {
         addError(
@@ -77,6 +98,7 @@ export function startTimerRecovery(uid: string): () => void {
     books = value;
     if (first) void recover();
   });
+  void recover();
   window.addEventListener("online", recover);
   document.addEventListener("visibilitychange", foreground);
   const interval = window.setInterval(recover, 300_000);

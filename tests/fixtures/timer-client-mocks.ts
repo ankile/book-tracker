@@ -13,6 +13,10 @@ export const state = {
   docs: new Map<string, Record<string, unknown>>(),
   outbox: new Map<string, unknown>(),
   batches: [] as unknown[][],
+  // Paths getDocFromServer was asked for, and reads that answer with a
+  // promise of the test's choosing (one that hangs or rejects) instead.
+  reads: [] as string[],
+  readOverrides: new Map<string, () => Promise<never>>(),
 };
 export function reset(): void {
   state.calls.length = 0;
@@ -20,6 +24,8 @@ export function reset(): void {
   state.docs.clear();
   state.outbox.clear();
   state.batches.length = 0;
+  state.reads.length = 0;
+  state.readOverrides.clear();
 }
 
 // functions.ts
@@ -68,13 +74,40 @@ export function withTimerLock<T>(_uid: string, work: () => Promise<T>): Promise<
 export function doc(_db: unknown, ...segments: string[]): { path: string } {
   return { path: segments.join('/') };
 }
-export async function getDocFromServer(ref: { path: string }) {
-  const data = state.docs.get(ref.path);
+function snapshot(data: Record<string, unknown> | undefined) {
   return {
     exists: () => data !== undefined,
     get: (field: string) => data?.[field],
     data: () => data,
   };
+}
+export async function getDocFromServer(ref: { path: string }) {
+  state.reads.push(ref.path);
+  const override = state.readOverrides.get(ref.path);
+  if (override) return override();
+  return snapshot(state.docs.get(ref.path));
+}
+type Filter = { field: string; value: unknown };
+export function collection(_db: unknown, ...segments: string[]): { path: string } {
+  return { path: segments.join('/') };
+}
+export function where(field: string, _op: '==', value: unknown): Filter {
+  return { field, value };
+}
+export function limit(count: number): { limit: number } {
+  return { limit: count };
+}
+export function query(ref: { path: string }, ...constraints: (Filter | { limit: number })[]) {
+  return { path: ref.path, filters: constraints.filter((c): c is Filter => 'field' in c) };
+}
+// Equality filters over the documents directly inside the collection.
+export async function getDocsFromServer(q: { path: string; filters: Filter[] }) {
+  const docs = [...state.docs.entries()]
+    .filter(([path, data]) =>
+      path.startsWith(`${q.path}/`) && !path.slice(q.path.length + 1).includes('/') &&
+      q.filters.every((filter) => data[filter.field] === filter.value))
+    .map(([, data]) => snapshot(data));
+  return { docs };
 }
 export function writeBatch() {
   const ops: unknown[] = [];

@@ -673,7 +673,11 @@
         <strong>{row.intent.description}</strong>
         <p>Saved on this device · {row.state}</p>
         <p>{row.intent.start}{row.intent.end ? ` to ${row.intent.end}` : ""}</p>
-        {#if row.state === "recovery"}<p>
+        {#if row.state === "recovery" && row.errorCode === "stale_start"}<p>
+            This start could not be sent within two minutes of the tap, so it
+            was not started late. Start the timer again from your reading list
+            if you are still reading, then discard this copy.
+          </p>{:else if row.state === "recovery"}<p>
             The original connection or timer changed. This interval will not be
             sent to your current connection automatically.
           </p>{/if}
@@ -693,7 +697,7 @@
                 class="secondary-button"
                 disabled={busy}
                 onclick={() => recoverReading(row)}>Open reading form</button
-              >{/if}<button
+              >{/if}{#if row.errorCode !== "stale_start"}<button
               type="button"
               class="secondary-button"
               disabled={busy}
@@ -706,7 +710,7 @@
                   });
                   await reconcileTimerOutbox(uid);
                 })}>Retry original operation</button
-            ><button type="button" class="secondary-button" disabled={busy} onclick={() => discard(row)}
+            >{/if}<button type="button" class="secondary-button" disabled={busy} onclick={() => discard(row)}
               >Discard device copy</button
             >{/if}
         </div>

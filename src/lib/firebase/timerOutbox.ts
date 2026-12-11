@@ -22,6 +22,8 @@ export type OutboxRecord = {
 // to Indexed Database server lost"), a newer schema in another tab asks this
 // one to close, and a failed open must not stay cached. Without that, every
 // later transaction throws InvalidStateError until the app is force-quit.
+// A failed open is forgotten whether it fails through onerror or throws
+// synchronously from indexedDB.open.
 let opened: Promise<IDBDatabase> | undefined;
 function database(): Promise<IDBDatabase> {
   if (opened !== undefined) return opened;
@@ -42,12 +44,10 @@ function database(): Promise<IDBDatabase> {
       };
       resolve(connection);
     };
-    request.onerror = () => {
-      forget(opening);
-      reject(request.error);
-    };
+    request.onerror = () => reject(request.error);
   });
   opened = opening;
+  opening.catch(() => forget(opening));
   return opening;
 }
 function forget(connection: Promise<IDBDatabase>): void {
@@ -55,13 +55,17 @@ function forget(connection: Promise<IDBDatabase>): void {
 }
 // A connection the browser closed without a close event (WebKit after
 // suspension) only shows itself when a transaction is refused with
-// InvalidStateError. Nothing was written then, so reopen once and run again.
+// InvalidStateError, or fails with UnknownError ("Connection to Indexed
+// Database server lost") from its error event or from the open itself. A
+// failed transaction wrote nothing, and every operation here is idempotent,
+// so reopen once and run again.
+const LOST_CONNECTION = ["InvalidStateError", "UnknownError"];
 async function withDatabase<T>(work: (db: IDBDatabase) => Promise<T>): Promise<T> {
   const connection = database();
   try {
     return await work(await connection);
   } catch (error) {
-    if (!(error instanceof DOMException) || error.name !== "InvalidStateError")
+    if (!(error instanceof DOMException) || !LOST_CONNECTION.includes(error.name))
       throw error;
     forget(connection);
     return work(await database());
