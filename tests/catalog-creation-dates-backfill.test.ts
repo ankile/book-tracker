@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Timestamp } from 'firebase-admin/firestore';
-import { planCatalogCreatedAt } from '../catalog-creation-dates-backfill.ts';
-import type { CreatorBook } from '../catalog-creator-backfill.ts';
+import { planCatalogCreatedAt } from '../scripts/migrations/catalog-creation-dates-backfill.ts';
+import type { CreatorBook } from '../scripts/migrations/catalog-creator-backfill.ts';
 
 type Doc = Record<string, unknown>;
 

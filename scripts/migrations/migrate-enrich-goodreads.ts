@@ -17,17 +17,17 @@
 // Data is read from the page's schema.org JSON-LD, which is far more
 // stable than the surrounding markup, plus the genre list.
 //
-//   node migrate-enrich-goodreads.ts                    # emulator dry-run
-//   node migrate-enrich-goodreads.ts --apply            # emulator apply
-//   node migrate-enrich-goodreads.ts --prod             # prod dry-run
-//   node migrate-enrich-goodreads.ts --prod --apply     # prod apply (typed confirm)
+//   node scripts/migrations/migrate-enrich-goodreads.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-enrich-goodreads.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-enrich-goodreads.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-enrich-goodreads.ts --prod --apply     # prod apply (typed confirm)
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { normalizeIsbn } from './src/lib/utils/isbn.ts';
-import { EMPTY_METADATA, METADATA_FIELDS } from './src/lib/utils/bookMetadata.ts';
-import { mergeMetadata } from './src/lib/utils/googleBooks.ts';
-import { goodreadsIsbnUrl, parseGoodreadsHtml } from './src/lib/utils/goodreads.ts';
-import type { BookLookupResult, BookMetadataPatch } from './src/lib/interfaces/metadata.ts';
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { normalizeIsbn } from '../../src/lib/utils/isbn.ts';
+import { EMPTY_METADATA, METADATA_FIELDS } from '../../src/lib/utils/bookMetadata.ts';
+import { mergeMetadata } from '../../src/lib/utils/googleBooks.ts';
+import { goodreadsIsbnUrl, parseGoodreadsHtml } from '../../src/lib/utils/goodreads.ts';
+import type { BookLookupResult, BookMetadataPatch } from '../../src/lib/interfaces/metadata.ts';
 import { bookLookupCache } from './migration-api-envelopes.ts';
 
 // A real browser UA: Goodreads serves a JS shell to unknown agents, and

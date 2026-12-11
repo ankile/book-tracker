@@ -2,11 +2,11 @@
 // update documents, with the same emulator-first and dry-run safeguards as
 // every other migration in this toolbox.
 //
-//   node migrate-add-owner.ts                    # emulator dry-run
-//   node migrate-add-owner.ts --apply            # emulator apply
-//   node migrate-add-owner.ts --prod             # prod dry-run
-//   node migrate-add-owner.ts --prod --apply     # prod apply (typed confirm)
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
+//   node scripts/migrations/migrate-add-owner.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-add-owner.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-add-owner.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-add-owner.ts --prod --apply     # prod apply (typed confirm)
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 const { db } = await connect({ ...flags, confirmWrite: flags.apply });

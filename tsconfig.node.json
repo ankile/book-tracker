@@ -14,6 +14,8 @@
   },
   "include": [
     "*.ts",
+    "scripts/**/*.ts",
+    "cloudflare/*.ts",
     "docs/architecture/*.ts",
     "diagnostics/*.ts",
     "tests/**/*.ts"

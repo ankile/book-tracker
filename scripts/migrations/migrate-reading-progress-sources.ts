@@ -1,11 +1,11 @@
 // One-time progress-provenance backfill for existing books.
 //
-//   node migrate-reading-progress-sources.ts
-//   node migrate-reading-progress-sources.ts --apply
-//   node migrate-reading-progress-sources.ts --prod
-//   node migrate-reading-progress-sources.ts --prod --apply
-import {parseFlags, connect} from './migrate-lib.ts';
-import {planReadingProgressSource} from './reading-progress-source-migration.ts';
+//   node scripts/migrations/migrate-reading-progress-sources.ts
+//   node scripts/migrations/migrate-reading-progress-sources.ts --apply
+//   node scripts/migrations/migrate-reading-progress-sources.ts --prod
+//   node scripts/migrations/migrate-reading-progress-sources.ts --prod --apply
+import {parseFlags, connect} from '../../migrate-lib.ts';
+import {planReadingProgressSource} from '../../reading-progress-source-migration.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 if (flags.rest.length > 0) throw new Error(`unexpected arguments: ${flags.rest.join(' ')}`);

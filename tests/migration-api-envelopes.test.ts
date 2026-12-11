@@ -6,7 +6,7 @@ import {
   googleBooksVolume,
   nbSearchItem,
   openLibraryRecord,
-} from '../migration-api-envelopes.ts';
+} from '../scripts/migrations/migration-api-envelopes.ts';
 
 const cachedLookup = {
   title: 'Circe',

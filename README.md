@@ -230,12 +230,13 @@ Root package commands:
 | `npm run test:bundle` | JavaScript and CSS bundle budgets |
 | `npm run test:e2e` | Browser tests against local emulators |
 | `npm run test:e2e:browser` | Run Playwright against an already running test environment |
-| `npm run pages:assemble` | Assemble the Cloudflare Pages upload directory (`.pages-dist/`: the build plus the worker) |
-| `npm run pages:deploy` | Assemble and deploy the site to Cloudflare Pages with the pinned wrangler |
-| `npm run pages:purge` | Purge the Cloudflare edge cache so a release is visible before the TTL expires |
-| `npm run deploy:backend` | Deploy the backend (functions, rules, indexes) with the pinned Firebase CLI |
-| `npm run release` | Routine release: `pages:deploy`, then `deploy:backend`, then `release:verify` |
-| `npm run release:verify` | Check that the live profile renderer and the live site were released from `HEAD` and agree on the app bundle |
+| `npm run pages:assemble` | Assemble the Cloudflare Pages upload directory (`.pages-dist/`: the build, the live release's bundle files the build lacks, and the worker) |
+| `npm run pages:deploy` | Check the tree, then assemble and deploy the site to Cloudflare Pages with the pinned wrangler |
+| `npm run pages:purge` | Purge the Cloudflare edge cache so a release is visible before the TTL expires; fails on any non-success answer |
+| `npm run deploy:backend` | Check the tree, then deploy the backend (functions, rules, indexes) with the pinned Firebase CLI |
+| `npm run release` | Routine release: `pages:deploy`, then `deploy:backend`, then `pages:purge`, then `release:verify` |
+| `npm run release:guard` | Refuse to deploy from a tree with uncommitted changes, or without the committed Functions environment naming the time-tracking endpoint |
+| `npm run release:verify` | Check that the live profile renderer, the edge's copy of a profile and the live site were released from `HEAD` and agree on the app bundle |
 | `node docs/architecture/verify.ts` | Route coverage, image freshness, and map sanitization |
 
 Functions package commands:
@@ -280,7 +281,15 @@ For a routine release:
 7. Release with `npm run release`, then follow the private verification and
    rollback runbooks. It runs `npm run pages:deploy` (the site, to Cloudflare
    Pages), then `npm run deploy:backend` (the pinned firebase-tools@15.24.0
-   CLI), then `npm run release:verify`.
+   CLI), then `npm run pages:purge`, then `npm run release:verify`.
+
+A release ships only what is committed. `pages:deploy` and `deploy:backend`
+each start with `npm run release:guard`, which refuses a working tree with
+staged, unstaged or untracked changes (ignored files aside), so commit the
+source and the generated artifacts first, as above. The guard also refuses a
+backend deploy unless the committed production Functions environment file
+names the time-tracking endpoint: that file holds only the public endpoint
+URL, and secrets never go there.
 
 ```bash
 npm run release
@@ -298,10 +307,24 @@ last given, so release both together, never one by itself. A site-only release
 leaves the renderer's shell pointing at bundle files the site no longer serves,
 and every direct load of a profile URL is then blank (2026-09-21). `npm run
 release:verify` fails in that state: it reads a rendered profile from the
-renderer's own origin, the site's index page, and the shell at `HEAD`, and
-requires all three to reference the same bundle files, each of which the site
-must serve as an asset rather than as the application shell. Run it on its own
-whenever the two sides may have drifted. `deploy:backend` also republishes the
+renderer's own origin and again through the site's edge, the site's index
+page, and the shell at `HEAD`, and requires all four to reference the same
+bundle files, each of which the site must serve as an asset rather than as
+the application shell. Run it on its own whenever the two sides may have
+drifted.
+
+Even a release of both is not atomic: while the backend deploy runs, the
+renderer still serves the previous shell, and the edge and browsers keep a
+rendered profile for a few minutes after it. `npm run pages:assemble`
+therefore carries the live release's bundle files into the upload (read from
+the live site, so a fresh clean worktree carries the same files), and the
+site keeps serving them until the next release replaces them. Only the
+immediately previous release is carried. If an earlier mistake already left
+the renderer referencing files the site no longer has, the assembly fails;
+`CARRY_OVER_SKIP_RENDERER=1 npm run release` then carries the site's own
+release only. `pages:purge` runs after the backend deploy so the edge
+drops the previous rendered profiles at once; it needs a Cloudflare API
+token with cache-purge permission in `CLOUDFLARE_API_TOKEN`. `deploy:backend` also republishes the
 retired Firebase Hosting site, which only redirects to the canonical domain. A
 routine release must not rerun database migrations, legacy configuration
 exports, or completed rollout steps.
@@ -319,14 +342,15 @@ book-tracker/
 │   └── routes/              SvelteKit pages
 ├── static/                  Static assets served from the site root (keep them small)
 ├── docs/screenshots/        README screenshots, not deployed
-├── cloudflare/              Pages worker (routing, renderer proxy, edge cache, header policy, /__/auth/* hop to the Hosting action page) and its assembly script
+├── cloudflare/              Pages worker (routing, renderer proxy, edge cache, header policy, /__/auth/* hop to the Hosting action page), its assembly script and the previous-release carry-over
 ├── hosting-retired/         Redirect-only content for the retired Firebase Hosting site
 ├── functions/
 │   ├── src/                 Backend services and event handlers
 │   └── test/                Functions tests
 ├── tests/                   App, rules, migration, PWA, and artifact tests
 ├── docs/architecture/       Sanitized map sources and rendered images
-├── migrate-*.ts             One-time and maintenance migration tools
+├── scripts/migrations/      One-time and maintenance migration tools and their planners
+├── migrate-lib.ts           Target selection and connection helpers for migrations and db-*.ts
 ├── db-audit.ts              Read-only data consistency audit
 ├── db-snapshot.ts           Snapshot tool used before migrations
 ├── MIGRATIONS.md            Public-safe migration procedure and status ledger

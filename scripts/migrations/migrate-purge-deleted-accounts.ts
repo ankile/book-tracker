@@ -19,13 +19,13 @@
 // playbook says — this is the one migration that is not reversible from
 // the database itself.
 //
-//   node migrate-purge-deleted-accounts.ts <uid>                  # emulator dry-run
-//   node migrate-purge-deleted-accounts.ts <uid> --apply          # emulator apply
-//   node migrate-purge-deleted-accounts.ts <uid> --prod           # prod dry-run
-//   node migrate-purge-deleted-accounts.ts <uid> --prod --apply   # prod apply (typed confirm)
+//   node scripts/migrations/migrate-purge-deleted-accounts.ts <uid>                  # emulator dry-run
+//   node scripts/migrations/migrate-purge-deleted-accounts.ts <uid> --apply          # emulator apply
+//   node scripts/migrations/migrate-purge-deleted-accounts.ts <uid> --prod           # prod dry-run
+//   node scripts/migrations/migrate-purge-deleted-accounts.ts <uid> --prod --apply   # prod apply (typed confirm)
 import { getAuth } from 'firebase-admin/auth';
 import type { DocumentReference } from 'firebase-admin/firestore';
-import { parseFlags, connect, batcher, openDatabase } from './migrate-lib.ts';
+import { parseFlags, connect, batcher, openDatabase } from '../../migrate-lib.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 if (flags.rest.length !== 1) throw new Error('usage: migrate-purge-deleted-accounts.ts <uid> [--prod] [--apply]');

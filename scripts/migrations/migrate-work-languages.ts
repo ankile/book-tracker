@@ -5,12 +5,12 @@
 // field, and a book that carries a language or '' where nothing better is
 // known, are left alone, so a rerun plans nothing.
 //
-//   node migrate-work-languages.ts                 # emulator dry-run
-//   node migrate-work-languages.ts --apply         # emulator apply
-//   node migrate-work-languages.ts --prod          # prod dry-run
-//   node migrate-work-languages.ts --prod --apply  # prod apply (typed confirm)
+//   node scripts/migrations/migrate-work-languages.ts                 # emulator dry-run
+//   node scripts/migrations/migrate-work-languages.ts --apply         # emulator apply
+//   node scripts/migrations/migrate-work-languages.ts --prod          # prod dry-run
+//   node scripts/migrations/migrate-work-languages.ts --prod --apply  # prod apply (typed confirm)
 import { planWorkLanguages, type LanguageBook } from './work-language-backfill.ts';
-import { connect, parseFlags } from './migrate-lib.ts';
+import { connect, parseFlags } from '../../migrate-lib.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 if (flags.rest.length > 0) throw new Error(`unexpected arguments ${flags.rest.join(' ')}`);

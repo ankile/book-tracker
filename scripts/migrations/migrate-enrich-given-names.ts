@@ -25,13 +25,13 @@
 // reverts a name via merge-upsert, the audit's name-parts-mismatch
 // catches it (givenName survives the merge, the join no longer matches).
 //
-//   node migrate-enrich-given-names.ts                    # emulator dry-run
-//   node migrate-enrich-given-names.ts --apply            # emulator apply
-//   node migrate-enrich-given-names.ts --prod             # prod dry-run
-//   node migrate-enrich-given-names.ts --prod --apply     # prod apply (typed confirm)
+//   node scripts/migrations/migrate-enrich-given-names.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-enrich-given-names.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-enrich-given-names.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-enrich-given-names.ts --prod --apply     # prod apply (typed confirm)
 import { FieldValue } from 'firebase-admin/firestore';
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { joinPersonName } from './src/lib/utils/authors.ts';
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { joinPersonName } from '../../src/lib/utils/authors.ts';
 
 const OWNER_UID = '1Cf0CaNfgnVSvTrF5dYjzRd9Xri2';
 

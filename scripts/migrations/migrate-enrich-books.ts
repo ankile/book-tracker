@@ -15,19 +15,19 @@
 //
 // Dry runs fetch for real so every line previews the actual values.
 //
-//   node migrate-enrich-books.ts                    # emulator dry-run
-//   node migrate-enrich-books.ts --apply            # emulator apply
-//   node migrate-enrich-books.ts --prod             # prod dry-run
-//   node migrate-enrich-books.ts --prod --apply     # prod apply (typed confirm)
+//   node scripts/migrations/migrate-enrich-books.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-enrich-books.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-enrich-books.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-enrich-books.ts --prod --apply     # prod apply (typed confirm)
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { normalizeIsbn } from './src/lib/utils/isbn.ts';
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { normalizeIsbn } from '../../src/lib/utils/isbn.ts';
 import {
   parseOpenLibraryBook,
   EMPTY_METADATA,
   METADATA_FIELDS,
-} from './src/lib/utils/bookMetadata.ts';
-import type { BookLookupResult, BookMetadata } from './src/lib/interfaces/metadata.ts';
+} from '../../src/lib/utils/bookMetadata.ts';
+import type { BookLookupResult, BookMetadata } from '../../src/lib/interfaces/metadata.ts';
 import { bookLookupCache, openLibraryRecord } from './migration-api-envelopes.ts';
 
 // Open Library asks polite bulk users to identify themselves.

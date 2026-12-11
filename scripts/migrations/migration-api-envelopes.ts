@@ -1,5 +1,5 @@
-import type {BookLookupResult} from "./src/lib/interfaces/metadata.ts";
-import {normalizeIsbn} from "./src/lib/utils/isbn.ts";
+import type {BookLookupResult} from "../../src/lib/interfaces/metadata.ts";
+import {normalizeIsbn} from "../../src/lib/utils/isbn.ts";
 
 type JsonObject = Record<string, unknown>;
 

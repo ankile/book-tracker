@@ -3,16 +3,16 @@
 // updatedAt, createdAt, or any update row. Idempotent: a second apply
 // stamps nothing. See finished-at-migration.ts for the rule.
 //
-//   node migrate-finished-at.ts                    # emulator dry-run
-//   node migrate-finished-at.ts --apply            # emulator apply
-//   node migrate-finished-at.ts --prod             # prod dry-run
-//   node migrate-finished-at.ts --prod --apply     # prod apply (typed confirm)
+//   node scripts/migrations/migrate-finished-at.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-finished-at.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-finished-at.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-finished-at.ts --prod --apply     # prod apply (typed confirm)
 //
 // Every run prints one line per planned stamp (path, ISO date, which rule
 // chose it), REVIEW lines for books with a row newer than the chosen
 // progress row, and a per-user count of stamps by finish year — compare
 // the latter with the "books by year" table on /me before applying.
-import {parseFlags, connect} from './migrate-lib.ts';
+import {parseFlags, connect} from '../../migrate-lib.ts';
 import {planFinishedAt, type FinishedAtSource} from './finished-at-migration.ts';
 
 const flags = parseFlags(process.argv.slice(2));

@@ -13,12 +13,12 @@
 //
 // This script never prints a token; only lengths.
 //
-//   node migrate-toggl-tokens.ts                    # emulator dry-run
-//   node migrate-toggl-tokens.ts --apply            # emulator apply
-//   node migrate-toggl-tokens.ts --prod             # prod dry-run
-//   node migrate-toggl-tokens.ts --prod --apply [--rotate]
+//   node scripts/migrations/migrate-toggl-tokens.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-toggl-tokens.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-toggl-tokens.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-toggl-tokens.ts --prod --apply [--rotate]
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
-import { parseFlags, connect, openDatabase } from './migrate-lib.ts';
+import { parseFlags, connect, openDatabase } from '../../migrate-lib.ts';
 
 const argv = process.argv.slice(2);
 const rotateFlag = argv.includes('--rotate');

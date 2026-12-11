@@ -47,13 +47,13 @@
 //
 // Idempotent: a clean re-run writes 0 ops.
 //
-//   node migrate-author-ids.ts                    # emulator dry-run
-//   node migrate-author-ids.ts --apply            # emulator apply
-//   node migrate-author-ids.ts --prod             # prod dry-run
-//   node migrate-author-ids.ts --prod --apply     # prod apply (typed confirm)
+//   node scripts/migrations/migrate-author-ids.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-author-ids.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-author-ids.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-author-ids.ts --prod --apply     # prod apply (typed confirm)
 import { Timestamp, FieldValue } from 'firebase-admin/firestore';
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { splitAuthors, authorIdFor } from './src/lib/utils/authors.ts';
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { splitAuthors, authorIdFor } from '../../src/lib/utils/authors.ts';
 
 type HistoricalAuthorKind = 'person' | 'entity' | 'placeholder';
 

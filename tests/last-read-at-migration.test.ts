@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {Timestamp} from 'firebase-admin/firestore';
-import {planLastReadAt} from '../last-read-at-migration.ts';
+import {planLastReadAt} from '../scripts/migrations/last-read-at-migration.ts';
 
 const row = (id: string, millis: number, type: 'reading' | 'update', pagesRead: number) => ({
   id,

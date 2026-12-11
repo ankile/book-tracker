@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {Timestamp} from 'firebase-admin/firestore';
-import {planFinishedAt} from '../finished-at-migration.ts';
+import {planFinishedAt} from '../scripts/migrations/finished-at-migration.ts';
 
 const row = (id: string, millis: number, pagesRead: number) => ({
   id,
@@ -65,7 +65,7 @@ test('unfinished and already-stamped books are left alone; malformed rows crash'
 // planner cannot see: tombstoned accounts are skipped before any book is
 // read, and the transaction writes the one field and nothing else.
 test('the driver skips tombstoned accounts and writes only finishedAt', () => {
-  const driver = readFileSync(new URL('../migrate-finished-at.ts', import.meta.url), 'utf8');
+  const driver = readFileSync(new URL('../scripts/migrations/migrate-finished-at.ts', import.meta.url), 'utf8');
   const guard = driver.indexOf("account.get('deletedAt') !== undefined");
   const books = driver.indexOf("user.collection('books')");
   assert.notEqual(guard, -1, 'the driver must skip a tombstoned account');

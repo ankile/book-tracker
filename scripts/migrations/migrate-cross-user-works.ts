@@ -11,10 +11,10 @@
 // Book paths are exact users/{uid}/books/{bookId} paths; there is no fuzzy
 // exception mechanism.
 //
-//   node migrate-cross-user-works.ts [reviewed.json]                 # emulator dry-run
-//   node migrate-cross-user-works.ts [reviewed.json] --apply         # emulator apply
-//   node migrate-cross-user-works.ts [reviewed.json] --prod          # prod dry-run
-//   node migrate-cross-user-works.ts [reviewed.json] --prod --apply  # prod apply (typed confirm)
+//   node scripts/migrations/migrate-cross-user-works.ts [reviewed.json]                 # emulator dry-run
+//   node scripts/migrations/migrate-cross-user-works.ts [reviewed.json] --apply         # emulator apply
+//   node scripts/migrations/migrate-cross-user-works.ts [reviewed.json] --prod          # prod dry-run
+//   node scripts/migrations/migrate-cross-user-works.ts [reviewed.json] --prod --apply  # prod apply (typed confirm)
 //
 // Two more flags:
 //   --expect-overlap-groups=N  refuse to run unless the planner finds exactly
@@ -26,7 +26,7 @@
 //     never a migration target here.
 import { readFileSync } from 'node:fs'
 import { FieldValue, Timestamp, type DocumentReference, type DocumentSnapshot, type Firestore } from 'firebase-admin/firestore'
-import { connect, parseFlags } from './migrate-lib.ts'
+import { connect, parseFlags } from '../../migrate-lib.ts'
 import {
   deterministicCatalogId,
   deterministicSharedWorkOwnerId,
@@ -43,13 +43,13 @@ import {
   assertMigrationSourceVersions,
   OPERATOR_UID,
   type MigrationSeedSource,
-} from './cross-user-work-migration.ts'
+} from '../../cross-user-work-migration.ts'
 import {
   catalogTitleKeys,
   normalizeCatalogAuthorName,
   normalizeCatalogTitle,
-} from './src/lib/utils/catalog.ts'
-import { sharingConsentIsValid } from './sharing-consent.ts'
+} from '../../src/lib/utils/catalog.ts'
+import { sharingConsentIsValid } from '../../sharing-consent.ts'
 
 type CatalogDoc = Record<string, unknown>
 type ExistingCatalog = {

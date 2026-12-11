@@ -8,12 +8,12 @@
 // it when real co-authors remain) and deletes placeholder author docs so
 // autocomplete never suggests them. Idempotent: a clean re-run writes 0.
 //
-//   node migrate-placeholder-authors.ts                    # emulator dry-run
-//   node migrate-placeholder-authors.ts --apply            # emulator apply
-//   node migrate-placeholder-authors.ts --prod             # prod dry-run
-//   node migrate-placeholder-authors.ts --prod --apply     # prod apply
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { joinAuthors } from './src/lib/utils/authors.ts';
+//   node scripts/migrations/migrate-placeholder-authors.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-placeholder-authors.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-placeholder-authors.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-placeholder-authors.ts --prod --apply     # prod apply
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { joinAuthors } from '../../src/lib/utils/authors.ts';
 
 interface LegacyAuthor {
   id: string;

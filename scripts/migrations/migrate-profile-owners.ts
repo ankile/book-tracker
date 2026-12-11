@@ -11,12 +11,12 @@
 // conflict this script must not resolve — it crashes, and an operator
 // decides.
 //
-//   node migrate-profile-owners.ts                    # emulator dry-run
-//   node migrate-profile-owners.ts --apply            # emulator apply
-//   node migrate-profile-owners.ts --prod             # prod dry-run
-//   node migrate-profile-owners.ts --prod --apply     # prod apply (typed confirm)
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { USERNAME_PATTERN } from './rules-shape.ts';
+//   node scripts/migrations/migrate-profile-owners.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-profile-owners.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-profile-owners.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-profile-owners.ts --prod --apply     # prod apply (typed confirm)
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { USERNAME_PATTERN } from '../../rules-shape.ts';
 
 const flags = parseFlags(process.argv.slice(2));
 const { db } = await connect({ ...flags, confirmWrite: flags.apply });

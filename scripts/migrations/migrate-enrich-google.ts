@@ -20,20 +20,20 @@
 //     --account=lars.ankile@gmail.com \
 //     | python3 -c "import json,sys;print(json.load(sys.stdin)['booksapi']['key'])")
 //
-//   node migrate-enrich-google.ts                    # emulator dry-run
-//   node migrate-enrich-google.ts --apply            # emulator apply
-//   node migrate-enrich-google.ts --prod             # prod dry-run
-//   node migrate-enrich-google.ts --prod --apply     # prod apply (typed confirm)
+//   node scripts/migrations/migrate-enrich-google.ts                    # emulator dry-run
+//   node scripts/migrations/migrate-enrich-google.ts --apply            # emulator apply
+//   node scripts/migrations/migrate-enrich-google.ts --prod             # prod dry-run
+//   node scripts/migrations/migrate-enrich-google.ts --prod --apply     # prod apply (typed confirm)
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { parseFlags, connect, batcher } from './migrate-lib.ts';
-import { normalizeIsbn } from './src/lib/utils/isbn.ts';
-import { EMPTY_METADATA, METADATA_FIELDS } from './src/lib/utils/bookMetadata.ts';
+import { parseFlags, connect, batcher } from '../../migrate-lib.ts';
+import { normalizeIsbn } from '../../src/lib/utils/isbn.ts';
+import { EMPTY_METADATA, METADATA_FIELDS } from '../../src/lib/utils/bookMetadata.ts';
 import {
   parseGoogleVolume,
   mergeMetadata,
   GOOGLE_BOOKS_URL,
-} from './src/lib/utils/googleBooks.ts';
-import type { BookLookupResult, BookMetadataPatch } from './src/lib/interfaces/metadata.ts';
+} from '../../src/lib/utils/googleBooks.ts';
+import type { BookLookupResult, BookMetadataPatch } from '../../src/lib/interfaces/metadata.ts';
 import { bookLookupCache, googleBooksVolume } from './migration-api-envelopes.ts';
 
 const KEY = process.env.GOOGLE_BOOKS_KEY;
