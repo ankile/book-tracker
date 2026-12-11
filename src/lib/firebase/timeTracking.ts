@@ -473,6 +473,7 @@ export async function reconcileTimerOutbox(uid: string): Promise<void> {
 // "unknown": the start may well be running, and the recovery pass surfaces
 // a real refusal (surfaceRefusedStarts).
 export const RECEIPT_TIMEOUT_MS = 5_000;
+const receiptTimeout = new Error("The receipt read timed out.");
 export async function refusedStart(
   uid: string,
   operationId: string,
@@ -481,7 +482,7 @@ export async function refusedStart(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error("The receipt read timed out.")),
+      () => reject(receiptTimeout),
       RECEIPT_TIMEOUT_MS,
     );
   });
@@ -490,7 +491,12 @@ export async function refusedStart(
     deadline,
   ]).then(
     (snap) => snap,
-    () => null,
+    // Only a read that did not come back is "unknown"; a refused or broken
+    // one is a bug and is thrown.
+    (error: unknown) => {
+      if (error === receiptTimeout || (error instanceof FirebaseError && error.code === "unavailable")) return null;
+      throw error;
+    },
   );
   clearTimeout(timer);
   if (result === null) return "unknown";
@@ -502,6 +508,10 @@ export async function refusedStart(
     throw new Error("Threeggle refused the start without its running activity.");
   return { current: details.current };
 }
+// Start operations a live tap (startTimerV2) still owns: it reads their
+// receipt, acknowledges a refusal and prompts to switch itself, so the
+// recovery pass must not also report them.
+export const startsInFlight = new Set<string>();
 // A running_changed refusal the tap that sent the start never saw: its
 // delivery hit the client deadline, a concurrent replay delivered it, or the
 // receipt could not be read. Nothing started remotely and the server cleared
@@ -522,19 +532,23 @@ export async function surfaceRefusedStarts(uid: string): Promise<void> {
   for (const snap of rows.docs) {
     const row = decodeQueueV2(snap.data());
     if (row.intent.action !== "start" || row.status !== "terminal") continue;
+    if (startsInFlight.has(row.intent.operationId)) continue;
     const refused = await refusedStart(uid, row.intent.operationId);
     if (refused === "unknown") continue; // the next pass reads it again
     if (refused === null)
       throw new Error("A refused timer start has no refusal receipt.");
-    await timerAcknowledge({
-      operationId: row.intent.operationId,
-      remoteChecked: true,
-    });
+    // The banner goes first: an acknowledge that lands but times out on
+    // the client would otherwise lose it, and the next pass would no longer
+    // find the row. A failed acknowledge costs at most a repeat.
     addError(
       refused.current === null
         ? `Reading “${row.intent.description}” did not start because Threeggle's activity changed. Start it again if you are still reading.`
         : `Threeggle was tracking “${refused.current.description}”, so reading “${row.intent.description}” did not start. Start it again to switch.`,
     );
+    await timerAcknowledge({
+      operationId: row.intent.operationId,
+      remoteChecked: true,
+    });
   }
 }
 export function pendingOperation(

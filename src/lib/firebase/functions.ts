@@ -116,9 +116,10 @@ if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
 // seconds only cuts off requests that were not coming back. accept is safe to
 // time out because the saved outbox row replays the same operation ID, and
 // acknowledge because acknowledging a resolved row again changes nothing.
-// Writes whose repeat is not idempotent (catalog creates, connection and
-// recovery actions in settings) keep the SDK default: a client-side deadline
-// would report a failure for a write that may still land.
+// Writes whose repeat is not idempotent (catalog creates, connection
+// changes, and the settings recovery actions other than acknowledge) keep
+// the SDK default: a client-side deadline would report a failure for a write
+// that may still land.
 export const INTERACTIVE_TIMEOUT_MS = 10_000;
 // The background sweep needs no answer, but recovery holds its run guard
 // while it waits, which would skip foreground and reconnect passes.

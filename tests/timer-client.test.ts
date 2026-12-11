@@ -511,6 +511,82 @@ test('recovery leaves a refused start whose receipt cannot be read for the next 
   assert.deepEqual(get(errors), []);
 });
 
+test('recovery leaves alone rows that are not a terminal start refused as running_changed', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  const otherCode = savedIntent('start', Date.now());
+  refusedRow(otherCode, entry('work', 'Deep work'));
+  state.docs.set(`users/reader/timeTrackingQueue/${otherCode.operationId}`, {
+    ...initialQueue(otherCode, Date.now()), status: 'terminal', errorCode: 'rate_limited', resolution: null,
+  });
+  const stop = savedIntent('stop', Date.now() - 60_000);
+  refusedRow(stop, entry('work', 'Deep work'));
+  const pending = savedIntent('start', Date.now());
+  refusedRow(pending, entry('work', 'Deep work'));
+  state.docs.set(`users/reader/timeTrackingQueue/${pending.operationId}`, {
+    ...initialQueue(pending, Date.now()), status: 'pending', errorCode: 'running_changed', resolution: null,
+  });
+  await recovering(settle);
+  assert.equal(callsNamed('acknowledge').length, 0);
+  assert.deepEqual(get(errors), []);
+});
+
+test('recovery does not report a refusal the tap that sent it is still handling', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  state.handlers.set('context', () => contextAnswer(null));
+  let sent = 0;
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as { intent: TimerIntent };
+    sent += 1;
+    if (sent === 1) refusedRow(intent, entry('work', 'Deep work'));
+    else state.docs.set(`users/reader/timeTrackingResults/${intent.operationId}`, { response: started(intent.operationId) });
+    return { accepted: true, operationId: intent.operationId };
+  });
+  // The tap's own acknowledge is slow; a recovery pass runs meanwhile.
+  const acknowledged = deferred<unknown>();
+  state.handlers.set('acknowledge', () => acknowledged.promise);
+  const { prompts, done } = start(threeggle, [true]);
+  await settle();
+  assert.equal(callsNamed('acknowledge').length, 1, 'the tap is acknowledging its refusal');
+  await recovering(settle);
+  assert.equal(callsNamed('acknowledge').length, 1, 'recovery leaves the row to the tap');
+  acknowledged.resolve({ accepted: true });
+  await done;
+  assert.deepEqual(prompts, ['Deep work']);
+  assert.equal(accepts().length, 2);
+  assert.deepEqual(get(errors), []);
+});
+
+test('a recovered refusal keeps its banner when the acknowledge times out', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  state.handlers.set('acknowledge', () => { throw new FirebaseError('functions/deadline-exceeded', 'deadline'); });
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+  const missed = savedIntent('start', Date.now());
+  refusedRow(missed, entry('work', 'Deep work'));
+  await recovering(settle);
+  assert.ok(get(errors).some((error: { message: string }) =>
+    error.message === 'Threeggle was tracking “Deep work”, so reading “Dune” did not start. Start it again to switch.'));
+});
+
+test('a receipt read the rules refuse is thrown, not treated as unknown', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as { intent: TimerIntent };
+    state.readOverrides.set(`users/reader/timeTrackingResults/${intent.operationId}`,
+      () => Promise.reject(new FirebaseError('permission-denied', 'denied')));
+    return { accepted: true, operationId: intent.operationId };
+  });
+  const { done } = start(threeggle);
+  await assert.rejects(done, /denied/);
+});
+
 // --- Recovery pass --------------------------------------------------------
 
 test('saved operations replay before the profile and books arrive', async () => {

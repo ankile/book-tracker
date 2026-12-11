@@ -325,6 +325,29 @@ test("a redelivered stop_now from a client clock running ahead never stops in th
   assert.equal(store.docs[queuePath]?.status, "synced");
 });
 
+test("a redelivered stop_now keeps an entry Toggl already completed", async (t) => {
+  const running = runningTimer();
+  const stop: TimerIntent = {...running.stop, end: new Date(Math.floor((Date.now() - 60000) / 1000) * 1000).toISOString()};
+  const store = installStore(t, running.docs);
+  assert.ok(await queueModule.acceptTimerIntent(uid, stop, null));
+  // The inline PATCH stopped the entry but its answer was lost.
+  const queuePath = `users/${uid}/timeTrackingQueue/${stop.operationId}`;
+  store.docs[queuePath] = {...store.docs[queuePath], status: "pending", claimedAt: Date.now() - 600000};
+  const stoppedAt = Date.parse(stop.end as string) + 30000;
+  const methods: string[] = [];
+  t.mock.method(global, "fetch", async (_url: string, init: RequestInit) => {
+    methods.push(String(init.method));
+    return json({id: 77, start: stop.start, duration: (stoppedAt - Date.parse(stop.start)) / 1000});
+  });
+  await queueModule.processTimerQueue(uid, stop.operationId);
+  assert.deepEqual(methods, ["GET"], "a completed entry is never stopped again");
+  assert.equal(store.docs[queuePath]?.status, "synced");
+  assert.deepEqual(store.docs[`users/${uid}/timeTrackingResults/${stop.operationId}`]?.interval, {
+    start: stop.start,
+    end: new Date(stoppedAt).toISOString(),
+  });
+});
+
 test("an inline Toggl 429 on a start also becomes a queued retry and leaves the timer starting", {timeout: 5000}, async (t) => {
   const store = installStore(t, {
     ...baseDocs(),
@@ -558,6 +581,7 @@ function manualListener(t: TestContext) {
   t.mock.timers.enable({apis: ["setTimeout", "Date"], now: Date.parse("2026-12-10T12:00:00.000Z")});
   const path = `users/${uid}/timeTrackingQueue/leased`;
   let emit: (value: Data) => void = () => undefined;
+  let fail: (error: Error) => void = () => undefined;
   const listener = {
     path,
     reads: 0,
@@ -566,13 +590,15 @@ function manualListener(t: TestContext) {
       listener.reads += 1;
       return snapshot(path, {status: "pending"});
     },
-    onSnapshot: (next: (snap: FakeSnapshot) => void) => {
+    onSnapshot: (next: (snap: FakeSnapshot) => void, error: (error: Error) => void) => {
       emit = (value) => next(snapshot(path, value));
+      fail = error;
       return () => {
         listener.unsubscribed = true;
       };
     },
     emit: (value: Data) => emit(value),
+    fail: (error: Error) => fail(error),
   };
   t.mock.method(db, "doc", () => listener);
   return listener;
@@ -608,6 +634,26 @@ test("a re-claim seen while waiting moves the lease expiry to the new claim", as
   assert.equal((await released).get("status"), "processing");
   assert.equal(listener.reads, 0);
   assert.ok(listener.unsubscribed);
+});
+
+test("a lease wait whose listener fails rejects and leaves no expiry behind", async (t) => {
+  const listener = manualListener(t);
+  const released = queueModule.leaseReleased(db.doc(listener.path), Date.now() - 180000 + 1000);
+  listener.fail(new Error("listen stream failed"));
+  await assert.rejects(released, /listen stream failed/);
+  t.mock.timers.tick(5000);
+  for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+  assert.equal(listener.reads, 0, "the cleared expiry never reads the row");
+});
+
+// syncqueue waits on the lease the row records, not on one it starts itself:
+// a wait timed from the trigger would hold an instance for a full lease
+// after a claim that is about to expire.
+test("syncqueue times its lease wait from the row's claimedAt", () => {
+  const {readFileSync}: typeof import("node:fs") = require("node:fs");
+  const source = readFileSync(`${__dirname}/../src/timeTracking.ts`, "utf8");
+  assert.match(source, /const claimedAt: unknown = event\.data\.after\.get\("claimedAt"\);/);
+  assert.match(source, /await leaseReleased\(ref, claimedAt\);/);
 });
 
 // A stale prefetched context makes running_changed an expected answer to a
