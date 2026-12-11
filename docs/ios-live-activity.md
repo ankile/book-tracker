@@ -1,0 +1,230 @@
+# iPhone app and reading Live Activity
+
+Book Tracker's iPhone app is a native shell around the web app. It exists so
+the running reading timer can appear as a Live Activity on the lock screen and
+Dynamic Island, with a Stop button that opens the app on the Add Reading form.
+
+This document is the interface contract between the three parts: the shell
+(`ios/`), the web bridge (`src/lib/native/`), and the backend
+(`functions/src/liveActivity*.ts`). Change it in the same commit as any change
+to those interfaces.
+
+## Shape
+
+- The shell hosts `https://book.ankile.com` in a `WKWebView`. All timer logic
+  (outbox, providers, recovery) stays in the web code. The shell has no
+  Firebase SDK and no Firebase session.
+- The web page mirrors the account's timer claim to the shell. The shell starts
+  and ends the Live Activity from that, so a start on the phone shows at once
+  and works offline.
+- A backend trigger on the timer claim sends APNs pushes, so a timer started or
+  stopped on another device starts or ends the Live Activity on the phone.
+- The shell reports its push tokens to the backend with a per-device secret
+  that the signed-in web page mints for it.
+
+Minimum iOS is 18.0. The app is installed from Xcode; it is not on the App
+Store.
+
+## Identifiers
+
+| Thing | Value |
+|---|---|
+| App bundle id | `com.ankile.booktracker` |
+| Widget extension bundle id | `com.ankile.booktracker.LiveActivity` |
+| APNs topic | `com.ankile.booktracker.push-type.liveactivity` |
+| Activity attributes type | `ReadingActivityAttributes` |
+| Script message handler | `bookTracker` |
+| Web origin | `https://book.ankile.com` |
+| Report endpoint | `https://europe-west1-book-tracker-d8f24.cloudfunctions.net/liveactivity-report` |
+
+The signing team id lives in the gitignored `ios/Local.xcconfig`.
+
+## Which timers show
+
+Only v2 claims drive the Live Activity. For a claim document
+`users/{uid}/timerLifecycle/current`:
+
+```
+shownTimerId(claim) =
+  claim.version == 2 && claim.state == "active"
+    && claim.timer.state in {"local", "starting", "remote"}
+      ? claim.timer.timerId
+      : null
+```
+
+Every other state (`idle`, `stopping`, `outcome-unknown`, any v1 claim) shows
+nothing. The web bridge and the backend trigger both use this rule.
+
+## Web ↔ shell bridge
+
+The web page detects the shell by
+`window.webkit?.messageHandlers?.bookTracker`. The handler replies
+(`WKScriptMessageHandlerWithReply`), so `postMessage` returns a promise.
+Every message carries `v: 1`. All times are integer epoch milliseconds.
+
+### Web → shell
+
+| `type` | Fields | Reply | Meaning |
+|---|---|---|---|
+| `hello` | none | `{deviceId, registeredUid, environment, pendingStop}` | Sent once per page load. `registeredUid` is the uid the stored secret belongs to, or `null`. `environment` is `"development"` or `"production"`. `pendingStop` is `{timerId, atMs}` or `null`. |
+| `register` | `uid`, `secret` | `{}` | The shell stores the secret in the Keychain and reports its tokens. |
+| `timer` | `uid`, `timer` | `{}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. Sent on every change and whenever the page becomes visible. |
+| `stopHandled` | `timerId` | `{}` | The page consumed a stop request; the shell clears `pendingStop`. |
+| `signedOut` | none | `{}` | The shell ends its activities, unregisters, and deletes the secret. |
+
+`deviceId` is a UUID the shell generates once and keeps in the Keychain.
+
+The shell reconciles on each `timer` message: it starts an activity for a
+timer it does not show, ends activities for any other timer id, and leaves a
+matching one alone. It never shows two activities for one `timerId`; if a push
+starts a duplicate it ends the newer one.
+
+### Shell → web
+
+A stop request reaches the page two ways, and the page treats them the same:
+
+- Page already loaded: `window.dispatchEvent(new CustomEvent("booktracker-native", {detail: {v: 1, type: "stop", timerId, atMs}}))`.
+- Page loading: the `hello` reply's `pendingStop`.
+
+`atMs` is when the reader tapped Stop on the lock screen. The page navigates to
+`/` if needed, waits for the book list, and runs the normal stop flow for the
+book whose timer has that `timerId`, using
+`min(Date.now(), max(atMs, timer start))` as the stop time. The Add Reading
+form opens with the minutes prefilled, exactly as an in-app stop does. If no
+book has that timer, the request is dropped. Either way the page then sends
+`stopHandled`.
+
+## Registration callable
+
+`liveactivity-registerdevice` is an authenticated callable with
+`enforceAppCheck: true`.
+
+- Request: `{deviceId}` (a UUID).
+- Response: `{secret}`, 32 random bytes, base64url.
+- Effect: writes `liveActivityDevices/{uid}/devices/{deviceId}` in the
+  `secrets` database with the SHA-256 of the secret, replacing any earlier
+  record for that device.
+
+The page calls it when `hello` reports a `registeredUid` other than the
+signed-in uid, then sends `register`.
+
+## Report endpoint
+
+The shell posts JSON to the report endpoint. It works in the background, with
+no web page loaded.
+
+```
+{
+  "v": 1,
+  "uid": "...", "deviceId": "...", "secret": "...",
+  "environment": "development" | "production",
+  "pushToStartToken": "<hex>",                       // optional
+  "activities": [{"timerId": "...", "updateToken": "<hex>" | null}],  // optional, upsert
+  "ended": ["<timerId>"],                            // optional, remove
+  "unregister": true                                 // optional, delete the device
+}
+```
+
+| Status | Meaning |
+|---|---|
+| 204 | Applied. |
+| 400 | Malformed body. |
+| 401 | Unknown device or wrong secret. The shell drops its registration; the next `hello` reports `registeredUid: null`. |
+
+When an `activities` entry arrives for a timer that is no longer the shown
+timer for that account, the endpoint sends an end push to that token at once
+and stores nothing for it. This closes the gap where a push-started activity
+reports its token after the timer already stopped.
+
+A request the shell could not deliver (offline) is retried when the network
+returns and on the next foreground.
+
+## Device record
+
+`liveActivityDevices/{uid}/devices/{deviceId}` in the `secrets` database, which
+no client can read or write:
+
+```
+{
+  secretHash: string,
+  environment: "development" | "production" | null,
+  pushToStartToken: string | null,
+  activities: { [timerId]: { updateToken: string | null, reportedAt: Timestamp } },
+  createdAt: Timestamp, updatedAt: Timestamp
+}
+```
+
+A key in `activities` means that device shows that timer. Account deletion
+removes `liveActivityDevices/{uid}` recursively.
+
+## Sync trigger
+
+`liveactivity-sync` is a gen2 Firestore trigger on
+`users/{uid}/timerLifecycle/current` in the default database. It compares
+`shownTimerId` before and after the write.
+
+- Unchanged: nothing.
+- A new shown timer: wait 3 seconds, read the claim again, and stop if it no
+  longer shows that timer. Then read the book and send a start push to every
+  device that has a `pushToStartToken` and no `activities[timerId]`. The wait
+  lets the phone that started the timer report that it already shows it.
+- A timer no longer shown: send an end push to every device with an
+  `updateToken` for it, and remove that `activities` entry from every device.
+
+APNs answering 410, or 400 with `BadDeviceToken`, removes that token from the
+device record.
+
+## APNs requests
+
+Sent over HTTP/2 with a token (`.p8`) signed as an ES256 JWT. The host follows
+the device's `environment`: `api.sandbox.push.apple.com` for development,
+`api.push.apple.com` for production. Headers: `apns-push-type: liveactivity`,
+`apns-topic` as above, `apns-priority: 10`.
+
+Start, to a push-to-start token:
+
+```
+{"aps": {
+  "timestamp": <epoch seconds>,
+  "event": "start",
+  "attributes-type": "ReadingActivityAttributes",
+  "attributes": {"timerId", "bookId", "title", "currentPage", "pageCount", "startedAtMs"},
+  "content-state": {"phase": "running", "stoppedAtMs": null},
+  "stale-date": <start + 8 hours, epoch seconds>,
+  "alert": {"title": "<book title>", "body": "Reading timer started"}
+}}
+```
+
+End, to an activity's update token:
+
+```
+{"aps": {
+  "timestamp": <epoch seconds>,
+  "event": "end",
+  "content-state": {"phase": "stopped", "stoppedAtMs": <ms>},
+  "dismissal-date": <now, epoch seconds>
+}}
+```
+
+`attributes` and `content-state` keys match the Swift property names exactly.
+Times inside them are integer milliseconds, never `Date`, so the default
+`JSONDecoder` date strategy cannot misread them.
+
+The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
+`APNS_KEY_ID`, `APNS_TEAM_ID`.
+
+## Lock screen behaviour
+
+- Shows the book title, `currentPage / pageCount`, and elapsed time counted
+  from `startedAtMs` by the system, with no updates needed.
+- Stop is a `LiveActivityIntent` that opens the app. It records the tap time,
+  sets the activity to `phase: "stopped"` so the clock freezes, and hands
+  `{timerId, atMs}` to the page as described above.
+- Tapping the activity anywhere else opens the app.
+- The shell ends the activity when the page reports no running timer.
+
+## Not in this version
+
+- Cover art. A push-started activity cannot load images from the network.
+- Starting a timer from the lock screen, Control Centre or Shortcuts.
+- v1 timer claims.
