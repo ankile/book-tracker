@@ -15,7 +15,7 @@ test('a real Auth emulator rejection reaches the safe failure classifier', async
   const app = initializeApp({ projectId: 'book-tracker-rules-test', apiKey: 'test-key' }, randomUUID());
   t.after(() => deleteApp(app));
   const auth = getAuth(app);
-  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+  connectAuthEmulator(auth, `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`, { disableWarnings: true });
   const email = `${randomUUID()}@example.com`;
 
   await createUserWithEmailAndPassword(auth, email, 'valid-test-password');

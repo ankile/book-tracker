@@ -300,9 +300,9 @@ npx tsx scripts/migrations/migrate-cross-user-works.ts reviewed-cross-user-works
 npx tsx scripts/migrations/migrate-cross-user-works.ts reviewed-cross-user-works.json --expect-overlap-groups=<N> --prod --apply
 npx tsx scripts/migrations/migrate-cross-user-works.ts reviewed-cross-user-works.json --expect-overlap-groups=<N> --prod --apply
 
-# 4. audit, then ship the client and purge the edge cache
+# 4. audit, then ship the client with its matching renderer shell
 node db-audit.ts --prod
-npm run pages:deploy && npm run pages:purge
+npm run release
 
 # 5. verify by hand: add-book search suggestion, edit an existing book,
 #    a work's reader page, the sharing toggle, the /admin catalog console
@@ -455,8 +455,8 @@ node scripts/migrations/migrate-finished-at.ts --prod --apply
 # 4. audit: zero finishedAt findings
 node db-audit.ts --prod
 
-# 5. ship the client and purge the edge cache
-npm run pages:deploy && npm run pages:purge
+# 5. ship the client with its matching renderer shell
+npm run release
 ```
 
 The migration writes one field per finished book and nothing else. Nothing
@@ -504,8 +504,8 @@ node scripts/migrations/migrate-last-read-at.ts --prod --apply
 # 4. audit: zero lastReadAt findings
 node db-audit.ts --prod
 
-# 5. ship the client and purge the edge cache
-npm run pages:deploy && npm run pages:purge
+# 5. ship the client with its matching renderer shell
+npm run release
 ```
 
 The migration writes one field per book and nothing else. Nothing is

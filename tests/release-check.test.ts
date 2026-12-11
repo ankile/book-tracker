@@ -5,10 +5,9 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 
+import {RELEASE_HEADER} from '../cloudflare/worker.ts';
 import {
-  edgePurgeTokenProblems,
   immutableAssetPaths,
-  purgeEdgeCache,
   releaseTreeProblems,
   sitemapProfilePaths,
   threeggleEnvProblems,
@@ -16,6 +15,8 @@ import {
 } from '../release-check.ts';
 
 const endpoints = {site: 'https://site.test', origin: 'https://origin.test'};
+// HEAD's final worker release key.
+const RELEASE = 'a'.repeat(40);
 
 function shellFor(entry: string): string {
   return `<!DOCTYPE html><html><head>
@@ -36,8 +37,11 @@ function fakeFetch(parts: {
   sitemap?: Reply;
   rendered: Reply;
   // The worker's edge copy of the profile; defaults to what the renderer
-  // serves (a purged edge).
+  // serves (a fresh edge entry).
   edge?: Reply;
+  // The X-Release the live worker stamps on the profile and the sitemap.
+  edgeRelease?: string | null;
+  sitemapRelease?: string | null;
   siteIndex: string;
   siteAssets: string[];
 }): typeof fetch & {requests: string[]} {
@@ -45,12 +49,19 @@ function fakeFetch(parts: {
   const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     requests.push(`${init?.method ?? 'GET'} ${url}`);
-    const reply = (r: Reply) => new Response(r.body, {status: r.status, headers: {'content-type': r.type}});
-    if (url === `${endpoints.origin}/sitemap.xml`) {
-      return reply(parts.sitemap ?? {status: 200, type: 'application/xml', body: SITEMAP});
-    }
+    const reply = (r: Reply, release: string | null = null) => new Response(r.body, {
+      status: r.status,
+      headers: {'content-type': r.type, ...(release === null ? {} : {[RELEASE_HEADER]: release})},
+    });
+    const sitemap = parts.sitemap ?? {status: 200, type: 'application/xml', body: SITEMAP};
+    if (url === `${endpoints.origin}/sitemap.xml`) return reply(sitemap);
     if (url === `${endpoints.origin}/profiles/lars`) return reply(parts.rendered);
-    if (url === `${endpoints.site}/profiles/lars`) return reply(parts.edge ?? parts.rendered);
+    if (url === `${endpoints.site}/profiles/lars`) {
+      return reply(parts.edge ?? parts.rendered, parts.edgeRelease === undefined ? RELEASE : parts.edgeRelease);
+    }
+    if (url === `${endpoints.site}/sitemap.xml`) {
+      return reply(sitemap, parts.sitemapRelease === undefined ? RELEASE : parts.sitemapRelease);
+    }
     if (url.startsWith(`${endpoints.site}/`)) {
       const path = url.slice(endpoints.site.length);
       if (parts.siteAssets.includes(path)) {
@@ -85,9 +96,10 @@ test('a consistent release has no problems and reads the profile from both the r
     siteIndex: shell,
     siteAssets: immutableAssetPaths(shell),
   });
-  assert.deepEqual(await verifyRelease(fetchImpl, shell, endpoints), []);
+  assert.deepEqual(await verifyRelease(fetchImpl, shell, RELEASE, endpoints), []);
   assert.ok(fetchImpl.requests.includes(`GET ${endpoints.origin}/profiles/lars`));
   assert.ok(fetchImpl.requests.includes(`GET ${endpoints.site}/profiles/lars`));
+  assert.ok(fetchImpl.requests.includes(`GET ${endpoints.site}/sitemap.xml`));
   assert.ok(fetchImpl.requests.includes(`HEAD ${endpoints.site}/_app/immutable/entry/app.A1.js`));
 });
 
@@ -99,7 +111,7 @@ test('the 2026-09-21 state fails: renderer references entries the site answers w
     siteIndex: current,
     siteAssets: immutableAssetPaths(current),
   });
-  const problems = await verifyRelease(fetchImpl, current, endpoints);
+  const problems = await verifyRelease(fetchImpl, current, RELEASE, endpoints);
   assert.match(problems[0], /renderer serves a shell that differs from functions\/assets\/profile-shell\.html/);
   const missing = problems.filter((p) => /the site answers 200 text\/html/.test(p));
   assert.equal(missing.length, 3, problems.join('\n'));
@@ -114,7 +126,7 @@ test('a site released from an older commit than HEAD fails', async () => {
     siteIndex: old,
     siteAssets: immutableAssetPaths(old),
   });
-  const problems = await verifyRelease(fetchImpl, head, endpoints);
+  const problems = await verifyRelease(fetchImpl, head, RELEASE, endpoints);
   assert.equal(problems.filter((p) => /site serves a bundle that differs/.test(p)).length, 1, problems.join('\n'));
   assert.equal(problems.filter((p) => /the site answers 200 text\/html/.test(p)).length, 3);
 });
@@ -126,7 +138,7 @@ test('an asset the site cannot serve fails even when both shells agree', async (
     siteIndex: shell,
     siteAssets: immutableAssetPaths(shell).filter((p) => !p.endsWith('app.A1.js')),
   });
-  const problems = await verifyRelease(fetchImpl, shell, endpoints);
+  const problems = await verifyRelease(fetchImpl, shell, RELEASE, endpoints);
   assert.deepEqual(
     problems.map((p) => p.split(' — ')[0]),
     ['renderer references /_app/immutable/entry/app.A1.js but the site answers 200 text/html; charset=utf-8'],
@@ -137,20 +149,23 @@ test('a renderer that cannot answer is reported instead of passing vacuously', a
   const shell = shellFor('A1');
   const assets = immutableAssetPaths(shell);
   assert.deepEqual(
-    await verifyRelease(fakeFetch({rendered: {status: 503, type: 'text/plain', body: ''}, siteIndex: shell, siteAssets: assets}), shell, endpoints),
+    await verifyRelease(fakeFetch({rendered: {status: 503, type: 'text/plain', body: ''}, siteIndex: shell, siteAssets: assets}), shell, RELEASE, endpoints),
     ['renderer answered 503 for /profiles/lars'],
   );
   assert.deepEqual(
-    await verifyRelease(fakeFetch({sitemap: {status: 503, type: 'text/plain', body: ''}, rendered: {status: 200, type: 'text/html', body: shell}, siteIndex: shell, siteAssets: assets}), shell, endpoints),
+    await verifyRelease(fakeFetch({sitemap: {status: 503, type: 'text/plain', body: ''}, rendered: {status: 200, type: 'text/html', body: shell}, siteIndex: shell, siteAssets: assets}), shell, RELEASE, endpoints),
     ['renderer sitemap answered 503'],
   );
   assert.deepEqual(
-    await verifyRelease(fakeFetch({sitemap: {status: 200, type: 'application/xml', body: '<urlset></urlset>'}, rendered: {status: 200, type: 'text/html', body: shell}, siteIndex: shell, siteAssets: assets}), shell, endpoints),
+    await verifyRelease(fakeFetch({sitemap: {status: 200, type: 'application/xml', body: '<urlset></urlset>'}, rendered: {status: 200, type: 'text/html', body: shell}, siteIndex: shell, siteAssets: assets}), shell, RELEASE, endpoints),
     ['renderer sitemap lists no public profile to check'],
   );
 });
 
-test('an edge still serving the previous release\'s profile fails until it is purged', async () => {
+// The edge keys rendered responses by the worker's release
+// (cloudflare/release-key.ts); a render cached under this release's key
+// before the backend deploy finished would still reference the old bundle.
+test('an edge serving a profile that references the previous bundle fails', async () => {
   const head = shellFor('B2');
   const parts = {
     rendered: {status: 200, type: 'text/html', body: head},
@@ -160,48 +175,35 @@ test('an edge still serving the previous release\'s profile fails until it is pu
   const problems = await verifyRelease(
     fakeFetch({...parts, edge: {status: 200, type: 'text/html', body: shellFor('A1')}}),
     head,
+    RELEASE,
     endpoints,
   );
   assert.equal(problems.length, 1, problems.join('\n'));
-  assert.match(problems[0], /the edge serves a cached \/profiles\/lars whose shell differs from HEAD[\s\S]*npm run pages:purge/);
+  assert.match(problems[0], /the edge serves a cached \/profiles\/lars whose shell differs from HEAD[\s\S]*cached before the backend deploy/);
   assert.deepEqual(
-    await verifyRelease(fakeFetch({...parts, edge: {status: 503, type: 'text/plain', body: ''}}), head, endpoints),
+    await verifyRelease(fakeFetch({...parts, edge: {status: 503, type: 'text/plain', body: ''}}), head, RELEASE, endpoints),
     ['site answered 503 for /profiles/lars'],
   );
 });
 
-function purgeFetch(status: number, body: string, type = 'application/json'): typeof fetch & {calls: Array<{url: string; init: RequestInit | undefined}>} {
-  const calls: Array<{url: string; init: RequestInit | undefined}> = [];
-  const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    calls.push({url: String(input), init});
-    return new Response(body, {status, headers: {'content-type': type}});
-  }) as typeof fetch & {calls: typeof calls};
-  impl.calls = calls;
-  return impl;
-}
-
-test('the edge purge purges everything in the zone and accepts only an explicit success', async () => {
-  const ok = purgeFetch(200, JSON.stringify({success: true, errors: [], messages: [], result: {id: 'zone'}}));
-  await purgeEdgeCache(ok, 'token-1', 'zone-1');
-  assert.equal(ok.calls.length, 1);
-  assert.equal(ok.calls[0].url, 'https://api.cloudflare.com/client/v4/zones/zone-1/purge_cache');
-  assert.equal(ok.calls[0].init?.method, 'POST');
-  assert.equal(new Headers(ok.calls[0].init?.headers).get('authorization'), 'Bearer token-1');
-  assert.deepEqual(JSON.parse(String(ok.calls[0].init?.body)), {purge_everything: true});
-
-  await assert.rejects(
-    purgeEdgeCache(purgeFetch(403, JSON.stringify({success: false, errors: [{code: 10000, message: 'Authentication error'}]})), 't', 'z'),
-    /edge cache purge failed: 403[\s\S]*Authentication error/,
-  );
-  await assert.rejects(
-    purgeEdgeCache(purgeFetch(200, JSON.stringify({success: false, errors: [{code: 1134, message: 'rate limited'}]})), 't', 'z'),
-    /edge cache purge failed: 200[\s\S]*rate limited/,
-  );
-  await assert.rejects(purgeEdgeCache(purgeFetch(200, 'OK', 'text/plain'), 't', 'z'), /edge cache purge failed: 200 OK/);
-  const transport = (async () => {
-    throw new TypeError('fetch failed');
-  }) as typeof fetch;
-  await assert.rejects(purgeEdgeCache(transport, 't', 'z'), /fetch failed/);
+test('the edge must read the profile and the sitemap through HEAD\'s final release key', async () => {
+  const head = shellFor('B2');
+  const parts = {
+    rendered: {status: 200, type: 'text/html', body: head},
+    siteIndex: head,
+    siteAssets: immutableAssetPaths(head),
+  };
+  // Stopped between deploy:backend and pages:activate.
+  const staged = await verifyRelease(fakeFetch({...parts, edgeRelease: `${RELEASE}-staged`, sitemapRelease: `${RELEASE}-staged`}), head, RELEASE, endpoints);
+  assert.equal(staged.length, 2, staged.join('\n'));
+  assert.match(staged[0], new RegExp(`the edge serves /profiles/lars through worker release ${RELEASE}-staged, not HEAD's ${RELEASE} — the release stopped before \`npm run pages:activate\``));
+  assert.match(staged[1], /the edge serves \/sitemap\.xml through worker release/);
+  // Another commit's worker, or one from before release keys.
+  const other = await verifyRelease(fakeFetch({...parts, edgeRelease: 'b'.repeat(40)}), head, RELEASE, endpoints);
+  assert.deepEqual(other.map((p) => p.split(' — ')[1]), ['the site was not deployed from this commit']);
+  const none = await verifyRelease(fakeFetch({...parts, sitemapRelease: null}), head, RELEASE, endpoints);
+  assert.equal(none.length, 1, none.join('\n'));
+  assert.match(none[0], /the edge serves \/sitemap\.xml through worker release \(none\)/);
 });
 
 test('a release ships only a clean tree: staged, unstaged and untracked changes all refuse', () => {
@@ -241,17 +243,10 @@ test('a shipped Functions dotenv file may not configure Threeggle at all', () =>
   assert.match(threeggleEnvProblems('just text\n', name).join(), /not KEY=VALUE/);
 });
 
-test('a release needs the edge purge token before it deploys anything', () => {
-  assert.match(edgePurgeTokenProblems(undefined).join(), /CLOUDFLARE_API_TOKEN is not set/);
-  assert.match(edgePurgeTokenProblems('').join(), /CLOUDFLARE_API_TOKEN is not set/);
-  assert.deepEqual(edgePurgeTokenProblems('token'), []);
-});
-
 // The guard as `npm run release` runs it, in a scratch repository holding
 // the committed guard: ignored Functions dotenv files still ship with
-// `firebase deploy`, so the guard reads them; a missing purge token refuses
-// before either deploy.
-test('the release guard reads ignored Functions dotenv files and requires the purge token', async () => {
+// `firebase deploy`, so the guard reads them. No Cloudflare token is needed.
+test('the release guard reads ignored Functions dotenv files and needs no Cloudflare token', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'release-guard-'));
   try {
     await mkdir(join(dir, 'cloudflare'));
@@ -263,35 +258,31 @@ test('the release guard reads ignored Functions dotenv files and requires the pu
     git('init', '-q');
     git('add', '.');
     git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'guard');
-    const guard = (token: string | undefined) => {
+    const guard = () => {
       const env = {...process.env};
       delete env.CLOUDFLARE_API_TOKEN;
-      if (token !== undefined) env.CLOUDFLARE_API_TOKEN = token;
       try {
         return {ok: true, out: execFileSync(process.execPath, ['release-guard.ts'], {cwd: dir, env, encoding: 'utf8', stdio: 'pipe'})};
       } catch (error) {
         return {ok: false, out: String((error as {stderr: string}).stderr)};
       }
     };
-    assert.equal(guard('token').ok, true);
-    const noToken = guard(undefined);
-    assert.equal(noToken.ok, false);
-    assert.match(noToken.out, /CLOUDFLARE_API_TOKEN is not set/);
+    assert.equal(guard().ok, true);
 
     const project = (JSON.parse(await readFile('.firebaserc', 'utf8')) as {projects: {default: string}}).projects.default;
     // A project file without Threeggle settings keeps deploying.
     await writeFile(join(dir, `functions/.env.${project}`), 'OTHER=1\n');
-    assert.equal(guard('token').ok, true);
+    assert.equal(guard().ok, true);
     for (const name of ['functions/.env', `functions/.env.${project}`, 'functions/.env.default']) {
       await writeFile(join(dir, name), 'THREEGGLE_LOCAL_MODE=isolated\n');
-      const refused = guard('token');
+      const refused = guard();
       assert.equal(refused.ok, false, name);
       assert.ok(refused.out.includes(`${name} sets THREEGGLE_LOCAL_MODE`), refused.out);
       await rm(join(dir, name));
     }
     // Any endpoint override is refused, a plausible public one included.
     await writeFile(join(dir, 'functions/.env'), 'THREEGGLE_API_URL=https://example-123.convex.site/api/time-tracking/v1\n');
-    assert.match(guard('token').out, /functions\/\.env sets THREEGGLE_API_URL; production uses THREEGGLE_PRODUCTION_URL/);
+    assert.match(guard().out, /functions\/\.env sets THREEGGLE_API_URL; production uses THREEGGLE_PRODUCTION_URL/);
   } finally {
     await rm(dir, {recursive: true, force: true});
   }

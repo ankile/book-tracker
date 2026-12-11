@@ -2,7 +2,8 @@
 // build in public/, the live release's /_app/immutable/ files the new build
 // does not have (carry-over.ts explains why), and the worker (worker.ts with
 // its types stripped — Pages advanced mode wants a plain _worker.js at the
-// upload root). .pages-dist/ is gitignored; the deploy runs wrangler from
+// upload root — and HEAD's staged release key, see release-key.ts;
+// cloudflare/activate.ts switches the same directory to the final key). .pages-dist/ is gitignored; the deploy runs wrangler from
 // inside it so the repo's Firebase functions/ directory is never mistaken
 // for Pages Functions.
 //
@@ -10,12 +11,14 @@
 // site. If an earlier release already left the renderer pointing at files
 // Pages no longer has, that crawl fails; CARRY_OVER_SKIP_RENDERER=1 then
 // carries the site's own release only, so the repairing release can ship.
+import {execFileSync} from 'node:child_process';
 import {access, cp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {stripTypeScriptTypes} from 'node:module';
 import {join, relative, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {SITE} from '../release-check.ts';
 import {crawlLiveRelease, IMMUTABLE_PREFIX, mergeCarriedFiles, rendererProfileUrl} from './carry-over.ts';
+import {stagedRelease, withRelease} from './release-key.ts';
 import {ORIGIN} from './worker.ts';
 
 const root = new URL('../', import.meta.url);
@@ -56,9 +59,11 @@ if (total > PAGES_FILE_LIMIT) {
   throw new Error(`.pages-dist holds ${total} files; Pages accepts at most ${PAGES_FILE_LIMIT}`);
 }
 
+// release:guard has refused an uncommitted tree, so HEAD is what ships.
+const release = stagedRelease(execFileSync('git', ['rev-parse', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim());
 const workerSource = await readFile(new URL('worker.ts', import.meta.url), 'utf8');
-await writeFile(new URL('_worker.js', dist), stripTypeScriptTypes(workerSource, {mode: 'strip'}));
+await writeFile(new URL('_worker.js', dist), withRelease(stripTypeScriptTypes(workerSource, {mode: 'strip'}), release));
 console.log(
   `assembled ${dist.pathname}: ${localImmutable.size} new immutable files, ` +
-    `${carried.length} carried from the live release, ${total} files in all`,
+    `${carried.length} carried from the live release, ${total} files in all; worker release ${release}`,
 );

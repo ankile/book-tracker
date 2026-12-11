@@ -20,6 +20,7 @@ import {
   decodeWorkReadersResponse,
 } from '../utils/catalogClient.ts';
 import type { IssueReport } from '../utils/issueReport.ts';
+import { emulatorPorts } from './emulatorPorts.ts';
 
 export interface TogglConfigResponse {
   workspaceId: number;
@@ -96,7 +97,7 @@ export interface AdminOverview {
 export const fns = getFunctions(app, 'europe-west1');
 
 if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
-  connectFunctionsEmulator(fns, '127.0.0.1', 5001);
+  connectFunctionsEmulator(fns, '127.0.0.1', emulatorPorts(import.meta.env).functions);
 }
 
 // The SDK's default deadline is 70 s, long enough for a bad link to hold a
