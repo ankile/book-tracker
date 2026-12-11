@@ -70,7 +70,7 @@ Every message carries `v: 1`. All times are integer epoch milliseconds.
 | `register` | `uid`, `secret` | `{}` | The shell stores the secret in the Keychain and reports its tokens. |
 | `timer` | `uid`, `timer` | `{registeredUid}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. Sent on every change while the page is visible, and whenever it becomes visible. The reply names the uid the shell is registered to now, or `null`; the page registers again when it is not the signed-in uid. |
 | `stopHandled` | `timerId` | `{}` | The page consumed a stop request; the shell clears `pendingStop`. If the page's last `timer` message still shows that timer, the stop did not happen and the shell sets the frozen clock running again. |
-| `signedOut` | none | `{}` | The shell ends its activities, unregisters, and deletes the secret. |
+| `signedOut` | none | `{}` | The shell ends its activities and drops its registration at once. It keeps the secret only to send `unregister`, and deletes it when that is answered. |
 
 `deviceId` is a UUID the shell generates once and keeps in the Keychain.
 
@@ -87,12 +87,16 @@ Otherwise an activity started by a push while the app is suspended would be
 ended against a stale "no timer".
 
 For the same reason the page speaks only from a confirmed claim: a snapshot
-the server has confirmed, or one this device wrote. The page keeps an offline
-cache, and when the app opens its first snapshot comes from that cache, which
-may be from before a timer started or stopped on another device. A claim
-served from the cache alone produces no `timer` message. A book missing from
-the cache alone is not treated as missing; a cached book is good enough to
-show.
+the server has confirmed since the page last became visible, or one this
+device wrote. Two things can make what the page holds older than the timer:
+
+- The page keeps an offline cache, and when the app opens its first snapshot
+  comes from that cache. A claim served from the cache alone produces no
+  `timer` message. A book missing from the cache alone is not treated as
+  missing; a cached book is good enough to show.
+- A page in the background is suspended and hears nothing. It stops listening
+  to the claim when it is hidden and listens anew when it is shown, so the
+  claim it confirmed before it left is never used after it returns.
 
 ### Shell → web
 
@@ -113,8 +117,9 @@ The request waits until it can be decided:
   request is dropped and acknowledged with `stopHandled`.
 - The confirmed claim shows the timer: the stop runs as soon as a book has it
   and it is no longer `starting`.
-- No confirmed claim yet, device online: the request waits for one. The books
-  it has may be cached from before the timer started or stopped elsewhere.
+- No confirmed claim, device online: the request waits for one. This is the
+  case while the page loads and for as long as it is hidden. The books it has
+  may be from before the timer started or stopped elsewhere.
 - No confirmed claim, device offline: the stop runs if a book in the cache
   has the timer, and otherwise waits.
 
@@ -166,7 +171,12 @@ it started before that write reaches the server, and after an offline stop
 and start the claim can still name the timer before it.
 
 A request the shell could not deliver (offline) is retried when the network
-returns and on the next foreground.
+returns and on the next foreground. What waits in `UserDefaults` is the change
+and the uid it was for, never the secret: that is read from the Keychain when
+the change is sent, and a change queued for an account the device no longer
+reports for is dropped unsent. A sign-out waits in the Keychain with the
+secret it must be sent with, is sent before any queued change, and is dropped
+once the endpoint answers 204, 400 or 401.
 
 ## Device record
 
@@ -272,10 +282,13 @@ The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
 - An app the reader force-quit is not woken by a start push, so it reports no
   update token either, with the same result.
 - If a start push launches the app on a restarted phone before its first
-  unlock, the Keychain is still closed: the app crashes reading its device
-  secret and reports nothing, with the same result as a force-quit. This is
-  read from the code and has not been tried on a device.
-- Stop opening the app from the lock screen is verified on iOS 26 only.
+  unlock, the Keychain and the app's stored state are still closed. The shell
+  starts nothing until they open: on the system's notice of the first unlock,
+  or when the app is next brought to the screen. The activity is reported
+  then, so a stop on another device before that cannot end it. The waiting is
+  tested against a stand-in for the Keychain; a restarted phone has not been
+  tried.
+- The Stop button has been tried on iOS 26 only.
 - The trigger does not retry. A start or end push lost to a crash or an APNs
   failure is not sent again; the shell corrects itself when the app is opened.
 
@@ -292,13 +305,21 @@ One real timer on 2026-12-11, iOS 26, read from the function logs:
   The timer had started on another device while the app was closed, so the
   page's cache still said "no timer". The page passed that on, which ended
   the activity, and dropped the stop request because no cached book had the
-  timer. The page has waited for a confirmed claim since.
+  timer. The page has waited for a confirmed claim since. An app left in
+  the background would have lost the stop the same way, to the claim it had
+  confirmed before the timer started; that is closed too.
 - The phone reported the activity ended before the trigger ran, so the
   trigger had nothing to end and sent no push.
 
-Not yet seen with a real timer: a stop on another device ending the phone's
-activity through the trigger. An end push built by the same code and sent by
-hand removed the activity in about a second.
+Not yet seen with a real timer:
+
+- Stop on the lock screen opening the Add Reading form for a timer started on
+  another device, with the app closed or in the background. Both are tested
+  in a browser that plays the shell's part, with the server's answer held
+  back.
+- A stop on another device ending the phone's activity through the trigger.
+  An end push built by the same code and sent by hand removed the activity in
+  about a second.
 
 ## Release
 
