@@ -15,7 +15,7 @@ import {
   timerEnded,
 } from "./liveActivityProtocol";
 import type {Environment, LiveActivityReport} from "./liveActivityProtocol";
-import {decodeClaimV2} from "./shared/timeTracking";
+import {decodeClaimV2} from "../../shared/timeTracking";
 
 // The Firestore half of the Live Activity backend (docs/ios-live-activity.md,
 // "Registration callable", "Report endpoint", "Device record", "Sync

@@ -4,7 +4,7 @@ const assert: typeof import("node:assert/strict") = require("node:assert/strict"
 const test: typeof import("node:test").test = require("node:test");
 
 type ConsentSnapshot = import("../src/sharingConsent").ConsentSnapshot;
-const consent: typeof import("../src/sharingConsent") = require("../lib/sharingConsent");
+const consent: typeof import("../src/sharingConsent") = require("../lib/functions/src/sharingConsent");
 
 function snapshot(data: Record<string, unknown> | undefined): ConsentSnapshot {
   return {

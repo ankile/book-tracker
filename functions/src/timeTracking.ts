@@ -32,8 +32,8 @@ import {
   retryAsNewExport,
   retryTimerOperation,
 } from "./timeTrackingRecovery";
-import { decodeConnection, decodeTimerIntent } from "./shared/timeTracking";
-import { isOperationId, wireRecord } from "./shared/time-tracking-api";
+import { decodeConnection, decodeTimerIntent } from "../../shared/timeTracking";
+import { isOperationId, wireRecord } from "../../shared/time-tracking-api";
 import { getFirestore } from "firebase-admin/firestore";
 
 // Every callable here sits behind a reader's tap. gen1 ties CPU to memory:

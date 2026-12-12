@@ -17,7 +17,7 @@ const requireFunctions = createRequire(
 // The endpoint wrapper picks its transport on first use; the emulator one
 // never opens a connection.
 process.env.FUNCTIONS_EMULATOR = "true";
-const functionsBundle = requireFunctions("./lib") as {
+const functionsBundle = requireFunctions("./lib/functions/src") as {
   liveactivity: {
     report: (request: unknown, response: unknown) => Promise<void>;
   };
@@ -37,7 +37,7 @@ type Deps = {
   wait: (ms: number) => Promise<void>;
   now: () => number;
 };
-const devices = requireFunctions("./lib/liveActivityDevices") as {
+const devices = requireFunctions("./lib/functions/src/liveActivityDevices") as {
   START_PUSH_DELAY_MS: number;
   PUSH_RETRY_DELAYS_MS: number[];
   registerDevice: (uid: string, deviceId: string) => Promise<{ secret: string }>;
@@ -51,7 +51,7 @@ const devices = requireFunctions("./lib/liveActivityDevices") as {
   ) => Promise<void>;
 };
 const { decodeLiveActivityReport } = requireFunctions(
-  "./lib/liveActivityProtocol",
+  "./lib/functions/src/liveActivityProtocol",
 ) as { decodeLiveActivityReport: (value: unknown) => unknown };
 
 const db = getFirestore();

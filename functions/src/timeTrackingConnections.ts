@@ -12,9 +12,9 @@ import {
   decodeTimerControls,
   effectiveConnection,
   sameConnection,
-} from "./shared/timeTracking";
-import type { Connection, Provider } from "./shared/timeTracking";
-import { TIME_TRACKING_ACTIONS, wireRecord } from "./shared/time-tracking-api";
+} from "../../shared/timeTracking";
+import type { Connection, Provider } from "../../shared/timeTracking";
+import { TIME_TRACKING_ACTIONS, wireRecord } from "../../shared/time-tracking-api";
 
 const db = getFirestore();
 const secrets = getFirestore("secrets");

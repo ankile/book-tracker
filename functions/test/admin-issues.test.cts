@@ -8,7 +8,7 @@ const {
   assembleIssueFeed,
   FEED_LIMIT,
   ISSUES_PER_UID,
-}: typeof import("../src/adminIssues") = require("../lib/adminIssues");
+}: typeof import("../src/adminIssues") = require("../lib/functions/src/adminIssues");
 
 type IssueGroup = import("../src/adminIssues").IssueGroup;
 type StoredIssueDocument = import("../src/adminIssues").StoredIssueDocument;

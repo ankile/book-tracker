@@ -5,8 +5,8 @@ const {generateKeyPairSync, verify}: typeof import("node:crypto") = require("nod
 const {Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
 const {readFileSync}: typeof import("node:fs") = require("node:fs");
 const {join}: typeof import("node:path") = require("node:path");
-const protocol: typeof import("../src/liveActivityProtocol") = require("../lib/liveActivityProtocol");
-const apns: typeof import("../src/liveActivityApns") = require("../lib/liveActivityApns");
+const protocol: typeof import("../src/liveActivityProtocol") = require("../lib/functions/src/liveActivityProtocol");
+const apns: typeof import("../src/liveActivityApns") = require("../lib/functions/src/liveActivityApns");
 
 const TIMER = "11111111-1111-4111-8111-111111111111";
 const OPERATION = "22222222-2222-4222-8222-222222222222";

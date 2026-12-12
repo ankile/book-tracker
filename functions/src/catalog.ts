@@ -33,9 +33,9 @@ import {consumeQuota} from "./quota";
 import {requireLiveUser, requireVerifiedUid} from "./callerGuards";
 import {sharedWorkOwnerId} from "./catalogProjection";
 import {readerIdentity, sharingConsent, validTimeZone} from "./sharingConsent";
-import {CATALOG_LIMITS} from "./shared/catalogLimits";
-import {externalIndexDigestInput, normalizeCatalogTitle} from "./shared/catalogIdentity";
-import {matchedWordEstimate} from "./shared/wordEstimate";
+import {CATALOG_LIMITS} from "../../shared/catalogLimits";
+import {externalIndexDigestInput, normalizeCatalogTitle} from "../../shared/catalogIdentity";
+import {matchedWordEstimate} from "../../shared/wordEstimate";
 
 export {normalizeCatalogTitle};
 import {CALLABLE_MAX_INSTANCES, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} from "./runtime";

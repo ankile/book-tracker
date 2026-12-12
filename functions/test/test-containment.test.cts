@@ -13,7 +13,7 @@ const test: typeof import("node:test").test = require("node:test");
 const {getApp}: typeof import("firebase-admin/app") = require("firebase-admin/app");
 const {getFirestore}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
 
-require("../lib");
+require("../lib/functions/src");
 
 function firestoreConnection(value: object): {
   projectId: string;
@@ -88,7 +88,7 @@ function runUnderSetup(source: string): {status: number | null; output: string} 
     rmSync(directory, {recursive: true, force: true});
   }
 }
-const functionsLib = JSON.stringify(join(__dirname, "..", "lib"));
+const functionsLib = JSON.stringify(join(__dirname, "..", "lib", "functions", "src"));
 
 test("an unmocked fetch fails its test even when the code under test swallows the refusal", () => {
   // threeggleRequest outside the emulator, with no THREEGGLE_API_URL,
@@ -152,7 +152,7 @@ test("the preload replaces a hostile environment before bundle initialization", 
     assert.equal(process.env.FIREBASE_AUTH_EMULATOR_HOST, ${JSON.stringify(DEAD_EMULATOR_HOST)});
     assert.equal(process.env.GOOGLE_APPLICATION_CREDENTIALS, ${JSON.stringify(MISSING_CREDENTIALS_PATH)});
     assert.equal(existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS), false);
-    require("./lib");
+    require("./lib/functions/src");
     const {getApp} = require("firebase-admin/app");
     const {getFirestore} = require("firebase-admin/firestore");
     const db = getFirestore();

@@ -16,6 +16,8 @@ const stageScript = join(
   __dirname,
   "..",
   "lib",
+  "functions",
+  "src",
   "scripts",
   "stage-emulator-secrets.js",
 );

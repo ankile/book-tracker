@@ -231,9 +231,9 @@ those reads to the operator's UID alone, `isOperator`) and runs the scan
 locally, so index mismatches, duplicate names, suspected duplicate works and
 anomalous books appear as the data changes and cost only the documents that
 change. The scan and the identity normalizers live in `shared/`
-(`catalogScan.ts`, `catalogIdentity.ts`), imported by the app and copied into
-`functions/src/shared` by the functions build, so the keys the browser matches
-are the keys the server wrote.
+(`catalogScan.ts`, `catalogIdentity.ts`), imported by both the app and the
+functions build, so the keys the browser matches are the keys the server
+wrote.
 
 The console is three pages over that one scan. `/admin` is one tab at a
 time — works, authors, unmatched books, findings — with a search box,

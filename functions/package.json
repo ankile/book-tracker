@@ -5,10 +5,9 @@
     "check:test": "tsc --noEmit -p tsconfig.test.json",
     "lint": "eslint --flag unstable_native_nodejs_ts_config \"src/**/*\"",
     "clean": "node -e \"require('node:fs').rmSync('lib', {recursive: true, force: true})\"",
-    "build": "npm run clean && npm run sync-shared && tsc",
-    "sync-shared": "node -e \"const fs=require('node:fs');fs.rmSync('src/shared',{recursive:true,force:true});fs.cpSync('../shared','src/shared',{recursive:true})\"",
-    "stage:emulator-secrets": "node lib/scripts/stage-emulator-secrets.js",
-    "serve": "npm run build && node lib/scripts/stage-emulator-secrets.js && npm exec --yes --package firebase-tools@15.24.0 -- firebase emulators:start --only auth,firestore,functions",
+    "build": "npm run clean && tsc",
+    "stage:emulator-secrets": "node lib/functions/src/scripts/stage-emulator-secrets.js",
+    "serve": "npm run build && node lib/functions/src/scripts/stage-emulator-secrets.js && npm exec --yes --package firebase-tools@15.24.0 -- firebase emulators:start --only auth,firestore,functions",
     "shell": "npm run serve",
     "start": "npm run serve",
     "deploy": "npm --prefix .. run release:guard && npm exec --yes --package firebase-tools@15.24.0 -- firebase deploy --only functions --force",
@@ -17,7 +16,7 @@
   "engines": {
     "node": "22"
   },
-  "main": "lib/index.js",
+  "main": "lib/functions/src/index.js",
   "dependencies": {
     "@google-cloud/firestore": "8.7.0",
     "@grpc/grpc-js": "1.14.7",

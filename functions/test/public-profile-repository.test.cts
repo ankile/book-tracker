@@ -5,7 +5,7 @@ const {join}: typeof import("node:path") = require("node:path");
 const shell = readFileSync(join(__dirname, "..", "assets", "profile-shell.html"), "utf8");
 const test: typeof import("node:test").test = require("node:test");
 const {Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
-const {createPublicProfileReader}: typeof import("../src/publicProfileRepository") = require("../lib/publicProfileRepository");
+const {createPublicProfileReader}: typeof import("../src/publicProfileRepository") = require("../lib/functions/src/publicProfileRepository");
 type Client = import("../src/publicProfileRepository").ProfileReadClient;
 type Event = import("../src/publicProfileRepository").ProfileReadDiagnostic;
 
@@ -155,7 +155,7 @@ test("protobuf default fields inherited from prototypes are not mistaken for sel
 });
 
 test("discovery decoder accepts converted timestamp and missing document fields remain invalid", async () => {
-  const {decodeProfileDiscoveryMarker}: typeof import("../src/decoders") = require("../lib/decoders");
+  const {decodeProfileDiscoveryMarker}: typeof import("../src/decoders") = require("../lib/functions/src/decoders");
   const reader = createPublicProfileReader(fake(async () => [{fields: {
     uid: {stringValue: "owner"}, createdAt: {timestampValue: {seconds: "1788674400", nanos: 123}},
   }}]), {onDiagnostic: () => {}});
@@ -205,7 +205,7 @@ for (const pendingStage of ["project", "client"] as const) {
 }
 
 test("converted public profile is identical to the domain decoder's stored fixture", async () => {
-  const {decodePublicProfile}: typeof import("../src/decoders") = require("../lib/decoders");
+  const {decodePublicProfile}: typeof import("../src/decoders") = require("../lib/functions/src/decoders");
   const stored = {
     uid: "owner", public: true, givenName: "Ada", familyName: "Lovelace",
     links: [{type: "homepage", value: "https://example.com"}],
@@ -233,7 +233,7 @@ test("converted public profile is identical to the domain decoder's stored fixtu
 
 for (const invalid of [{bytesValue: Buffer.from("private")}, {referenceValue: "projects/demo-test/databases/(default)/documents/users/private"}]) {
   test("unsupported stored field types preserve malformed-profile and discovery response semantics", async () => {
-    const {resolvePublicWebRequest}: typeof import("../src/publicWeb") = require("../lib/publicWeb");
+    const {resolvePublicWebRequest}: typeof import("../src/publicWeb") = require("../lib/functions/src/publicWeb");
     const events: Event[] = [];
     const reader = createPublicProfileReader(fake(async () => [{fields: {
       public: {booleanValue: true}, unsupported: invalid,
@@ -249,7 +249,7 @@ for (const invalid of [{bytesValue: Buffer.from("private")}, {referenceValue: "p
 }
 
 test("a settled initialization failure discards its poisoned client and the next read recovers", async () => {
-  const {createLazyPublicProfileReader}: typeof import("../src/publicProfileRepository") = require("../lib/publicProfileRepository");
+  const {createLazyPublicProfileReader}: typeof import("../src/publicProfileRepository") = require("../lib/functions/src/publicProfileRepository");
   let clients = 0;
   let closed = 0;
   const failedInitialization = Promise.reject(Object.assign(new Error("unavailable"), {code: 14}));
@@ -270,7 +270,7 @@ test("a settled initialization failure discards its poisoned client and the next
 });
 
 test("aborting unresolved initialization keeps its client owned until settlement", async () => {
-  const {createLazyPublicProfileReader}: typeof import("../src/publicProfileRepository") = require("../lib/publicProfileRepository");
+  const {createLazyPublicProfileReader}: typeof import("../src/publicProfileRepository") = require("../lib/functions/src/publicProfileRepository");
   let clients = 0;
   let reads = 0;
   let release!: () => void;
@@ -303,7 +303,7 @@ test("diagnostic sink failures cannot replace successful data or the original RP
 });
 
 test("a settled project-ID failure discards its cached rejection and permits recovery", async () => {
-  const {createLazyPublicProfileReader}: typeof import("../src/publicProfileRepository") = require("../lib/publicProfileRepository");
+  const {createLazyPublicProfileReader}: typeof import("../src/publicProfileRepository") = require("../lib/functions/src/publicProfileRepository");
   let clients = 0;
   const failure = Promise.reject(Object.assign(new Error("metadata unavailable"), {code: 14}));
   failure.catch(() => undefined);
@@ -318,7 +318,7 @@ test("a settled project-ID failure discards its cached rejection and permits rec
 });
 
 test("default client uses the configured Firestore emulator without production credentials", async t => {
-  const {createPublicProfileClient}: typeof import("../src/publicProfileRepository") = require("../lib/publicProfileRepository");
+  const {createPublicProfileClient}: typeof import("../src/publicProfileRepository") = require("../lib/functions/src/publicProfileRepository");
   const grpc: typeof import("@grpc/grpc-js") = require("@grpc/grpc-js");
   const server = new grpc.Server();
   t.after(() => server.forceShutdown());
@@ -356,7 +356,7 @@ test("default client uses the configured Firestore emulator without production c
 });
 
 test("unset emulator host retains ordinary production client configuration without connecting", async t => {
-  const {createPublicProfileClient}: typeof import("../src/publicProfileRepository") = require("../lib/publicProfileRepository");
+  const {createPublicProfileClient}: typeof import("../src/publicProfileRepository") = require("../lib/functions/src/publicProfileRepository");
   const originalHost = process.env.FIRESTORE_EMULATOR_HOST;
   t.after(() => {process.env.FIRESTORE_EMULATOR_HOST = originalHost;});
   delete process.env.FIRESTORE_EMULATOR_HOST;
@@ -369,7 +369,7 @@ test("unset emulator host retains ordinary production client configuration witho
 });
 
 test("malformed emulator endpoint fails before client creation instead of using production", t => {
-  const {createPublicProfileClient}: typeof import("../src/publicProfileRepository") = require("../lib/publicProfileRepository");
+  const {createPublicProfileClient}: typeof import("../src/publicProfileRepository") = require("../lib/functions/src/publicProfileRepository");
   const originalHost = process.env.FIRESTORE_EMULATOR_HOST;
   t.after(() => {process.env.FIRESTORE_EMULATOR_HOST = originalHost;});
   for (const host of ["http://127.0.0.1:8080", "127.0.0.1", "127.0.0.1:65536", "127.0.0.1:0"]) {

@@ -66,11 +66,11 @@ interface Deployed {
   };
 }
 
-const deployed: Deployed = require("../lib");
+const deployed: Deployed = require("../lib/functions/src");
 // After the bundle: catalog.js calls getFirestore() at load, which needs
 // the app that ../lib initializes.
-const {externalIndexId}: typeof import("../src/catalog") = require("../lib/catalog");
-const {CATALOG_LIMITS}: typeof import("../src/shared/catalogLimits") = require("../lib/shared/catalogLimits");
+const {externalIndexId}: typeof import("../src/catalog") = require("../lib/functions/src/catalog");
+const {CATALOG_LIMITS}: typeof import("../../shared/catalogLimits.ts") = require("../lib/shared/catalogLimits");
 const db = getFirestore();
 const adminUid = "1Cf0CaNfgnVSvTrF5dYjzRd9Xri2";
 const operator = () => ({

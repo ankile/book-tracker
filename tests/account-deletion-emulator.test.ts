@@ -32,10 +32,10 @@ const { getAuth } = functionsRequire('firebase-admin/auth') as {
 const { logger } = functionsRequire('firebase-functions') as {
   logger: { warn: (...args: unknown[]) => void };
 };
-const deployed = functionsRequire('./lib') as {
+const deployed = functionsRequire('./lib/functions/src') as {
   deleteUserDocument: { run: (user: { uid: string }) => Promise<unknown> };
 };
-const { firestoreRepository, resolvePublicWebRequest } = functionsRequire('./lib/publicWeb') as {
+const { firestoreRepository, resolvePublicWebRequest } = functionsRequire('./lib/functions/src/publicWeb') as {
   firestoreRepository: unknown;
   resolvePublicWebRequest: (
     request: { method: string; path: string },

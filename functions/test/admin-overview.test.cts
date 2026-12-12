@@ -52,12 +52,12 @@ interface Deployed {
   admin: {overview: {run(data: unknown, context: unknown): Promise<OverviewResult>}};
 }
 
-const deployed: Deployed = require("../lib");
+const deployed: Deployed = require("../lib/functions/src");
 const {
   ANONYMOUS_ISSUE_LIMIT,
   FEED_LIMIT,
   ISSUES_PER_UID,
-}: typeof import("../src/adminIssues") = require("../lib/adminIssues");
+}: typeof import("../src/adminIssues") = require("../lib/functions/src/adminIssues");
 
 const db = getFirestore();
 const auth = getAuth();

@@ -557,12 +557,12 @@ test("the server's setwordestimate decoder accepts Word Counter's payloads verba
   const { registerHooks } = await import('node:module');
   const { readFile } = await import('node:fs/promises');
   const functionsSrc = new URL('../functions/src/', import.meta.url).href;
-  // functions/src imports ../shared extensionless through its build-time
-  // copy (functions/src/shared); point those at the repository's shared/.
+  // functions/src imports the repository's shared/ extensionless, as its
+  // CommonJS build resolves it; give those imports their .ts file.
   registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL?.startsWith(functionsSrc) && specifier.startsWith('./shared/')) {
-        return next(new URL(`../shared/${specifier.slice('./shared/'.length)}.ts`, import.meta.url).href, context);
+      if (context.parentURL?.startsWith(functionsSrc) && specifier.startsWith('../../shared/')) {
+        return next(`${specifier}.ts`, context);
       }
       const resolved = next(specifier, context);
       return resolved.url.startsWith(functionsSrc) ? { ...resolved, format: 'module-typescript' } : resolved;

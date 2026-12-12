@@ -7,8 +7,8 @@ import {
   isRecord,
 } from "./decoders";
 import type {DecodeFailure} from "./decoders";
-import {decodeClaimV2} from "./shared/timeTracking";
-import {isOperationId} from "./shared/time-tracking-api";
+import {decodeClaimV2} from "../../shared/timeTracking";
+import {isOperationId} from "../../shared/time-tracking-api";
 
 // The pure half of the iPhone Live Activity backend: which timer an account
 // shows, the wire shapes the shell sends and the APNs payloads it receives.

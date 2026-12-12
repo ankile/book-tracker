@@ -28,7 +28,7 @@ import type {
 const requireFunctions = createRequire(
   new URL("../functions/package.json", import.meta.url),
 );
-requireFunctions("./lib");
+requireFunctions("./lib/functions/src");
 const { getFirestore } = requireFunctions(
   "firebase-admin/firestore",
 ) as typeof import("firebase-admin/firestore");
@@ -39,7 +39,7 @@ const {
   acceptAndDeliver: deliverWithClock,
   processTimerQueue,
   NO_REQUEST_CLOCK,
-} = requireFunctions("./lib/timeTrackingQueue") as {
+} = requireFunctions("./lib/functions/src/timeTrackingQueue") as {
   acceptTimerIntent: (
     uid: string,
     intent: TimerIntent,
@@ -71,7 +71,7 @@ const acceptAndDeliver = (
   expected: { key: string; version: string } | null,
 ) => deliverWithClock(uid, intent, expected, NO_REQUEST_CLOCK);
 const { activateConnection } = requireFunctions(
-  "./lib/timeTrackingConnections",
+  "./lib/functions/src/timeTrackingConnections",
 ) as {
   activateConnection: (
     uid: string,
@@ -86,7 +86,7 @@ const {
   acknowledgeLegacyTogglFailure,
   acknowledgeRecoveredReading,
   clearReviewedTimer,
-} = requireFunctions("./lib/timeTrackingRecovery") as {
+} = requireFunctions("./lib/functions/src/timeTrackingRecovery") as {
   retryTimerOperation: (uid: string, id: string) => Promise<void>;
   retryAsNewExport: (
     uid: string,
@@ -247,7 +247,7 @@ test("online start/stop each has its own retained receipt and releases only the 
 });
 test("start context skips project discovery while settings can still request it", async (t) => {
   const { inspectThreeggle } = requireFunctions(
-    "./lib/timeTrackingConnections",
+    "./lib/functions/src/timeTrackingConnections",
   ) as {
     inspectThreeggle: (
       token: string,
@@ -789,7 +789,7 @@ test("legacy acknowledgements are terminal, immutable and reject retryable creat
 
 test("an in-flight uncertain create cannot be acknowledged, but a settled one can", async () => {
   const { acknowledgeTimerFailure } = requireFunctions(
-    "./lib/timeTrackingRecovery",
+    "./lib/functions/src/timeTrackingRecovery",
   ) as { acknowledgeTimerFailure: (uid: string, id: string) => Promise<void> };
   const original = intent("stop");
   await storeRow(original, {
@@ -909,7 +909,7 @@ test("a full legacy queue counter no longer defers work: the hourly quota layers
 });
 
 test("background delivery remains retryable after a deferred operation, even without an open client", async () => {
-  const deployed = requireFunctions("./lib") as {
+  const deployed = requireFunctions("./lib/functions/src") as {
     timetracking: { syncqueue: { run: (event: unknown) => Promise<void> } };
   };
   const original = intent("stop"),
@@ -968,7 +968,7 @@ function onlineThreeggle(
   return actions;
 }
 test("an accepted operation is claimed when created, so the queue trigger never races its callable", async (t) => {
-  const deployed = requireFunctions("./lib") as {
+  const deployed = requireFunctions("./lib/functions/src") as {
     timetracking: { syncqueue: { run: (event: unknown) => Promise<void> } };
   };
   const actions = onlineThreeggle(t, entry());

@@ -1,12 +1,12 @@
 require("./setup.cts");
 
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
-const {readFileSync}: typeof import("node:fs") = require("node:fs");
+const {existsSync, readFileSync, readdirSync}: typeof import("node:fs") = require("node:fs");
 const {join}: typeof import("node:path") = require("node:path");
 const test: typeof import("node:test").test = require("node:test");
 const {getFirestore, Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
 const {logger}: typeof import("firebase-functions") = require("firebase-functions");
-const {sharedWorkOwnerId}: typeof import("../src/catalogProjection") = require("../lib/catalogProjection");
+const {sharedWorkOwnerId}: typeof import("../src/catalogProjection") = require("../lib/functions/src/catalogProjection");
 
 interface EventTrigger {
   eventType: string;
@@ -93,7 +93,7 @@ type PathWrite = [
 ];
 type Row = Record<string, unknown>;
 
-const functions: FunctionsBundle = require("../lib");
+const functions: FunctionsBundle = require("../lib/functions/src");
 const db = getFirestore();
 const secretsDb = getFirestore("secrets");
 
@@ -953,7 +953,7 @@ test("the emulator fixture covers every bound secret with loopback-only data", (
     "utf8",
   ));
   const serve = packageJson.scripts.serve;
-  assert.match(packageJson.scripts.build, /^npm run clean && npm run sync-shared && tsc$/);
+  assert.match(packageJson.scripts.build, /^npm run clean && tsc$/);
   assert.match(packageJson.scripts.clean, /rmSync\('lib'/);
   assert.ok(
     serve.indexOf("stage-emulator-secrets.js") <
@@ -961,6 +961,20 @@ test("the emulator fixture covers every bound secret with loopback-only data", (
   );
   assert.equal(packageJson.scripts.start, "npm run serve");
   assert.equal(packageJson.scripts.shell, "npm run serve");
+});
+
+// The backend compiles the repository's shared/ where it lives. A copy of it
+// inside functions/src goes stale between builds, so none may exist and no
+// source may import one.
+test("compiles the repository's shared modules, never a copy", () => {
+  const src = join(__dirname, "..", "src");
+  assert.equal(existsSync(join(src, "shared")), false);
+  const sources = readdirSync(src).filter((name) => name.endsWith(".ts"));
+  const sharedImports = sources.flatMap((name) =>
+    [...readFileSync(join(src, name), "utf8").matchAll(/from "([^"]*shared\/[^"]*)"/g)].map((match) => match[1]),
+  );
+  assert.ok(sharedImports.length > 0);
+  for (const specifier of sharedImports) assert.match(specifier, /^\.\.\/\.\.\/shared\/[\w-]+$/);
 });
 
 test("runs every function as its dedicated least-privilege identity", () => {

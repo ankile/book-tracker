@@ -2,7 +2,7 @@ import { clearTimeout, setTimeout } from "node:timers";
 import { logger } from "firebase-functions";
 import { logIssue } from "./logging";
 import { phaseTimer } from "./phaseTiming";
-import { wireRecord } from "./shared/time-tracking-api";
+import { wireRecord } from "../../shared/time-tracking-api";
 import { getFirestore } from "firebase-admin/firestore";
 import type {
   DocumentReference,
@@ -38,7 +38,7 @@ import {
   NO_CLOCK,
   operationAck,
   stopClockFields,
-} from "./shared/timeTracking";
+} from "../../shared/timeTracking";
 import type {
   PreparedRequest,
   QueueV2,
@@ -48,14 +48,14 @@ import type {
   TimerIntent,
   TimerV2,
   TimerInterval,
-} from "./shared/timeTracking";
+} from "../../shared/timeTracking";
 import type {
   TimeTrackingEntry,
   TimeTrackingFailure,
   TimeTrackingHttpResult,
   TimeTrackingWriteResponse,
   TimeTrackingResponse,
-} from "./shared/time-tracking-api";
+} from "../../shared/time-tracking-api";
 
 const db = getFirestore();
 const LEASE_MS = 180000;

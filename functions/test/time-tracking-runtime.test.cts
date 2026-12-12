@@ -8,26 +8,26 @@ require("./setup.cts");
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const test: typeof import("node:test").test = require("node:test");
 const {randomUUID}: typeof import("node:crypto") = require("node:crypto");
-// lib/index.js calls initializeApp, so it loads before any module that
+// lib/functions/src/index.js calls initializeApp, so it loads before any module that
 // opens Firestore at import time.
-const deployed: Deployed = require("../lib");
+const deployed: Deployed = require("../lib/functions/src");
 const {getFirestore}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
 const {
   claimV2,
   initialQueue,
   operationAck,
-}: typeof import("../src/shared/timeTracking") = require("../lib/shared/timeTracking");
+}: typeof import("../../shared/timeTracking.ts") = require("../lib/shared/timeTracking");
 // The released client's (66e0232) readers, with its own decoders: every
 // document the code under test writes must still pass them.
 const {readAsReleased}: typeof import("../../tests/released-66e0232/readers.ts") =
   require("../../tests/released-66e0232/readers.ts");
-const queueModule: typeof import("../src/timeTrackingQueue") = require("../lib/timeTrackingQueue");
-const {togglFetch}: typeof import("../src/togglTransport") = require("../lib/togglTransport");
+const queueModule: typeof import("../src/timeTrackingQueue") = require("../lib/functions/src/timeTrackingQueue");
+const {togglFetch}: typeof import("../src/togglTransport") = require("../lib/functions/src/togglTransport");
 
 type TestContext = import("node:test").TestContext;
-type Connection = import("../src/shared/timeTracking").Connection;
-type TimerIntent = import("../src/shared/timeTracking").TimerIntent;
-type TimerV2 = import("../src/shared/timeTracking").TimerV2;
+type Connection = import("../../shared/timeTracking.ts").Connection;
+type TimerIntent = import("../../shared/timeTracking.ts").TimerIntent;
+type TimerV2 = import("../../shared/timeTracking.ts").TimerV2;
 type Data = Record<string, unknown>;
 interface CallableFunction {
   run(data: unknown, context: unknown): Promise<unknown>;

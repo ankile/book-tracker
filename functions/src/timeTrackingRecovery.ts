@@ -17,8 +17,8 @@ import {
   idleV2,
   initialQueue,
   operationAck,
-} from "./shared/timeTracking";
-import type { QueueV2, TimerIntent } from "./shared/timeTracking";
+} from "../../shared/timeTracking";
+import type { QueueV2, TimerIntent } from "../../shared/timeTracking";
 import { assertLiveAccount } from "./callerGuards";
 
 const db = getFirestore();
