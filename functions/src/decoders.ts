@@ -1,7 +1,7 @@
 import {Timestamp} from "firebase-admin/firestore";
 import {Buffer} from "node:buffer";
-import {normalizeCatalogIdentity, normalizeIsbn13} from "./shared/catalogIdentity";
-import {isLanguageCode} from "./shared/language";
+import {normalizeCatalogIdentity, normalizeIsbn13} from "../../shared/catalogIdentity";
+import {isLanguageCode} from "../../shared/language";
 
 // Re-exported so every server module keeps one import for the catalog
 // normalizers; the implementation is shared with the browser.

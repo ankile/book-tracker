@@ -14,8 +14,8 @@ interface Deployed {
   };
 }
 
-const decoders: typeof import("../src/decoders") = require("../lib/decoders");
-const deployed: Deployed = require("../lib");
+const decoders: typeof import("../src/decoders") = require("../lib/functions/src/decoders");
+const deployed: Deployed = require("../lib/functions/src");
 
 const authContext = {auth: {uid: "owner", token: {email_verified: true}}};
 

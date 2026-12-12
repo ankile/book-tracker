@@ -4,11 +4,11 @@ import {
   decodeTimeTrackingRequest,
   decodeTimeTrackingResponse,
   TIME_TRACKING_ACTIONS,
-} from "./shared/time-tracking-api";
+} from "../../shared/time-tracking-api";
 import type {
   TimeTrackingHttpResult,
   TimeTrackingRequest,
-} from "./shared/time-tracking-api";
+} from "../../shared/time-tracking-api";
 
 // Threeggle's production timer API. A public URL (Threeggle's
 // docs/integrations.md), not a secret, so it is code rather than a dotenv

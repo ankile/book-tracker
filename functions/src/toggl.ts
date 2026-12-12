@@ -1,5 +1,5 @@
 import {activateConnection} from "./timeTrackingConnections";
-import {effectiveConnection} from "./shared/timeTracking";
+import {effectiveConnection} from "../../shared/timeTracking";
 import {requireVerifiedUid} from "./callerGuards";
 import * as functions from "firebase-functions/v1";
 import {getFirestore} from "firebase-admin/firestore";

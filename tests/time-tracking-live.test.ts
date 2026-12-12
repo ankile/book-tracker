@@ -22,13 +22,13 @@ process.env.FUNCTIONS_EMULATOR = "true";
 const requireFunctions = createRequire(
   new URL("../functions/package.json", import.meta.url),
 );
-requireFunctions("./lib");
+requireFunctions("./lib/functions/src");
 const { getFirestore } = requireFunctions(
   "firebase-admin/firestore",
 ) as typeof import("firebase-admin/firestore");
 type RequestClock = { offset: number | null; installId: string | null };
 const { acceptAndDeliver, processTimerQueue, NO_REQUEST_CLOCK } = requireFunctions(
-  "./lib/timeTrackingQueue",
+  "./lib/functions/src/timeTrackingQueue",
 ) as {
   acceptAndDeliver: (
     uid: string,
@@ -40,7 +40,7 @@ const { acceptAndDeliver, processTimerQueue, NO_REQUEST_CLOCK } = requireFunctio
   NO_REQUEST_CLOCK: RequestClock;
 };
 const { activateConnection } = requireFunctions(
-  "./lib/timeTrackingConnections",
+  "./lib/functions/src/timeTrackingConnections",
 ) as {
   activateConnection: (
     uid: string,

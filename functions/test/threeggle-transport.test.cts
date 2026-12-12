@@ -5,7 +5,7 @@ const {
   THREEGGLE_PRODUCTION_URL,
   threeggleEndpoint,
   threeggleRequest,
-}: typeof import("../src/threeggleTransport") = require("../lib/threeggleTransport");
+}: typeof import("../src/threeggleTransport") = require("../lib/functions/src/threeggleTransport");
 const saved = { ...process.env };
 afterEach(() => {
   for (const key of [
@@ -135,13 +135,13 @@ test("transport freezes canonical bytes, refuses redirects and bounds response b
 });
 
 test("timer issue projection excludes descriptions, snapshots, tokens and raw errors", () => {
-  require("../lib");
+  require("../lib/functions/src");
   const {
     timerFailureIssue,
-  }: typeof import("../src/timeTrackingQueue") = require("../lib/timeTrackingQueue");
+  }: typeof import("../src/timeTrackingQueue") = require("../lib/functions/src/timeTrackingQueue");
   const {
     initialQueue,
-  }: typeof import("../src/shared/timeTracking") = require("../lib/shared/timeTracking");
+  }: typeof import("../../shared/timeTracking.ts") = require("../lib/shared/timeTracking");
   const row = initialQueue(
     {
       version: 2,
@@ -171,7 +171,7 @@ test("timer issue projection excludes descriptions, snapshots, tokens and raw er
   assert.equal(issue.code, "unknown");
   const {
     decodeIssueReport,
-  }: typeof import("../src/decoders") = require("../lib/decoders");
+  }: typeof import("../src/decoders") = require("../lib/functions/src/decoders");
   assert.throws(() => decodeIssueReport(issue));
 });
 
@@ -180,7 +180,7 @@ test("timer issue projection excludes descriptions, snapshots, tokens and raw er
 // throttled or failing Threeggle must read as the former.
 test("inspect maps a throttled or failing Threeggle context or projects call to unavailable, a refusal to failed-precondition", async (t) => {
   const {inspectThreeggle}: typeof import("../src/timeTrackingConnections") =
-    require("../lib/timeTrackingConnections");
+    require("../lib/functions/src/timeTrackingConnections");
   delete process.env.FUNCTIONS_EMULATOR;
   delete process.env.THREEGGLE_LOCAL_MODE;
   process.env.THREEGGLE_API_URL = "https://threeggle.example/api/time-tracking/v1";

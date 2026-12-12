@@ -55,7 +55,7 @@ interface Overview {
     anonymousUnread: boolean;
   };
 }
-const deployed = functionsRequire('./lib') as {
+const deployed = functionsRequire('./lib/functions/src') as {
   telemetry: {
     reportissue: { run: (data: unknown, context: CallableContext) => Promise<{ recorded: true }> };
   };
@@ -63,7 +63,7 @@ const deployed = functionsRequire('./lib') as {
     overview: { run: (data: unknown, context: CallableContext) => Promise<Overview> };
   };
 };
-const { ANONYMOUS_ISSUE_LIMIT, FEED_LIMIT, ISSUES_PER_UID } = functionsRequire('./lib/adminIssues') as {
+const { ANONYMOUS_ISSUE_LIMIT, FEED_LIMIT, ISSUES_PER_UID } = functionsRequire('./lib/functions/src/adminIssues') as {
   ANONYMOUS_ISSUE_LIMIT: number;
   FEED_LIMIT: number;
   ISSUES_PER_UID: number;

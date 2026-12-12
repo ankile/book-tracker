@@ -12,7 +12,7 @@ const { getFirestore, Timestamp } = functionsRequire('firebase-admin/firestore')
   getFirestore: (databaseId?: string) => import('firebase-admin/firestore').Firestore;
   Timestamp: typeof import('firebase-admin/firestore').Timestamp;
 };
-const deployed = functionsRequire('./lib') as {
+const deployed = functionsRequire('./lib/functions/src') as {
   toggl: {
     savetoken: {
       run: (

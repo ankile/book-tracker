@@ -4,7 +4,7 @@ const assert: typeof import("node:assert/strict") = require("node:assert/strict"
 const test: typeof import("node:test").test = require("node:test");
 const {logger}: typeof import("firebase-functions") = require("firebase-functions");
 
-const deployed = require("../lib");
+const deployed = require("../lib/functions/src");
 
 // SEC-014's monitor phase ended when enforcement landed (2026-08-30):
 // enforceAppCheck refuses an unattested call before the handler runs, so a

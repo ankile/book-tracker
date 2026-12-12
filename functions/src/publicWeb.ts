@@ -917,8 +917,10 @@ export async function cachedPublicWebResponse(
 
 let cachedShell: string | null = null;
 
+// This module runs compiled at functions/lib/functions/src (tsconfig rootDir is
+// the repository, so shared/ compiles beside it); assets/ is in functions/.
 function profileShell(): string {
-  cachedShell ??= readFileSync(join(__dirname, "../assets/profile-shell.html"), "utf8");
+  cachedShell ??= readFileSync(join(__dirname, "../../../assets/profile-shell.html"), "utf8");
   return cachedShell;
 }
 

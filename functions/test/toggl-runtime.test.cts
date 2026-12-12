@@ -20,7 +20,7 @@ interface Deployed {
   };
 }
 
-const deployed: Deployed = require("../lib");
+const deployed: Deployed = require("../lib/functions/src");
 const db = getFirestore();
 const secretsDb = getFirestore("secrets");
 const authContext = {auth: {uid: "owner", token: {}}};

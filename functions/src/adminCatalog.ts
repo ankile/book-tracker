@@ -35,8 +35,8 @@ import {
   titleIndexId,
   titleIndexRow,
 } from "./catalog";
-import {CATALOG_LIMITS} from "./shared/catalogLimits";
-import {effectiveLanguage} from "./shared/language";
+import {CATALOG_LIMITS} from "../../shared/catalogLimits";
+import {effectiveLanguage} from "../../shared/language";
 
 const MAX_WORKS = CATALOG_LIMITS.works;
 const MAX_CATALOG_AUTHORS = CATALOG_LIMITS.catalogAuthors;

@@ -5,11 +5,10 @@
 // on one side but not the other would report every stored author as
 // corrupt and make lookups miss existing authors.
 //
-// This directory is imported by the SvelteKit app and the root tests
-// directly and copied into functions/src/shared by the functions build (the
-// two packages compile with different module systems and neither can reach
-// across the other's tsconfig root). Nothing here may import from either
-// package or from a runtime-specific API.
+// This directory is imported directly by the SvelteKit app, the root tests
+// and the functions build, which compiles it to CommonJS in
+// functions/lib/shared (there is no copy of it anywhere else). Nothing here
+// may import from either package or from a runtime-specific API.
 
 const CATALOG_CHARACTER_FOLDS: Readonly<Record<string, string>> = {
   'æ': 'ae',

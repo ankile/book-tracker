@@ -6,7 +6,7 @@ const {join}: typeof import("node:path") = require("node:path");
 const test: typeof import("node:test").test = require("node:test");
 const {FieldPath, getFirestore, Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
 const {logger}: typeof import("firebase-functions") = require("firebase-functions");
-const {sharedWorkOwnerId}: typeof import("../src/catalogProjection") = require("../lib/catalogProjection");
+const {sharedWorkOwnerId}: typeof import("../src/catalogProjection") = require("../lib/functions/src/catalogProjection");
 
 type TestContext = import("node:test").TestContext;
 type Row = Record<string, unknown>;
@@ -93,8 +93,8 @@ interface CatalogModule {
   createCatalogEntry(request: unknown): Promise<CreateResult>;
 }
 
-const deployed: Deployed = require("../lib");
-const catalog: CatalogModule = require("../lib/catalog");
+const deployed: Deployed = require("../lib/functions/src");
+const catalog: CatalogModule = require("../lib/functions/src/catalog");
 const db = getFirestore();
 const authContext = {auth: {uid: "owner", token: {email_verified: true}}};
 const liveUserCollection = () => ({

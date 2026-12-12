@@ -10,7 +10,7 @@ const {
   renderNotFoundDocument,
   renderProfileDocument,
   renderSitemap,
-}: typeof import("../src/publicProfileRenderer") = require("../lib/publicProfileRenderer");
+}: typeof import("../src/publicProfileRenderer") = require("../lib/functions/src/publicProfileRenderer");
 const {gunzipSync}: typeof import("node:zlib") = require("node:zlib");
 const {
   MISS_BUDGET_EXHAUSTED,
@@ -30,7 +30,7 @@ const {
   requestedRelease,
   resolvePublicWebRequest,
   servePublicWeb,
-}: typeof import("../src/publicWeb") = require("../lib/publicWeb");
+}: typeof import("../src/publicWeb") = require("../lib/functions/src/publicWeb");
 
 const {logger}: typeof import("firebase-functions") = require("firebase-functions");
 
@@ -1130,7 +1130,7 @@ test("a batch in flight at the deadline is given up but the entries already read
 test("a failure after the scan is memoised like a failed scan, never rescanned per request", async (t) => {
   let clock = 1_000_000;
   t.mock.method(Date, "now", () => clock);
-  const renderer: typeof import("../src/publicProfileRenderer") = require("../lib/publicProfileRenderer");
+  const renderer: typeof import("../src/publicProfileRenderer") = require("../lib/functions/src/publicProfileRenderer");
   t.mock.method(renderer, "renderSitemap", () => { throw new Error("render exploded"); });
   let scans = 0;
   const repo = {
