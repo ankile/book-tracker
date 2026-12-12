@@ -3,6 +3,7 @@
 import { writable } from 'svelte/store';
 import { holdLaunchRelease } from '../app-update.ts';
 import { Database } from '../firebase/db.ts';
+import { startOnThisDevice } from '../firebase/timerClock.ts';
 import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
 import { stopTarget } from './stopTarget.ts';
@@ -45,7 +46,7 @@ export function consumeStopRequests(
     const claim: ClaimView = shownTimerId !== undefined
       ? { shown: shownTimerId }
       : navigator.onLine ? 'pending' : 'offline';
-    const target = stopTarget(books, taken, Date.now(), claim);
+    const target = stopTarget(books, taken, Date.now(), claim, startOnThisDevice);
     // The next books snapshot, claim or network change tries again.
     if (target === 'wait') return;
     running = true;

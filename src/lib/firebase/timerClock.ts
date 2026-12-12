@@ -18,6 +18,9 @@
 // also drops it, which only costs the correction until the next call; a
 // timer started on this install keeps its own start offset for that case
 // (deviceOffset in shared/timeTracking.ts).
+import { deviceOffset, runningElapsed } from '../../../shared/timeTracking.ts';
+import type { TimerStartClock, TimerV2 } from '../../../shared/timeTracking.ts';
+
 type Measured = { offset: number; delay: number; anchor: number };
 let measured: Measured | null = null;
 
@@ -124,4 +127,18 @@ export function installId(storage: Storage = localStorage): string {
   const created = crypto.randomUUID();
   storage.setItem(INSTALL_KEY, created);
   return created;
+}
+
+// When a book's running timer started, on this device's clock: its elapsed
+// time on the server's clock (runningElapsed), counted back from now. A start the
+// provider or another device stamped is otherwise off by the clocks'
+// difference against a time this device stamps, like a lock-screen tap or
+// the Live Activity counting up on the phone.
+export function startOnThisDevice(
+  book: { activeTimerClock: TimerStartClock | null },
+  timer: TimerV2,
+  now = Date.now(),
+): number {
+  const startClock = book.activeTimerClock;
+  return now - runningElapsed(timer, startClock, now, deviceOffset(startClock, knownClockOffset(), installId()));
 }

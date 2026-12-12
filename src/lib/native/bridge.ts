@@ -5,6 +5,7 @@ import type { Unsubscribe } from 'firebase/firestore';
 import { db } from '../firebase/db.ts';
 import { decodeBook } from '../firebase/decoders.ts';
 import { registerLiveActivityDevice } from '../firebase/functions.ts';
+import { startOnThisDevice } from '../firebase/timerClock.ts';
 import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
 import { confirmedSnapshot, decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
@@ -74,7 +75,7 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
   let stopClaim: Unsubscribe | undefined;
   const publish = () => {
     if (shown === undefined || (shown !== null && book === undefined)) return;
-    void post(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null) })
+    void post(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null, startOnThisDevice) })
       .then((reply) => ensureRegistered(decodeTimerReply(reply).registeredUid))
       .catch(failed);
   };
