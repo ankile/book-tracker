@@ -155,6 +155,20 @@ test('deleting the progress owner hands ownership to the newest matching survivo
   );
 });
 
+// The SDK sends increment(-0) as a double, not an integer: deleting a
+// session that read no pages and took no time must send 0.
+test('deleting an empty session plans deltas of 0, never -0', () => {
+  const mutation = planReadingSessionDelete(
+    {fromPage: 10, toPage: 10, pagesRead: 0, timeRead: 0},
+    {currentPage: 20, currentPageUpdateId: 'later', pageCount: 40, finished: false},
+    'session',
+    null,
+    'now',
+  );
+  assert.ok(Object.is(mutation.deltaPages, 0), `deltaPages is ${Object.is(mutation.deltaPages, -0) ? '-0' : mutation.deltaPages}`);
+  assert.ok(Object.is(mutation.deltaTime, 0), `deltaTime is ${Object.is(mutation.deltaTime, -0) ? '-0' : mutation.deltaTime}`);
+});
+
 test('progress predecessor selection is deterministic and rejects a wrong endpoint', () => {
   const createdAt = {toMillis: () => 1};
   assert.equal(precedingProgressUpdate([

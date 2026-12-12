@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BookUpdateView } from '../src/lib/interfaces/reading.ts';
 import {
+  budgetQueryStart,
   chunkPlanWrites,
   dailyBudget,
   entryEffort,
@@ -63,6 +64,23 @@ test('the window excludes today, older sessions and page corrections, and counts
   assert.equal(budget.readingDays, 1);
   assert.equal(budget.sessions, 1);
   assert.equal(budget.todayMinutes, 30);
+});
+
+// /to-read listens only to sessions created since budgetQueryStart, so any
+// session dailyBudget would count must fall inside that query. Hour by hour
+// across the three weeks before NOW, and the boundary minutes themselves.
+test('the windowed session query starts before anything the budget counts', () => {
+  const start = budgetQueryStart(NOW);
+  const instants: Date[] = [local(2026, 9, 2, 3, 0), local(2026, 9, 16, 3, 0), NOW];
+  for (let hour = 0; hour < 21 * 24; hour++) instants.push(new Date(local(2026, 8, 26, 0).getTime() + hour * 3_600_000));
+  for (const at of instants) {
+    if (at > NOW) continue;
+    const budget = dailyBudget([reading(at, 10)], NOW);
+    if (budget.totalMinutes + budget.todayMinutes === 0) continue;
+    assert.ok(at >= start, `${at.toISOString()} is counted but precedes the query start ${start.toISOString()}`);
+  }
+  // And the query stays a window, not the history: at most two days of slack.
+  assert.ok(start >= new Date(local(2026, 9, 2, 0).getTime() - 2 * 86_400_000));
 });
 
 const NO_ESTIMATES = new Map();

@@ -213,6 +213,33 @@ export function buildProfilePayload<T extends YearBookView>(
   };
 }
 
+// Whether every listener behind the published profile has data the server
+// confirmed. A first snapshot usually comes from the local cache, which on
+// a device that has been away can be days behind: publishing from it would
+// overwrite newer public stats, and offline the stale write would queue and
+// land first on reconnect. undefined (no snapshot yet, or the listener
+// stopped) is not confirmed, and neither is 'failed' (a snapshot that did
+// not decode, or a dead listener: its data is frozen).
+export function profileInputsConfirmed(
+  states: readonly ({ fromCache: boolean } | 'failed' | undefined)[],
+): boolean {
+  return states.every((state) => typeof state === 'object' && !state.fromCache);
+}
+
+// The statistics an explicit profile edit (visibility, links, names, the
+// slug) writes alongside the field it changes: fresh ones from
+// server-confirmed inputs, otherwise null — the edit then leaves the stats
+// on the server alone (a field-level update; a rename copies the server's
+// copy). The profile this device holds may itself be a cached copy older
+// than stats another device published, so writing its stats back could
+// roll them back. The auto-sync republishes once the inputs confirm.
+export function profileEditPayload(
+  confirmed: boolean,
+  fresh: () => ProfilePayload,
+): ProfilePayload | null {
+  return confirmed ? fresh() : null;
+}
+
 export function profilePayloadEqual(
   published: unknown,
   payload: ProfilePayload,

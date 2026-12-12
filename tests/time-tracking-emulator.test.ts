@@ -4,17 +4,23 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import {
+  effectiveConnection,
   initialQueue,
   decodeQueueV2,
   claimV2,
+  NO_CLOCK,
+  operationAck,
+  stopClockFields,
 } from "../shared/timeTracking.ts";
 import type {
   Connection,
   QueueV2,
+  StopClock,
   TimerIntent,
   TimerV2,
 } from "../shared/timeTracking.ts";
 import { decodeTimeTrackingRequest } from "../shared/time-tracking-api.ts";
+import { readAsReleased } from "./released-66e0232/readers.ts";
 import type {
   TimeTrackingEntry,
   TimeTrackingResponse,
@@ -26,30 +32,52 @@ requireFunctions("./lib");
 const { getFirestore } = requireFunctions(
   "firebase-admin/firestore",
 ) as typeof import("firebase-admin/firestore");
-const { acceptTimerIntent, acceptAndDeliver, processTimerQueue } =
-  requireFunctions("./lib/timeTrackingQueue") as {
-    acceptTimerIntent: (
-      uid: string,
-      intent: TimerIntent,
-      expected: { key: string; version: string } | null,
-    ) => Promise<QueueV2 | null>;
-    acceptAndDeliver: (
-      uid: string,
-      intent: TimerIntent,
-      expected: { key: string; version: string } | null,
-    ) => Promise<void>;
-    processTimerQueue: (
-      uid: string,
-      id: string,
-      inline?: { item: QueueV2; token: string | null },
-    ) => Promise<void>;
-  };
+type RequestClock = { offset: number | null; installId: string | null };
+type ClaimedRow = { item: QueueV2; clock: StopClock };
+const {
+  acceptTimerIntent: acceptWithClock,
+  acceptAndDeliver: deliverWithClock,
+  processTimerQueue,
+  NO_REQUEST_CLOCK,
+} = requireFunctions("./lib/timeTrackingQueue") as {
+  acceptTimerIntent: (
+    uid: string,
+    intent: TimerIntent,
+    expected: { key: string; version: string } | null,
+    clock: RequestClock,
+  ) => Promise<ClaimedRow | null>;
+  acceptAndDeliver: (
+    uid: string,
+    intent: TimerIntent,
+    expected: { key: string; version: string } | null,
+    clock: RequestClock,
+  ) => Promise<void>;
+  processTimerQueue: (
+    uid: string,
+    id: string,
+    inline?: ClaimedRow & { token: string | null },
+  ) => Promise<void>;
+  NO_REQUEST_CLOCK: RequestClock;
+};
+// The callables' entry points for a request that measured no clock.
+const acceptTimerIntent = (
+  uid: string,
+  intent: TimerIntent,
+  expected: { key: string; version: string } | null,
+) => acceptWithClock(uid, intent, expected, NO_REQUEST_CLOCK);
+const acceptAndDeliver = (
+  uid: string,
+  intent: TimerIntent,
+  expected: { key: string; version: string } | null,
+) => deliverWithClock(uid, intent, expected, NO_REQUEST_CLOCK);
 const { activateConnection } = requireFunctions(
   "./lib/timeTrackingConnections",
 ) as {
   activateConnection: (
     uid: string,
-    input: { provider: "none"; expectedRevision: string },
+    input:
+      | { provider: "none"; expectedRevision: string }
+      | { provider: "threeggle"; token: string; projectId: string; expectedRevision: string },
   ) => Promise<Connection>;
 };
 const {
@@ -57,6 +85,7 @@ const {
   retryAsNewExport,
   acknowledgeLegacyTogglFailure,
   acknowledgeRecoveredReading,
+  clearReviewedTimer,
 } = requireFunctions("./lib/timeTrackingRecovery") as {
   retryTimerOperation: (uid: string, id: string) => Promise<void>;
   retryAsNewExport: (
@@ -67,6 +96,7 @@ const {
   ) => Promise<void>;
   acknowledgeLegacyTogglFailure: (uid: string, id: string) => Promise<void>;
   acknowledgeRecoveredReading: (uid: string, id: string) => Promise<void>;
+  clearReviewedTimer: (uid: string, intent: TimerIntent) => Promise<void>;
 };
 const db = getFirestore(),
   secrets = getFirestore("secrets"),
@@ -82,6 +112,19 @@ const connection: Connection = {
   projectId: "reading",
 };
 const queue = (id: string) => user.collection("timeTrackingQueue").doc(id);
+// A queue row as a device writes it: beside its acknowledgement, which
+// carries an offline stop's measured clocks.
+async function storeRow(
+  stored: TimerIntent,
+  row: Record<string, unknown> = initialQueue(stored, Date.now()),
+  clock: StopClock = NO_CLOCK,
+) {
+  await user
+    .collection("timerOperations")
+    .doc(stored.operationId)
+    .set({ ...operationAck(stored, Date.now()), intent: stored, ...stopClockFields(clock) });
+  await queue(stored.operationId).set(row);
+}
 const intent = (action: "start" | "stop" = "start"): TimerIntent => ({
   version: 2,
   action,
@@ -119,7 +162,7 @@ before(async () => {
   delete process.env.THREEGGLE_LOCAL_MODE;
   await db
     .doc("configuration/timeTracking")
-    .set({ timerWriteVersion: 2, threeggleEnabled: true });
+    .set({ threeggleEnabled: true });
 });
 beforeEach(async () => {
   await db.recursiveDelete(user);
@@ -470,7 +513,7 @@ for (const failure of ["unauthorized", "unavailable", "wrong_entry"] as const) {
 
 test("a lost response replays the identical frozen request without a new timer or interval", async (t) => {
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now()));
+  await storeRow(original, initialQueue(original, Date.now()));
   const sent: string[] = [];
   let first = true;
   t.mock.method(
@@ -517,7 +560,7 @@ test("a lost response replays the identical frozen request without a new timer o
 });
 test("missing credentials pause visibly and cannot redirect saved work to another connection", async () => {
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now()));
+  await storeRow(original, initialQueue(original, Date.now()));
   await secrets.doc(`timeTrackingTokens/${uid}/revisions/revision-a`).delete();
   await processTimerQueue(uid, original.operationId);
   const paused = decodeQueueV2(
@@ -563,7 +606,7 @@ test("a rejected export gets exactly one reviewed successor while preserving its
       status: "terminal",
       errorCode: "project_unavailable",
     };
-  await queue(original.operationId).set(row);
+  await storeRow(original, row);
   t.mock.method(
     globalThis,
     "fetch",
@@ -641,6 +684,63 @@ test("disable controls preserve stops and replay while blocking new Threeggle st
   await acceptTimerIntent(uid, start, null);
   await db.doc("configuration/timeTracking").update({ threeggleEnabled: true });
 });
+test("a stored timerWriteVersion changes nothing; a missing controls document refuses only Threeggle", async (t) => {
+  const controls = db.doc("configuration/timeTracking");
+  t.mock.method(globalThis, "fetch", async (_url: unknown, options: RequestInit) => {
+    const request = decodeTimeTrackingRequest(JSON.parse(String(options.body)));
+    assert.ok(request);
+    if (request.action === "projects")
+      return json({ apiVersion: 1, ok: true, result: { projects: [{ id: "reading", name: "Reading" }] } });
+    assert.equal(request.action, "context");
+    return json({
+      apiVersion: 1,
+      ok: true,
+      result: {
+        serviceId: "test-service",
+        accountId: "test-account",
+        actions: ["context", "projects", "entry", "operation", "start", "stop", "create_interval"],
+        serverTime: Date.now(),
+        current: null,
+        readiness: "ready",
+        limits: { maxIntervalDurationMs: 2678400000, maxOverlapReadDocuments: 256 },
+      },
+    });
+  });
+  const reconnect = async () =>
+    activateConnection(uid, {
+      provider: "threeggle",
+      token: "isolated-test-token",
+      projectId: "reading",
+      expectedRevision: effectiveConnection((await user.get()).data()).revision,
+    });
+  try {
+    await controls.delete();
+    // None (and Toggl) starts never read the controls.
+    const none: Connection = { provider: "none", revision: "none-controls" };
+    await user.update({ timeTracking: none });
+    const local: TimerIntent = { ...intent(), connection: none };
+    await acceptTimerIntent(uid, local, null);
+    assert.equal((await book.get()).get("activeTimer.operationId"), local.operationId);
+    await book.update({ activeTimer: null });
+    await claim.set({ version: 1, state: "idle", cleared: null });
+    await user.update({ timeTracking: connection });
+
+    await assert.rejects(reconnect(), /has not been enabled/);
+    await assert.rejects(
+      acceptTimerIntent(uid, intent(), null),
+      /temporarily unavailable/,
+    );
+
+    // The retired v1 value used to refuse every start and connection.
+    await controls.set({ timerWriteVersion: 1, threeggleEnabled: true });
+    const next = await reconnect();
+    const start: TimerIntent = { ...intent(), connection: next };
+    assert.ok(await acceptTimerIntent(uid, start, null));
+    assert.equal((await book.get()).get("activeTimer.operationId"), start.operationId);
+  } finally {
+    await controls.set({ threeggleEnabled: true });
+  }
+});
 test("legacy acknowledgements are terminal, immutable and reject retryable creates", async () => {
   const { Timestamp } = requireFunctions(
     "firebase-admin/firestore",
@@ -692,7 +792,7 @@ test("an in-flight uncertain create cannot be acknowledged, but a settled one ca
     "./lib/timeTrackingRecovery",
   ) as { acknowledgeTimerFailure: (uid: string, id: string) => Promise<void> };
   const original = intent("stop");
-  await queue(original.operationId).set({
+  await storeRow(original, {
     ...initialQueue(original, Date.now()),
     status: "outcome-unknown",
     attempts: 1,
@@ -718,7 +818,7 @@ test("fast device intervals retain duration, and invalid ordering is never silen
       start: new Date(now + 60000).toISOString(),
       end: new Date(now + 120000).toISOString(),
     };
-  await queue(original.operationId).set(initialQueue(original, now));
+  await storeRow(original, initialQueue(original, now));
   t.mock.method(
     globalThis,
     "fetch",
@@ -754,7 +854,7 @@ test("fast device intervals retain duration, and invalid ordering is never silen
     operationId: randomUUID(),
     end: original.start,
   };
-  await queue(invalid.operationId).set(initialQueue(invalid, now));
+  await storeRow(invalid, initialQueue(invalid, now));
   await processTimerQueue(uid, invalid.operationId);
   assert.equal(
     (await queue(invalid.operationId).get()).get("errorCode"),
@@ -786,27 +886,26 @@ test("a retained acceptance remains replayable after an intentional connection r
   assert.equal((await user.collection("timerOperations").get()).size, 2);
 });
 
-test("a full row budget defers new work without falsely counting it or making a request", async (t) => {
+test("a full legacy queue counter no longer defers work: the hourly quota layers are gone", async (t) => {
   const { Timestamp } = requireFunctions(
     "firebase-admin/firestore",
   ) as typeof import("firebase-admin/firestore");
   const original = intent("stop");
-  await queue(original.operationId).set(initialQueue(original, Date.now()));
-  await user
-    .collection("functionQuotas")
-    .doc("timeTrackingQueueRows")
-    .set({ count: 60, windowStartedAt: Timestamp.now() });
-  t.mock.method(globalThis, "fetch", async () => {
-    throw new Error(
-      "No provider request is allowed while the row budget is full.",
-    );
+  await storeRow(original, initialQueue(original, Date.now()));
+  for (const name of ["timeTrackingQueueRows", "timeTrackingQueue"])
+    await user
+      .collection("functionQuotas")
+      .doc(name)
+      .set({ count: 61, windowStartedAt: Timestamp.now() });
+  const fetches = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("Threeggle is unreachable.");
   });
   await processTimerQueue(uid, original.operationId);
   const row = decodeQueueV2((await queue(original.operationId).get()).data());
-  assert.equal(row.status, "pending");
-  assert.equal(row.rowCounted, false);
-  assert.equal(row.attempts, 0);
-  assert.equal(row.errorCode, "row_limit");
+  assert.equal(fetches.mock.callCount(), 1);
+  assert.equal(row.attempts, 1);
+  assert.equal(row.rowCounted, true);
+  assert.equal(row.errorCode, "delivery_unconfirmed");
 });
 
 test("background delivery remains retryable after a deferred operation, even without an open client", async () => {
@@ -815,7 +914,7 @@ test("background delivery remains retryable after a deferred operation, even wit
   };
   const original = intent("stop"),
     ref = queue(original.operationId);
-  await ref.set({
+  await storeRow(original, {
     ...initialQueue(original, Date.now()),
     retryAt: Date.now() + 60000,
   });
@@ -881,30 +980,31 @@ test("an accepted operation is claimed when created, so the queue trigger never 
   assert.equal(created.get("status"), "processing");
   assert.equal(created.get("attempts"), 1);
   assert.equal(created.get("rowCounted"), true);
-  assert.equal(created.get("claimedAt"), claimed.claimedAt);
+  assert.equal(created.get("claimedAt"), claimed.item.claimedAt);
   assert.equal(created.get("prepared.request.action"), "start");
-  // The create event arrives while the callable holds the lease. The trigger
-  // keeps its delivery retryable without a claim transaction or a request.
+  // The create event arrives while the callable holds the lease. The
+  // trigger watches the row without a claim transaction or a request, and
+  // acknowledges the delivery once the callable has finished it, instead of
+  // failing and being redelivered.
   const transactions = t.mock.method(db, "runTransaction");
   const event = {
     params: { uid, operationId: start.operationId },
     data: { after: created },
   };
-  await assert.rejects(
-    deployed.timetracking.syncqueue.run(event),
-    /leased by an active worker/,
-  );
+  const delivery = deployed.timetracking.syncqueue.run(event);
+  await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(transactions.mock.callCount(), 0);
   assert.deepEqual(actions, []);
   assert.deepEqual((await ref.get()).data(), created.data());
   await processTimerQueue(uid, start.operationId, {
-    item: claimed,
+    ...claimed,
     token: "isolated-test-token",
   });
+  await delivery;
   assert.equal((await ref.get()).get("status"), "synced");
-  // A retried delivery of the same stale event finds the finished row.
-  await deployed.timetracking.syncqueue.run(event);
   assert.deepEqual(actions, ["start"]);
+  // The callable's own record transaction ran; the trigger ran none.
+  assert.equal(transactions.mock.callCount(), 1);
 });
 test("an online start or stop commits two transactions around one Threeggle request", async (t) => {
   const remote = entry();
@@ -989,7 +1089,7 @@ async function seedRemoteStop(provider: "toggl" | "threeggle", online = true) {
   };
   await book.update({ activeTimer: timer });
   await claim.set(claimV2("book", timer));
-  let claimed: QueueV2 | null = null;
+  let claimed: ClaimedRow | null = null;
   if (online) claimed = await acceptTimerIntent(uid, original, null);
   else {
     const stopping: TimerV2 = {
@@ -1000,18 +1100,18 @@ async function seedRemoteStop(provider: "toggl" | "threeggle", online = true) {
     };
     await book.update({ activeTimer: stopping });
     await claim.set(claimV2("book", stopping));
-    await queue(original.operationId).set(initialQueue(original, Date.now()));
+    await storeRow(original, initialQueue(original, Date.now()));
   }
   return { original, claimed };
 }
 // What the accept callable does after accepting: deliver its claim inline.
-const deliver = (id: string, claimed: QueueV2 | null) =>
+const deliver = (id: string, claimed: ClaimedRow | null) =>
   processTimerQueue(
     uid,
     id,
     claimed === null
       ? undefined
-      : { item: claimed, token: "isolated-test-token" },
+      : { ...claimed, token: "isolated-test-token" },
   );
 for (const online of [true, false])
   test(`${online ? "online" : "offline"} Toggl stop preserves an external completion and its edited interval`, async (t) => {
@@ -1235,3 +1335,142 @@ for (const alreadyStopped of [false, true])
         600000,
       );
   });
+// Threeggle answering context and projects for a recovery, and recording
+// each create_interval it is sent.
+function recordIntervals(t: import("node:test").TestContext) {
+  const sent: { startTime: number; endTime: number }[] = [];
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (_url: unknown, options: RequestInit) => {
+      const request = decodeTimeTrackingRequest(
+        JSON.parse(String(options.body)),
+      );
+      assert.ok(request);
+      if (request.action === "context")
+        return json({
+          apiVersion: 1,
+          ok: true,
+          result: {
+            serviceId: "test-service",
+            accountId: "test-account",
+            actions: ["context", "projects", "start", "stop", "create_interval", "entry", "operation"],
+            serverTime: Date.now(),
+            current: null,
+            readiness: "ready",
+            limits: { maxIntervalDurationMs: 2678400000, maxOverlapReadDocuments: 256 },
+          },
+        });
+      if (request.action === "projects")
+        return json({
+          apiVersion: 1,
+          ok: true,
+          result: { projects: [{ id: "reading", name: "Reading" }] },
+        });
+      assert.equal(request.action, "create_interval");
+      sent.push({ startTime: request.startTime, endTime: request.endTime });
+      return json({
+        apiVersion: 1,
+        ok: true,
+        requestId: request.requestId,
+        result: {
+          disposition: "created",
+          entry: { ...entry(), startTime: request.startTime, endTime: request.endTime },
+        },
+      });
+    },
+  );
+  return sent;
+}
+// A device two minutes fast stamped the start and another three minutes
+// fast stamped the stop, offline; their offsets ride on the stop's
+// acknowledgement, and the queue row keeps the released shape.
+const AT_START = -120_000,
+  AT_STOP = -180_000;
+function skewedStop(now: number) {
+  const readFrom = now - 30 * 60_000,
+    readTo = now - 10 * 60_000;
+  const stop: TimerIntent = {
+    ...intent("stop"),
+    start: new Date(readFrom - AT_START).toISOString(),
+    end: new Date(readTo - AT_STOP).toISOString(),
+  };
+  return { stop, readFrom, readTo };
+}
+// A reviewed clear ends the timer, and its start clock goes with it, as a
+// device's own stop batch clears both.
+test("clearing a reviewed local timer clears its start clock with it", async () => {
+  const started = intent();
+  const timer: TimerV2 = {
+    version: 2,
+    timerId: started.timerId,
+    operationId: started.operationId,
+    connection,
+    state: "local",
+    start: started.start,
+    claimedAt: Date.parse(started.start),
+    remote: null,
+    queueId: null,
+    errorCode: null,
+  };
+  await book.set({
+    title: "Private reading title",
+    activeTimer: timer,
+    activeTimerClock: { timerId: timer.timerId, startClockOffset: -60_000, installId: randomUUID() },
+  });
+  await claim.set(claimV2("book", timer));
+  const clear: TimerIntent = { ...intent(), action: "clear", timerId: timer.timerId, start: timer.start };
+  await clearReviewedTimer(uid, clear);
+  const cleared = await book.get();
+  assert.equal(cleared.get("activeTimer"), null);
+  assert.equal(cleared.get("activeTimerClock"), null);
+  assert.equal((await claim.get()).get("state"), "idle");
+  readAsReleased(cleared.ref.path, cleared.data() ?? {});
+});
+
+test("an offline stop's acknowledged clocks put its exported interval on the server's clock", async (t) => {
+  const sent = recordIntervals(t);
+  const { stop, readFrom, readTo } = skewedStop(Date.now());
+  await storeRow(stop, initialQueue(stop, Date.now()), {
+    clockOffset: AT_STOP,
+    startClockOffset: AT_START,
+  });
+  await processTimerQueue(uid, stop.operationId);
+  assert.deepEqual(sent, [{ startTime: readFrom, endTime: readTo }]);
+  const row = await queue(stop.operationId).get();
+  assert.equal(row.get("status"), "synced");
+  for (const written of [
+    row,
+    await user.collection("timerOperations").doc(stop.operationId).get(),
+  ]) {
+    const data = written.data();
+    assert.ok(data);
+    readAsReleased(written.ref.path, data);
+  }
+});
+test("a reviewed successor exports its interval verbatim, without the source's clocks", async (t) => {
+  const sent = recordIntervals(t);
+  const now = Date.now();
+  const { stop } = skewedStop(now);
+  await storeRow(
+    stop,
+    { ...initialQueue(stop, now), status: "terminal", errorCode: "rejected" },
+    { clockOffset: AT_STOP, startClockOffset: AT_START },
+  );
+  const reviewedFrom = now - 50 * 60_000,
+    reviewedTo = now - 40 * 60_000;
+  const reviewed: TimerIntent = {
+    ...stop,
+    operationId: randomUUID(),
+    start: new Date(reviewedFrom).toISOString(),
+    end: new Date(reviewedTo).toISOString(),
+  };
+  await retryAsNewExport(uid, stop.operationId, reviewed);
+  const ack = await user.collection("timerOperations").doc(reviewed.operationId).get();
+  assert.equal(ack.get("clockOffset"), undefined);
+  assert.equal(ack.get("startClockOffset"), undefined);
+  await processTimerQueue(uid, reviewed.operationId);
+  assert.deepEqual(sent, [
+    { startTime: reviewedFrom, endTime: reviewedTo },
+  ]);
+});

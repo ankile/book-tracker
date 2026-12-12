@@ -12,6 +12,7 @@ import {
   deleteDoc,
   deleteField,
   getDoc,
+  getDocFromCache,
   getDocsFromServer,
   runTransaction,
   writeBatch,
@@ -23,9 +24,13 @@ import {
   connectFirestoreEmulator,
   persistentLocalCache,
   persistentMultipleTabManager,
+  type DocumentData,
+  persistentSingleTabManager,
   type FirestoreError,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
-import { derived, writable, type Readable, type Unsubscriber, type Writable } from 'svelte/store';
+import { derived, type Readable, type Unsubscriber } from 'svelte/store';
 import { FirebaseError } from 'firebase/app';
 import { app } from './index.ts';
 import { auth } from './auth.ts';
@@ -36,22 +41,9 @@ import { cachedReadable } from '../stores/cached-readable.ts';
 import { finishedAtPatch, isFinished } from '../utils/finished.ts';
 import { isReadingActivity, readOrderMillis } from '../utils/lastRead.ts';
 import { chunkPlanWrites } from '../utils/readingPlan.ts';
-import {
-  isExpectedTogglRetryMarkerDenial,
-  isTogglSweepTransactionCandidate,
-  readTogglReportedIds,
-  togglQueueId,
-  writeTogglReportedIds,
-} from '../utils/toggl.ts';
 import { joinPersonName } from '../utils/authors.ts';
 import { MAX_BOOK_AUTHORS } from '../utils/bookForm.ts';
 import { invokeReportedWrite } from '../utils/offlineWrite.ts';
-import { runRetryableSessionTask } from '../utils/sessionTask.ts';
-import {
-  activeTimerClaim,
-  idleTimerClaim,
-  stoppingTimer,
-} from '../utils/timerClaim.ts';
 import {
   createReadingSessionWriteStore,
   queueReadingSessionDelete,
@@ -81,7 +73,14 @@ import type {
   ProfileView,
 } from '../interfaces/profile.ts';
 import type { BookUpdate, ReadingSession } from '../interfaces/reading.ts';
-import { assertProfileViewFor, resolveProfileView } from '../utils/profileRead.ts';
+import { resolveProfileView } from '../utils/profileRead.ts';
+import {
+  createProfileWriteStore,
+  renameProfile as renameProfileWrite,
+  updateProfile as updateProfileWrite,
+  type ProfileRename,
+  type ProfileUpdate,
+} from './profileWrites.ts';
 import {
   decodeCatalogAuthor,
   decodeBook,
@@ -89,30 +88,52 @@ import {
   decodeBookUpdate,
   decodePlanEntry,
   decodeReadingPlanSettings,
-  decodeLiveQueueSweepItem,
   decodeProfile,
   decodeProfileDiscovery,
-  decodeProfileView,
   profileView,
-  decodeQueueSweepBatch,
   decodeUser,
-  type NewQueueOperation,
   type UserDocument,
 } from './decoders.ts';
 import { ensureCatalogAuthors } from './functions.ts';
+import { snapshotDecoder, wholeSnapshotDecoder } from './snapshotDecode.ts';
+import { ListenerStates, type ListenerState } from './listenerState.ts';
+export type { ListenerState } from './listenerState.ts';
+import { recentReadingQuery } from './recentReadingQuery.ts';
+import {
+  EditionServerReads,
+  LEGACY_WORD_ESTIMATE_REFRESH_KEY,
+  readTrackedEdition,
+  WORD_ESTIMATE_SERVER_READS_KEY,
+} from './wordEstimateReads.ts';
+import { reloadOnFirestoreAssertion } from './firestoreRecovery.ts';
+import { ownsCacheOutright } from './cacheOwnership.ts';
+import { nativeShell } from '../native/shell.ts';
+import { emulatorPorts } from './emulatorPorts.ts';
 
 // Persistent local cache makes the app work offline: snapshots serve from
 // IndexedDB and writes queue locally, syncing when connectivity returns.
+// The installed iPhone/iPad app and the iPhone app's shell take single-tab
+// ownership of the cache; browser tabs and Mac web apps keep multi-tab sync
+// (cacheOwnership.ts).
+// Node has a navigator of its own (server rendering in dev) but no window.
+const singleWindow = typeof window !== 'undefined'
+  && ownsCacheOutright(navigator as Navigator & { standalone?: boolean }, nativeShell() !== null);
 const db = initializeFirestore(app, {
-  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+  localCache: persistentLocalCache({
+    tabManager: singleWindow
+      ? persistentSingleTabManager({ forceOwnership: true })
+      : persistentMultipleTabManager(),
+  }),
 });
+reloadOnFirestoreAssertion();
 const readingSessionWriteStore = createReadingSessionWriteStore(db);
+const profileWriteStore = createProfileWriteStore(db);
 
 // Migration-rehearsal hook (MIGRATIONS.md): VITE_EMULATOR=1 npm run dev
 // points the dev client at the local emulators to exercise real client
 // code against migrated snapshot data. DEV-gated so it cannot ship.
 if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
-  connectFirestoreEmulator(db, '127.0.0.1', 8080);
+  connectFirestoreEmulator(db, '127.0.0.1', emulatorPorts(import.meta.env).firestore);
 }
 
 // Sign-out tail (SEC-004): terminate the client, drop the IndexedDB
@@ -149,7 +170,6 @@ export async function clearLocalData(): Promise<void> {
 
 // The stalled-Toggl-sync sweep runs once per signed-in account per session,
 // not once globally: this tab can switch accounts without a reload.
-const togglSweptUsers = new Set<string>();
 
 // With the persistent cache, listeners never error on network loss (they
 // serve from IndexedDB), so anything reaching this callback is a real
@@ -175,37 +195,52 @@ const profileDiscoveryStores = new Map<string, Readable<ProfileDiscovery | null 
 const bookSharingStores = new Map<string, Readable<BookSharingSettings | null | undefined>>();
 const bookUpdatesStores = new Map<string, Readable<BookUpdate[]>>();
 const allReadingSessionsStores = new Map<string, Readable<BookUpdate[] | undefined>>();
-// Companion to the history store: the metadata of its latest snapshot, so
-// the planner can say whether the sessions it averaged are cache-only or
-// still have local writes waiting (docs/to-read-plan.md). Retained like
-// the data; undefined until the listener has delivered once.
-export interface SnapshotState {
-  fromCache: boolean;
-  hasPendingWrites: boolean;
+const recentReadingStores = new Map<string, Readable<BookUpdate[] | undefined>>();
+// Each state listener's state (listenerState.ts): loading, failed, or the
+// metadata of its latest decoded snapshot.
+const historyStates = new ListenerStates();
+const recentReadingStates = new ListenerStates();
+const allBooksStates = new ListenerStates();
+const profileStates = new ListenerStates();
+const catalogAuthorsStates = new ListenerStates();
+// The error path of a listener with a state. The listener is dead once its
+// error fires, so its state must stop vouching for the data it left behind
+// (/me's publish gate would otherwise stay open on frozen data) and must
+// not read as loading either: nothing more will arrive.
+function listenErrorWithState(label: string, states: ListenerStates, key: string) {
+  const report = listenError(label);
+  return (error: FirestoreError) => {
+    states.fail(key);
+    report(error);
+  };
 }
-const historyStateStores = new Map<string, Writable<SnapshotState | undefined>>();
-const historyState = (userId: string) => {
-  let store = historyStateStores.get(userId);
-  if (store === undefined) {
-    store = writable<SnapshotState | undefined>(undefined);
-    historyStateStores.set(userId, store);
-  }
-  return store;
-};
 const readingPlanStores = new Map<string, Readable<PlanSnapshot<PlanEntry[]> | undefined>>();
-// One read per edition per session: an estimate changes only when someone
-// sends a new one from Word Counter.
+// One read per edition per session; across sessions the local cache answers
+// first, and each edition goes to the server at most once a day
+// (wordEstimateReads.ts). The stamps are loaded on the first read.
 const wordEstimateReads = new Map<string, Promise<EditionWordEstimate | null>>();
+let wordEstimateServerReads: EditionServerReads | undefined;
 const readingPlanSettingsStores = new Map<string, Readable<ReadingPlanSettings | null | undefined>>();
+const CATALOG_AUTHORS_KEY = 'catalog';
 const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Author[] | undefined>(
   undefined,
-  (set) => diagnosticSnapshot('authors', query(collection(db, 'catalogAuthors')), (snapshot) => {
-    const authors = snapshot.docs.map((authorDoc) => decodeStored(
+  (set) => {
+    const decode = snapshotDecoder((authorDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
       () => decodeCatalogAuthor(authorDoc.id, authorDoc.data(), authorDoc.ref.path),
     ));
-    authors.sort((a, b) => (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0));
-    set(authors);
-  }, listenError('load the author catalog')),
+    // Metadata changes are delivered so /me can tell when the catalog is
+    // server-confirmed; such a snapshot updates only the state.
+    const stop = diagnosticSnapshot('authors', query(collection(db, 'catalogAuthors')), (snapshot) => {
+      const authors = catalogAuthorsStates.recordDecode(CATALOG_AUTHORS_KEY, snapshot.metadata, () => decode(snapshot));
+      if (authors === null) return;
+      authors.sort((a, b) => (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0));
+      set(authors);
+    }, listenErrorWithState('load the author catalog', catalogAuthorsStates, CATALOG_AUTHORS_KEY), { includeMetadataChanges: true });
+    return () => {
+      stop();
+      catalogAuthorsStates.stop(CATALOG_AUTHORS_KEY);
+    };
+  },
 );
 
 type StoreStart<T> = (set: (value: T) => void) => Unsubscriber;
@@ -266,21 +301,16 @@ function decodeStored<T>(decode: () => T): T {
   }
 }
 
-interface ProfileWrite extends ProfilePayload {
+interface ProfileFields {
   userId: string;
   username: string;
   givenName: string;
   familyName: string;
   links: ProfileLink[];
   isPublic: boolean;
-  removeDiscovery?: boolean;
 }
 
-interface RenameProfileWrite extends Omit<ProfileWrite, 'username'> {
-  oldUsername: string;
-  newUsername: string;
-  isDiscoverable: boolean;
-}
+interface ProfileWrite extends ProfileFields, ProfilePayload {}
 
 // Sharing is on by default (owner decision 2026-09-01); this document
 // records an opt-out and the reader's time zone. Absent means on, in UTC.
@@ -416,55 +446,10 @@ function storedAuthorIds(chips: AuthorChip[]): string[] {
   return ids;
 }
 
-// Public profile projection from the publicweb function. Under `vite dev`
-// nothing serves /profiles/*.json — the path falls through to the SPA
-// shell — so other people's profiles only resolve against a deployed or
-// emulated Hosting stack; the content-type check turns that into a clear
-// error instead of a JSON parse failure.
-// The renderer inlines the profile as <script id="profile-bootstrap"> on a
-// fresh /profiles/<username> load, so the SPA hydrates synchronously instead
-// of fetching /profiles/<username>.json and flashing "Loading…". Consumed
-// once: the element is removed on read, so a client-side navigation to
-// another profile — or a return visit — falls through to the fetch and gets
-// fresh data. A malformed or mismatched block is ignored, not surfaced, so a
-// broken inline can only cost the fetch it would have replaced.
-function readInlineProfile(username: string): ProfileView | undefined {
-  if (typeof document === 'undefined') return undefined;
-  const element = document.getElementById('profile-bootstrap');
-  if (element === null) return undefined;
-  const text = element.textContent ?? '';
-  element.remove();
-  if (text.trim() === '') return undefined;
-  try {
-    const payload: unknown = JSON.parse(text);
-    return assertProfileViewFor(decodeProfileView(payload, `profiles/${username} (inline)`), username);
-  } catch {
-    return undefined;
-  }
-}
-
-async function fetchPublicProfile(username: string): Promise<ProfileView | null> {
-  // credentials: 'omit' — the CDN varies on cookie, so a first-party cookie
-  // would turn the shared cache entry into one per viewer (SEC-092).
-  const response = await fetch(`/profiles/${encodeURIComponent(username)}.json`, { credentials: 'omit' });
-  if (response.status === 404) return null;
-  if (!response.ok) {
-    throw new Error(`Public profile request failed with status ${response.status}.`);
-  }
-  const contentType = response.headers.get('Content-Type') ?? '';
-  if (!contentType.startsWith('application/json')) {
-    throw new Error(
-      `Public profile request returned ${contentType || 'no content type'}; `
-      + '/profiles/<username>.json is served by the publicweb function, not by vite dev.',
-    );
-  }
-  const payload: unknown = await response.json();
-  // Not decodeStored: that wrapper reports *this* user's own data as
-  // broken (error banner + a firestore.decode_failed row written under the
-  // viewer's uid). A stranger's malformed public profile must fail only
-  // the page it belongs to — the throw is handled by the profile route.
-  return assertProfileViewFor(decodeProfileView(payload, `profiles/${username}.json`), username);
-}
+// The public projection reads (inline bootstrap, /profiles/<username>.json)
+// live in profile-public.ts so the anonymous profile page loads without this
+// module, Firestore or Auth.
+import { fetchPublicProfile } from '../profile-public.ts';
 
 // The usernames of the signed-in user's own profile documents as last
 // confirmed by the server through the getMyProfile listener (the app
@@ -554,17 +539,30 @@ class Database {
   // Starts as undefined (loading, getUser convention): the Me page's
   // profile sync must be able to tell "no snapshot yet" from "library is
   // empty", or it would publish zeroed stats on every page load.
+  //
+  // Metadata changes are delivered so getAllBooksState can report when the
+  // library is server-confirmed; a snapshot that changes no book updates
+  // only that state, and unchanged books keep their objects.
   static getAllBooks(userId: string): Readable<Book[] | undefined> {
     return cachedStore(allBooksStores, userId, undefined, (set) => {
       const q = query(collection(db, 'users', userId, 'books'));
+      const decode = snapshotDecoder((bookDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
+        () => decodeBook(bookDoc.id, bookDoc.data(), bookDoc.ref.path),
+      ));
 
-      return diagnosticSnapshot('books', q, (snapshot) => {
-        const books = snapshot.docs.map((bookDoc) => decodeStored(
-          () => decodeBook(bookDoc.id, bookDoc.data(), bookDoc.ref.path),
-        ));
-        set(books);
-      }, listenError('load your books'));
+      const stop = diagnosticSnapshot('books', q, (snapshot) => {
+        const books = allBooksStates.recordDecode(userId, snapshot.metadata, () => decode(snapshot));
+        if (books !== null) set(books);
+      }, listenErrorWithState('load your books', allBooksStates, userId), { includeMetadataChanges: true });
+      return () => {
+        stop();
+        allBooksStates.stop(userId);
+      };
     });
+  }
+
+  static getAllBooksState(userId: string): Readable<ListenerState> {
+    return allBooksStates.read(userId);
   }
 
   // The shared author catalog, for autocomplete and the book-list join. One
@@ -580,22 +578,25 @@ class Database {
     return catalogAuthorsStore;
   }
 
+  static getAuthorsState(): Readable<ListenerState> {
+    return catalogAuthorsStates.read(CATALOG_AUTHORS_KEY);
+  }
+
   // The signed-in user's own public profile doc, found by uid because the
   // username is the doc id and only the doc itself records the mapping.
   // The rules restrict list to uid == auth.uid, which this query provably
   // satisfies. undefined → loading, null → no profile (getUser convention).
+  // Metadata changes are delivered so getMyProfileState can report when
+  // the profile is server-confirmed; a snapshot that changes no document
+  // updates only that state.
   static getMyProfile(userId: string): Readable<Profile | null | undefined> {
     return cachedStore(profileStores, userId, undefined, (set) => {
       const q = query(collection(db, 'profiles'), where('uid', '==', userId));
-
-      const stop = diagnosticSnapshot('profile', q, (snapshot) => {
+      // updatedAt is a serverTimestamp(); the optimistic local snapshot
+      // would otherwise carry null until the server acknowledges.
+      const decode = wholeSnapshotDecoder((snapshot: QuerySnapshot<DocumentData>) => {
         const profileDoc = snapshot.docs[0];
-        if (!snapshot.metadata.fromCache) {
-          ownProfileUsernames.set(userId, new Set(snapshot.docs.map((d) => d.id)));
-        }
-        // updatedAt is a serverTimestamp(); the optimistic local snapshot
-        // would otherwise carry null until the server acknowledges.
-        set(profileDoc
+        return profileDoc
           ? decodeStored(
             () => decodeProfile(
               profileDoc.id,
@@ -603,13 +604,26 @@ class Database {
               profileDoc.ref.path,
             ),
           )
-          : null);
-      }, listenError('load your public profile'));
+          : null;
+      });
+
+      const stop = diagnosticSnapshot('profile', q, (snapshot) => {
+        if (!snapshot.metadata.fromCache) {
+          ownProfileUsernames.set(userId, new Set(snapshot.docs.map((d) => d.id)));
+        }
+        const decoded = profileStates.recordDecode(userId, snapshot.metadata, () => decode(snapshot));
+        if (decoded !== null) set(decoded.value);
+      }, listenErrorWithState('load your public profile', profileStates, userId), { includeMetadataChanges: true });
       return () => {
         stop();
         ownProfileUsernames.delete(userId);
+        profileStates.stop(userId);
       };
     });
+  }
+
+  static getMyProfileState(userId: string): Readable<ListenerState> {
+    return profileStates.read(userId);
   }
 
   // One-shot read for the /profiles/<username> page; null when the profile
@@ -642,40 +656,50 @@ class Database {
 
   // Word Counter estimates for these editions, keyed by edition id; an
   // edition without one is absent. Readers may get an edition but not list
-  // the collection, so this is one read per edition. The rules refuse an
-  // edition whose work is hidden or merged, which counts as unmeasured. An
-  // edition unreachable offline is left out and asked again next time.
-  static getWordEstimates(editionIds: readonly string[]): Promise<Map<string, EditionWordEstimate>> {
-    const reads = editionIds.map(async (editionId) => {
+  // the collection, so this is one read per edition: from the local cache
+  // when it has the edition, from the server on a miss or once the
+  // edition's daily server read is due (wordEstimateReads.ts). The rules
+  // refuse an edition whose work is hidden or merged, which counts as
+  // unmeasured; a refusal is never stamped, so a copy cached before the
+  // refusal is never served and the server is asked again each session.
+  // An edition unreachable offline is left out and asked again next time.
+  static async getWordEstimates(editionIds: readonly string[]): Promise<Map<string, EditionWordEstimate>> {
+    if (wordEstimateServerReads === undefined) {
+      localStorage.removeItem(LEGACY_WORD_ESTIMATE_REFRESH_KEY);
+      wordEstimateServerReads = new EditionServerReads(localStorage.getItem(WORD_ESTIMATE_SERVER_READS_KEY));
+    }
+    const serverReads = wordEstimateServerReads;
+    const now = Date.now();
+    const reads = editionIds.map((editionId) => {
       let read = wordEstimateReads.get(editionId);
       if (read === undefined) {
-        read = getDoc(doc(db, 'editions', editionId)).then(
-          (snapshot) => snapshot.exists()
-            ? decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path))
-            : null,
-          (error: unknown) => {
-            if (!(error instanceof FirebaseError)) throw error;
-            if (error.code === 'unavailable') wordEstimateReads.delete(editionId);
-            else if (error.code !== 'permission-denied') throw error;
-            return null;
-          },
-        );
+        const ref = doc(db, 'editions', editionId);
+        read = readTrackedEdition(serverReads, editionId, now, {
+          cache: () => getDocFromCache(ref),
+          server: () => getDoc(ref),
+          servedFromCache: (snapshot) => snapshot.metadata.fromCache,
+          missingFromCache: (error) => error instanceof FirebaseError && error.code === 'unavailable',
+          denied: (error) => error instanceof FirebaseError && error.code === 'permission-denied',
+          unreachable: (error) => error instanceof FirebaseError && error.code === 'unavailable',
+        }).then((outcome) => {
+          if (outcome.kind === 'unreachable') wordEstimateReads.delete(editionId);
+          if (outcome.kind !== 'read' || !outcome.snapshot.exists()) return null;
+          const { snapshot } = outcome;
+          return decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path));
+        });
         wordEstimateReads.set(editionId, read);
       }
-      const estimate = await read;
-      return estimate === null ? [] : [[editionId, estimate] as const];
+      return read;
     });
-    return Promise.all(reads).then((entries) => new Map(entries.flat()));
-  }
-
-  // The public projection alone (no auth). Returns null for a missing or
-  // private profile; the caller falls back to getProfile for the owner read.
-  // A fresh page load carries the profile inline, so it hydrates with no
-  // fetch (and no loading flash); a client-side navigation fetches.
-  static getPublicProfile(username: string): Promise<ProfileView | null> {
-    const inline = readInlineProfile(username);
-    if (inline !== undefined) return Promise.resolve(inline);
-    return fetchPublicProfile(username);
+    const results = await Promise.all(reads);
+    const stamps = serverReads.takeChanges(Date.now());
+    if (stamps !== null) localStorage.setItem(WORD_ESTIMATE_SERVER_READS_KEY, stamps);
+    const estimates = new Map<string, EditionWordEstimate>();
+    editionIds.forEach((editionId, index) => {
+      const estimate = results[index];
+      if (estimate !== null) estimates.set(editionId, estimate);
+    });
+    return estimates;
   }
 
   static async getOwnProfile(username: string): Promise<ProfileView | null> {
@@ -761,31 +785,10 @@ class Database {
     await batch.commit();
   }
 
-  // Full overwrite with the freshly computed payload (the Me page keeps the
-  // published doc in step with live stats whenever it differs, and the
-  // profile-edit form and visibility checkbox write through here too).
-  static async updateProfile({ userId, username, givenName, familyName, links, isPublic, removeDiscovery = false, stats, records, years, days }: ProfileWrite): Promise<void> {
-    const profileRef = doc(db, 'profiles', username);
-    const profile = {
-      uid: userId,
-      public: isPublic,
-      givenName,
-      familyName,
-      links,
-      stats,
-      records,
-      years,
-      days,
-      updatedAt: serverTimestamp(),
-    };
-    // The ownership record rides along on every update too, so a profile
-    // from before the record existed converges on the next stats sync
-    // instead of waiting for a rename.
-    const batch = writeBatch(db);
-    batch.set(profileRef, profile);
-    batch.set(doc(db, 'profileOwners', userId), { username });
-    if (removeDiscovery) batch.delete(doc(db, 'profileDiscovery', username));
-    await batch.commit();
+  // Only what the user changed, plus fresh stats when the inputs are
+  // server-confirmed (profileWrites.ts).
+  static updateProfile(input: ProfileUpdate): Promise<void> {
+    return updateProfileWrite(profileWriteStore, input);
   }
 
   static async enableProfileDiscovery({ userId, username }: ProfileDiscoveryWrite): Promise<void> {
@@ -817,37 +820,14 @@ class Database {
     });
   }
 
-  // Changing the username means moving the doc (the username IS the doc
-  // id): one batch that creates the new doc and deletes the old, so the
-  // profile is never gone or doubled — offline included. A taken new
-  // username rejects the whole batch (see createProfile), which is why
-  // this, like createProfile, stays out of writeLabels and reports inline.
-  static async renameProfile({ userId, oldUsername, newUsername, givenName, familyName, links, isPublic, isDiscoverable, stats, records, years, days }: RenameProfileWrite): Promise<void> {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'profiles', newUsername), {
-      uid: userId,
-      public: isPublic,
-      givenName,
-      familyName,
-      links,
-      stats,
-      records,
-      years,
-      days,
-      updatedAt: serverTimestamp(),
-    });
-    batch.delete(doc(db, 'profiles', oldUsername));
-    batch.set(doc(db, 'profileOwners', userId), { username: newUsername });
-    if (isDiscoverable) {
-      batch.set(doc(db, 'profileDiscovery', newUsername), {
-        uid: userId,
-        createdAt: serverTimestamp(),
-      });
-    }
-    // Always clear the old marker. This is a no-op when it is absent and a
-    // privacy-safe cleanup if local discovery state was stale.
-    batch.delete(doc(db, 'profileDiscovery', oldUsername));
-    await batch.commit();
+  // A transaction over the server's copy of the old doc and its search
+  // marker (profileWrites.ts).
+  static renameProfile(input: ProfileRename): Promise<void> {
+    return renameProfileWrite(
+      profileWriteStore,
+      (username, data, path) => decodeStored(() => decodeProfile(username, data, path)),
+      input,
+    );
   }
 
   static async deleteProfile({ userId, username }: ProfileDiscoveryWrite): Promise<void> {
@@ -1023,219 +1003,6 @@ class Database {
     return batch.commit();
   }
 
-  // Local (non-Toggl) timers reuse the activeTimer field the Toggl flow
-  // writes server-side; no entryId marks the timer as local. updatedAt is
-  // deliberately untouched so the book list doesn't reorder mid-session.
-  // The trailing `title` on this and the other positional write methods is
-  // not used by the method body — writeLabels reads it for error messages.
-  static async startLocalTimer(userId: string, bookId: string, title: string): Promise<void> {
-    const batch = writeBatch(db);
-    const timer = { start: new Date().toISOString(), operationId: crypto.randomUUID() };
-    batch.update(doc(db, 'users', userId, 'books', bookId), { activeTimer: timer });
-    batch.set(
-      doc(db, 'users', userId, 'timerLifecycle', 'current'),
-      activeTimerClaim(bookId, timer),
-    );
-    await batch.commit();
-  }
-
-  static async stopLocalTimer(
-    userId: string,
-    bookId: string,
-    title: string,
-    timer: ActiveTimer,
-  ): Promise<void> {
-    const batch = writeBatch(db);
-    const claim = activeTimerClaim(bookId, timer);
-    batch.update(doc(db, 'users', userId, 'books', bookId), { activeTimer: null });
-    batch.set(
-      doc(db, 'users', userId, 'timerLifecycle', 'current'),
-      idleTimerClaim(claim),
-    );
-    await batch.commit();
-  }
-
-  // Clear the local book timer and enqueue its Toggl operation in one
-  // offline-capable batch. Either both writes are accepted or neither is,
-  // so a rules rejection cannot erase the only copy of the interval, and a
-  // failed clear cannot leave a duplicate queue item behind.
-  static async stopTimerAndEnqueue(
-    userId: string,
-    bookId: string,
-    title: string,
-    entry: NewQueueOperation | null,
-    timer: ActiveTimer,
-  ): Promise<void> {
-    const batch = writeBatch(db);
-    const bookRef = doc(db, 'users', userId, 'books', bookId);
-    const claimRef = doc(db, 'users', userId, 'timerLifecycle', 'current');
-    const currentClaim = activeTimerClaim(bookId, timer);
-    if (entry !== null) {
-      // The stable id lets rules prove this is the one queue row coupled to
-      // this timer clear and prevents a repeated stop minting another row.
-      const queueId = togglQueueId(bookId, entry.start);
-      if (entry.type === 'stop') {
-        if ('state' in timer || timer.entryId === undefined) {
-          throw new Error('A remote stop queue requires an active Toggl timer.');
-        }
-        const stopping = stoppingTimer(timer, queueId);
-        batch.update(bookRef, { activeTimer: stopping });
-        batch.set(claimRef, activeTimerClaim(bookId, stopping));
-      } else {
-        batch.update(bookRef, { activeTimer: null });
-        batch.set(claimRef, idleTimerClaim(currentClaim));
-      }
-      batch.set(doc(db, 'users', userId, 'togglQueue', queueId), {
-        ...entry,
-        bookId,
-        timerClaimVersion: 1,
-        status: 'pending',
-        createdAt: Timestamp.now(),
-      });
-    } else {
-      batch.update(bookRef, { activeTimer: null });
-      batch.set(claimRef, idleTimerClaim(currentClaim));
-    }
-    await batch.commit();
-  }
-
-  // Requeue Toggl sync items that failed or got stuck, once per session.
-  // Flipping status back to 'pending' re-fires the syncqueue trigger. Must
-  // read from the server, never the cache: the client has no togglQueue
-  // listener, so cached docs are frozen at the locally-written 'pending'
-  // and requeuing from them would replay already-synced items.
-  //
-  // Each flip runs in a transaction so the decision is made against the
-  // doc's live state, never the query snapshot: a reconnect-flushed item
-  // that a function invocation claimed in the meantime reads 'processing'
-  // with a fresh claimedAt and is left alone. Requeuing 'pending' (lost
-  // trigger event) and 'error' items is always safe — the server's own
-  // claim transaction dedupes concurrent runs — but un-claiming
-  // 'processing' could double-sync a live invocation, so that window is
-  // six hours: far beyond any function timeout or plausible device clock
-  // skew, while still recovering claims whose invocation died.
-  static async retryStalledTogglSync(userId: string): Promise<void> {
-    if (!navigator.onLine) return;
-    await runRetryableSessionTask(togglSweptUsers, userId, async () => {
-      let items;
-      try {
-        items = await getDocsFromServer(query(
-          collection(db, 'users', userId, 'togglQueue'),
-          where('status', 'in', ['pending', 'processing', 'error', 'outcome-unknown'])
-        ));
-      } catch (error) {
-        // navigator.onLine lied; the reconnect flush will handle pending
-        // items and the next real online session will sweep the rest.
-        if (error instanceof FirebaseError && error.code === 'unavailable') return false;
-        throw error;
-      }
-      // Items past the retry cap are poison: the sweep below skips them
-      // forever, and the rules allow no client delete, so they sit in the
-      // queue for good. Report each one once per device (localStorage), not
-      // on every launch — the user can't act on it beyond taking note.
-      // attempts increments at claim time, so a doc whose fifth invocation
-      // died mid-run sits at 'processing' with attempts 5, just as stuck as
-      // a five-time 'error' — but a *live* fifth claim isn't stuck yet, so
-      // 'processing' only counts past the same six-hour window the requeue
-      // uses. Counted before the requeue transactions so a transaction
-      // failure can't swallow the report.
-      const queueDocs = new Map(items.docs.map((item) => [item.id, item]));
-      const decoded = decodeQueueSweepBatch(items.docs.filter(item => item.get("legacyResolution") === undefined).map((item) => ({
-        id: item.id,
-        value: item.data(),
-        path: item.ref.path,
-      })));
-      const decodedItems = decoded.items.map((item) => {
-        const snapshot = queueDocs.get(item.id);
-        if (!snapshot) throw new Error(`Missing Toggl queue snapshot ${item.id}`);
-        return {ref: snapshot.ref, item};
-      });
-      const uncertain = decodedItems.filter(({ item }) => item.status === 'outcome-unknown');
-      const stuck = decodedItems.filter(({ item }) => {
-        const { status, attempts, claimedAt } = item;
-        if (attempts < 5) return false;
-        if (status === 'processing') {
-          if (claimedAt === null) throw new Error(`${item.id}: processing queue item has no claimedAt`);
-          return claimedAt.toMillis() < Date.now() - 6 * 60 * 60 * 1000;
-        }
-        return status === 'error';
-      });
-      const reportedKey = `togglStuckReported:${userId}`;
-      const reported = new Set(readTogglReportedIds(localStorage, reportedKey));
-      const freshInvalid = decoded.invalidIds.filter((id) => !reported.has(id));
-      const freshUncertain = uncertain.filter(({ item }) => !reported.has(item.id));
-      const fresh = stuck.filter(({ item }) => !reported.has(item.id));
-      if (freshInvalid.length > 0) {
-        addError(`${freshInvalid.length} Toggl ${freshInvalid.length === 1 ? 'entry has' : 'entries have'} invalid stored data and was skipped.`);
-        logIssue({
-          level: 'error',
-          event: 'firestore.decode_failed',
-          message: `${freshInvalid.length} invalid Toggl queue ${freshInvalid.length === 1 ? 'entry' : 'entries'} skipped`,
-        });
-      }
-      if (freshUncertain.length > 0) {
-        addError(`${freshUncertain.length} Toggl ${freshUncertain.length === 1 ? 'entry has' : 'entries have'} an unknown outcome. Check Toggl before adding again.`);
-        logIssue({
-          level: 'warn',
-          event: 'toggl.sync_stuck',
-          message: `${freshUncertain.length} Toggl sync ${freshUncertain.length === 1 ? 'outcome is' : 'outcomes are'} unknown`,
-        });
-      }
-      if (fresh.length > 0) {
-        addError(`${fresh.length} Toggl ${fresh.length === 1 ? 'entry' : 'entries'} permanently failed to sync.`);
-        logIssue({
-          level: 'warn',
-          event: 'toggl.sync_stuck',
-          message: `${fresh.length} Toggl ${fresh.length === 1 ? 'entry' : 'entries'} permanently failed to sync`,
-        });
-      }
-      writeTogglReportedIds(
-        localStorage,
-        reportedKey,
-        [...decoded.invalidIds, ...stuck.map(({ item }) => item.id), ...uncertain.map(({ item }) => item.id)],
-      );
-
-      const retryable = decodedItems.filter(({ item }) =>
-        isTogglSweepTransactionCandidate(item)
-      );
-      await Promise.all(retryable.map(async ({ ref }) => {
-        let attemptedItem: ReturnType<typeof decodeLiveQueueSweepItem> = null;
-        try {
-          await runTransaction(db, async (tx) => {
-            attemptedItem = null;
-            const snap = await tx.get(ref);
-            if (!snap.exists() || snap.get("legacyResolution") !== undefined) return;
-            const item = decodeLiveQueueSweepItem(snap.id, snap.data(), snap.ref.path);
-            if (item === null) return;
-            if (!isTogglSweepTransactionCandidate(item)) return;
-            // A deferred row was already excluded by the candidate check
-            // above, which is the one place that decides it.
-            const { status, claimedAt, createdAt } = item;
-            const retry =
-              status === 'error' ||
-              (status === 'pending' && createdAt.toMillis() < Date.now() - 10 * 60 * 1000) ||
-              (status === 'processing' && claimedAt !== null && claimedAt.toMillis() < Date.now() - 6 * 60 * 60 * 1000);
-            if (!retry) return;
-            attemptedItem = item;
-            tx.update(ref, {
-              status: 'pending',
-              retryRequestedAt: serverTimestamp(),
-            });
-          });
-        } catch (error) {
-          // The marker uses request.time while the sweep uses the device
-          // clock. A fast device can ask slightly before the server's
-          // ten-minute window opens. That expected denial must not abort the
-          // rest of the sweep or show a permanent write-failure toast.
-          if (error instanceof FirebaseError && attemptedItem !== null &&
-              isExpectedTogglRetryMarkerDenial(attemptedItem, error.code)) return;
-          throw error;
-        }
-      }));
-      return true;
-    });
-  }
-
   // Only deletes the book document; the deletebookupdates trigger cascades
   // to the updates subcollection server-side. Deleting the subcollection
   // here would be wrong offline: an offline getDocs silently returns only
@@ -1246,21 +1013,10 @@ class Database {
     title: string,
     timer: ActiveTimer | null,
   ): Promise<void> {
-    const bookRef = doc(db, 'users', userId, 'books', bookId);
-    if (timer === null) {
-      await deleteDoc(bookRef);
-      return;
-    }
-    if ('state' in timer || timer.entryId !== undefined) {
-      throw new Error('Only a local timer can be discarded with its book.');
-    }
-    const batch = writeBatch(db);
-    batch.delete(bookRef);
-    batch.set(
-      doc(db, 'users', userId, 'timerLifecycle', 'current'),
-      idleTimerClaim(activeTimerClaim(bookId, timer)),
-    );
-    await batch.commit();
+    // A running timer is stopped or cleared through the timer lifecycle
+    // first (bookDeletionPolicy); the rules refuse deleting a book with one.
+    if (timer !== null) throw new Error('Stop the timer before deleting the book.');
+    await deleteDoc(doc(db, 'users', userId, 'books', bookId));
   }
 
   static updateReadingSession({ userId, bookId, session, bookProgress, timeRead, fromPage, toPage }: UpdateReadingSessionInput): Promise<void> {
@@ -1343,23 +1099,54 @@ class Database {
         where('type', 'in', ['reading', 'update'])
       );
 
+      const decode = snapshotDecoder((sessionDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
+        () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
+      ));
+
       // Metadata changes are delivered too: a pending session's server
-      // acknowledgement changes no document, but the planner reports it.
-      return diagnosticSnapshot('history', q, (snapshot) => {
-        const sessions = snapshot.docs.map((sessionDoc) => decodeStored(
-          () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
-        ));
-        set(sessions);
-        historyState(userId).set({
-          fromCache: snapshot.metadata.fromCache,
-          hasPendingWrites: snapshot.metadata.hasPendingWrites,
-        });
-      }, listenError('load reading sessions'), { includeMetadataChanges: true });
+      // acknowledgement changes no document, but the state reports it. Such
+      // a snapshot leaves the session list (and its identity) alone.
+      const stop = diagnosticSnapshot('history', q, (snapshot) => {
+        const sessions = historyStates.recordDecode(userId, snapshot.metadata, () => decode(snapshot));
+        if (sessions !== null) set(sessions);
+      }, listenErrorWithState('load reading sessions', historyStates, userId), { includeMetadataChanges: true });
+      return () => {
+        stop();
+        historyStates.stop(userId);
+      };
     });
   }
 
-  static getReadingHistoryState(userId: string): Readable<SnapshotState | undefined> {
-    return { subscribe: historyState(userId).subscribe };
+  static getReadingHistoryState(userId: string): Readable<ListenerState> {
+    return historyStates.read(userId);
+  }
+
+  // The 'reading' sessions created since `since`: for the planner's daily
+  // budget, budgetQueryStart(now) (readingPlan.ts), which changes once per
+  // reading day. The full history is ~3.5k documents; this is a few dozen.
+  // A page left open past midnight keeps a listener whose window starts a
+  // day early until it re-anchors, which only adds sessions dailyBudget
+  // ignores. The query is recentReadingQuery's.
+  static getRecentReadingSessions(userId: string, since: Date): Readable<BookUpdate[] | undefined> {
+    const key = `${userId}:${since.getTime()}`;
+    return cachedStore(recentReadingStores, key, undefined, (set) => {
+      const q = recentReadingQuery(collectionGroup(db, 'updates'), doc(db, 'users', userId), since);
+      const decode = snapshotDecoder((sessionDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
+        () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
+      ));
+      const stop = diagnosticSnapshot('recent-history', q, (snapshot) => {
+        const sessions = recentReadingStates.recordDecode(key, snapshot.metadata, () => decode(snapshot));
+        if (sessions !== null) set(sessions);
+      }, listenErrorWithState('load recent reading sessions', recentReadingStates, key), { includeMetadataChanges: true });
+      return () => {
+        stop();
+        recentReadingStates.stop(key);
+      };
+    });
+  }
+
+  static getRecentReadingState(userId: string, since: Date): Readable<ListenerState> {
+    return recentReadingStates.read(`${userId}:${since.getTime()}`);
   }
 
   // ---------------------------------------------------------------------
@@ -1644,22 +1431,6 @@ Database.addBook = reportWriteFailures(
 Database.updateBook = reportWriteFailures(
   'updateBook', ({ userId }) => userId,
   ({ title }) => `save changes to "${title}"`, Database.updateBook,
-);
-Database.startLocalTimer = reportWriteFailures(
-  'startLocalTimer', (userId) => userId,
-  (_userId, _bookId, title) => `start the timer for "${title}"`, Database.startLocalTimer,
-);
-Database.stopLocalTimer = reportWriteFailures(
-  'stopLocalTimer', (userId) => userId,
-  (_userId, _bookId, title) => `stop the timer for "${title}"`, Database.stopLocalTimer,
-);
-Database.stopTimerAndEnqueue = reportWriteFailures(
-  'stopTimerAndEnqueue', (userId) => userId,
-  (_userId, _bookId, title) => `stop and queue the timer for "${title}"`, Database.stopTimerAndEnqueue,
-);
-Database.retryStalledTogglSync = reportWriteFailures(
-  'retryStalledTogglSync', (userId: string) => userId,
-  (_userId: string) => 'retry stalled Toggl syncs', Database.retryStalledTogglSync,
 );
 Database.deleteBook = reportWriteFailures(
   'deleteBook', (userId) => userId,

@@ -13,10 +13,10 @@ const PROJECT_ID = 'book-tracker-d8f24';
 const PASSWORD = 'valid-test-password';
 
 function requireLocalEmulators(): void {
-  if (!/^(?:127\.0\.0\.1|localhost):8080$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
+  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
     throw new Error('Word-speed browser tests require the local Firestore emulator.');
   }
-  if (!/^(?:127\.0\.0\.1|localhost):9099$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '')) {
+  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '')) {
     throw new Error('Word-speed browser tests require the local Auth emulator.');
   }
 }
@@ -106,9 +106,12 @@ test.describe.serial('words per minute through the emulators', () => {
     for (const { id, title, editionId, pageCount, minutes } of books) {
       const bookRef = userRef.collection('books').doc(id);
       await bookRef.set(book(id, title, editionId, pageCount, minutes));
-      // Two sessions a month apart, so the monthly speed chart has two points.
-      for (const [index, daysAgo] of [70, 40].entries()) {
-        const at = Timestamp.fromMillis(Date.now() - daysAgo * dayMs);
+      // Two sessions in two different calendar months, so the monthly speed
+      // chart has two points. Fixed day offsets (70 and 40 days ago) fell in
+      // the same month on some run dates and hid the chart.
+      for (const [index, monthsAgo] of [2, 1].entries()) {
+        const today = new Date();
+        const at = Timestamp.fromDate(new Date(today.getFullYear(), today.getMonth() - monthsAgo, 15, 12));
         await bookRef.collection('updates').doc(`session-${index}`).set({
           owner: userRef, book: bookRef, type: 'reading',
           fromPage: index * pageCount / 2, toPage: (index + 1) * pageCount / 2,

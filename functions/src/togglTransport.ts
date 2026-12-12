@@ -77,11 +77,16 @@ function emulatorTogglFetch(
   );
 }
 
+// `waitOnRateLimit: false` returns a 429 at once instead of sleeping
+// 15–30 s and retrying. The interactive timer tap uses it: its queue row
+// records the 429 as a pending retry and the queue redelivers it, so the
+// reader's tap is never held behind Toggl's bucket.
 export async function togglFetch(
   token: string,
   method: string,
   path: string,
   body?: object,
+  { waitOnRateLimit = true }: { waitOnRateLimit?: boolean } = {},
 ): Promise<Response> {
   if (env.FUNCTIONS_EMULATOR === "true") {
     return emulatorTogglFetch(method, path, body);
@@ -99,7 +104,7 @@ export async function togglFetch(
       body: body ? JSON.stringify(body) : undefined,
     });
   let resp = await doFetch();
-  if (resp.status === 429) {
+  if (resp.status === 429 && waitOnRateLimit) {
     // Toggl rate-limits with a leaky bucket per token; a reconnect burst
     // of queue items (one function instance each) can trip it, and they
     // all see the 429 at the same moment. Back off long enough for the

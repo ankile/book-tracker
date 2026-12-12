@@ -1,4 +1,9 @@
 import { defineConfig } from '@playwright/test';
+import { portFrom } from './src/lib/firebase/emulatorPorts.ts';
+
+// The Vite dev server the browser tests load. emulator-exec.ts picks a free
+// port so suites in several checkouts can run at once; 5176 otherwise.
+const devPort = portFrom(process.env, 'E2E_DEV_PORT', 5176);
 
 // Every callable enforces App Check (SEC-068) and the client skips App
 // Check in emulator runs, so the browser would be refused by the Functions
@@ -22,14 +27,14 @@ export default defineConfig({
   timeout: 45_000,
   expect: { timeout: 10_000 },
   use: {
-    baseURL: 'http://127.0.0.1:5176',
+    baseURL: `http://127.0.0.1:${devPort}`,
     extraHTTPHeaders: { 'x-firebase-appcheck': emulatorAppCheckToken },
     browserName: 'chromium',
     trace: 'retain-on-failure',
   },
   webServer: {
-    command: 'VITE_EMULATOR=1 npm run dev -- --host 127.0.0.1 --port 5176 --strictPort',
-    url: 'http://127.0.0.1:5176/',
+    command: `VITE_EMULATOR=1 npm run dev -- --host 127.0.0.1 --port ${devPort} --strictPort`,
+    url: `http://127.0.0.1:${devPort}/`,
     reuseExistingServer: false,
     timeout: 120_000,
   },

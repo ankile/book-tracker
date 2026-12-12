@@ -39,6 +39,7 @@ type Deps = {
 };
 const devices = requireFunctions("./lib/liveActivityDevices") as {
   START_PUSH_DELAY_MS: number;
+  PUSH_RETRY_DELAYS_MS: number[];
   registerDevice: (uid: string, deviceId: string) => Promise<{ secret: string }>;
   applyReport: (report: unknown, deps: Deps) => Promise<204 | 401>;
   syncClaimChange: (

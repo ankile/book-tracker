@@ -9,6 +9,22 @@ import {
   operationAck,
 } from "../../shared/timeTracking.ts";
 
+// The accept warm-up's body: it also sends the device time, so the server
+// can measure this device's clock (timerClock.ts).
+function acceptWarmup(body: string | null): boolean {
+  const data = (JSON.parse(body ?? "null") as { data?: Record<string, unknown> } | null)?.data;
+  return (
+    data !== undefined &&
+    ["installId,sentAt,warmup", "clockOffset,installId,sentAt,warmup"].includes(
+      Object.keys(data).sort().join(),
+    ) &&
+    data.warmup === true &&
+    Number.isSafeInteger(data.sentAt) &&
+    typeof data.installId === "string" &&
+    (data.clockOffset === undefined || Number.isSafeInteger(data.clockOffset))
+  );
+}
+
 async function deviceRows(page: Page): Promise<unknown[]> {
   return page.evaluate(
     () =>
@@ -34,8 +50,8 @@ async function deviceRows(page: Page): Promise<unknown[]> {
 }
 async function fixture(provider: "none" | "toggl") {
   if (
-    process.env.FIRESTORE_EMULATOR_HOST !== "127.0.0.1:8080" ||
-    process.env.FIREBASE_AUTH_EMULATOR_HOST !== "127.0.0.1:9099"
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "") ||
+    !/^127\.0\.0\.1:\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? "")
   )
     throw new Error("Local emulators required.");
   const uid = `timer-browser-${randomUUID()}`,
@@ -61,7 +77,7 @@ async function fixture(provider: "none" | "toggl") {
   await user.set({ uid, email, timeTracking: connection });
   await db
     .doc("configuration/timeTracking")
-    .set({ threeggleEnabled: false, timerWriteVersion: 2 });
+    .set({ threeggleEnabled: false });
   await user
     .collection("timerLifecycle")
     .doc("current")
@@ -323,7 +339,7 @@ for (const scenario of [
     let operationId: string | null = null;
     await page.route("**/timetracking-accept", async (route) => {
       const payload: unknown = route.request().postDataJSON();
-      if (JSON.stringify(payload) === JSON.stringify({ data: { warmup: true } }))
+      if (acceptWarmup(route.request().postData()))
         return route.fulfill({ json: { result: { warm: true } } });
       if (
         typeof payload !== "object" ||
@@ -453,15 +469,86 @@ test("online Toggl reading uses the targeted stop's confirmed duration", async (
   }
 });
 
-test("explicit reader-only controls keep offline starts available after reload", async ({
+// Reader-only timers never depend on configuration/timeTracking: a missing
+// document, or production's leftover timerWriteVersion at the retired v1
+// value, must not block an offline start, and the Rules must accept the
+// queued batch once the device is back online.
+for (const [label, controls] of [
+  ["a missing controls document", null],
+  ["a stored v1 timerWriteVersion", { timerWriteVersion: 1, threeggleEnabled: false }],
+] as const)
+  test(`reader-only offline starts survive reload with ${label}`, async ({
+    page,
+    context,
+  }) => {
+    const f = await fixture("none");
+    await f.user.set({ uid: f.uid, email: f.email });
+    const ref = f.db.doc("configuration/timeTracking");
+    await (controls === null ? ref.delete() : ref.set(controls));
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("dialog", (dialog) => {
+      errors.push(dialog.message());
+      return dialog.dismiss();
+    });
+    try {
+      await page.goto("/");
+      await page.getByLabel("Email address", { exact: true }).fill(f.email);
+      await page.getByLabel("Password", { exact: true }).fill(f.password);
+      await page.getByRole("button", { name: "Log in", exact: true }).click();
+      const start = page.getByRole("button", {
+        name: "Start a reading timer for Offline reading book",
+        exact: true,
+      });
+      await expect(start).toBeEnabled();
+      await page.reload();
+      await expect(start).toBeEnabled();
+      await context.setOffline(true);
+      await start.click();
+      await expect(
+        page.getByRole("button", {
+          name: "Stop the reading timer for Offline reading book",
+          exact: true,
+        }),
+      ).toBeVisible();
+      await context.setOffline(false);
+      await expect
+        .poll(async () => (await f.book.get()).get("activeTimer.state"))
+        .toBe("local");
+      expect((await f.user.collection("timerOperations").get()).size).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+test("a Threeggle start with the kill switch off is refused on the device, before any request", async ({
   page,
-  context,
 }) => {
   const f = await fixture("none");
-  await f.user.set({ uid: f.uid, email: f.email });
+  await f.user.update({
+    timeTracking: {
+      provider: "threeggle",
+      revision: randomUUID(),
+      serviceId: "book-tracker-emulator",
+      accountId: "emulator-account",
+      projectId: "reading",
+    },
+  });
+  // A stored v1 writer switch beside it changes nothing.
   await f.db
     .doc("configuration/timeTracking")
-    .set({ timerWriteVersion: 1, threeggleEnabled: false });
+    .set({ threeggleEnabled: false, timerWriteVersion: 1 });
+  const dialogs: string[] = [];
+  page.on("dialog", (dialog) => {
+    dialogs.push(dialog.message());
+    return dialog.dismiss();
+  });
+  const accepts: string[] = [];
+  page.on("request", (request) => {
+    if (/\/timetracking-accept$/.test(request.url()) && !acceptWarmup(request.postData()))
+      accepts.push(request.postData() ?? "");
+  });
   try {
     await page.goto("/");
     await page.getByLabel("Email address", { exact: true }).fill(f.email);
@@ -472,18 +559,15 @@ test("explicit reader-only controls keep offline starts available after reload",
       exact: true,
     });
     await expect(start).toBeEnabled();
-    await page.reload();
-    await expect(start).toBeEnabled();
-    await context.setOffline(true);
-    // The live cached document remains sufficient when network access is lost.
     await start.click();
-    await expect(
-      page.getByRole("button", {
-        name: "Stop the reading timer for Offline reading book",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await context.setOffline(false);
+    await expect
+      .poll(() => dialogs)
+      .toEqual([
+        "New Threeggle timers are temporarily disabled. Existing timers can still be stopped.",
+      ]);
+    expect(accepts).toEqual([]);
+    expect((await f.book.get()).get("activeTimer")).toBeNull();
+    expect((await f.user.collection("timerOperations").get()).size).toBe(0);
   } finally {
     await f.cleanup();
   }
@@ -516,8 +600,7 @@ test("a permanently refused online stop closes its estimated reading form", asyn
     await dialog.dismiss();
   });
   await page.route("**/timetracking-accept", (route) =>
-    JSON.stringify(route.request().postDataJSON()) ===
-    JSON.stringify({ data: { warmup: true } })
+    acceptWarmup(route.request().postData())
       ? route.fulfill({ json: { result: { warm: true } } })
       : route.fulfill({
       status: 400,
@@ -610,6 +693,8 @@ test("completed recovered starts offer confirmed reading time and retain their r
     await page.getByLabel("Email address", { exact: true }).fill(f.email);
     await page.getByLabel("Password", { exact: true }).fill(f.password);
     await page.getByRole("button", { name: "Log in", exact: true }).click();
+    // Navigating before sign-in settles reloads into the login form.
+    await expect(page.getByLabel("Email address", { exact: true })).toBeHidden();
     await page.goto("/me#time-tracking");
     const recovered = page.getByRole("article", {
       name: "Completed reading: Offline reading book",
@@ -685,6 +770,8 @@ test.describe("mobile layout", () => {
       await page.getByLabel("Email address", { exact: true }).fill(f.email);
       await page.getByLabel("Password", { exact: true }).fill(f.password);
       await page.getByRole("button", { name: "Log in", exact: true }).click();
+      // Navigating before sign-in settles reloads into the login form.
+      await expect(page.getByLabel("Email address", { exact: true })).toBeHidden();
       await page.goto("/me#time-tracking");
       const tracking = page.locator("#time-tracking");
       await expect(tracking).toBeVisible();
@@ -705,7 +792,7 @@ test.describe("mobile layout", () => {
   });
 });
 
-test("an idle visible reading list warms both timer callables once per throttle window", async ({
+test("an idle visible reading list warms accept and prefetches context once per window", async ({
   page,
 }) => {
   const f = await fixture("none");
@@ -719,14 +806,18 @@ test("an idle visible reading list warms both timer callables once per throttle 
   await f.user.update({ timeTracking: connection });
   await f.db
     .doc("configuration/timeTracking")
-    .set({ threeggleEnabled: true, timerWriteVersion: 2 });
+    .set({ threeggleEnabled: true });
+  // Accept is warmed with {warmup:true}; context is fetched for real (the
+  // start uses the prefetched snapshot), which also warms its instance.
   const warmups: string[] = [];
   page.on("request", (request) => {
     const name = /\/(timetracking-(?:accept|context))$/.exec(request.url())?.[1];
+    if (!name || request.method() !== "POST") return;
+    const body = request.postData();
     if (
-      name &&
-      request.method() === "POST" &&
-      request.postData() === JSON.stringify({ data: { warmup: true } })
+      (name === "timetracking-accept" && acceptWarmup(body)) ||
+      (name === "timetracking-context" &&
+        body === JSON.stringify({ data: { includeProjects: false } }))
     )
       warmups.push(name);
   });
@@ -734,8 +825,7 @@ test("an idle visible reading list warms both timer callables once per throttle 
   page.on("response", async (response) => {
     if (
       /\/timetracking-accept$/.test(response.url()) &&
-      response.request().postData() ===
-        JSON.stringify({ data: { warmup: true } })
+      acceptWarmup(response.request().postData())
     )
       responses.push(await response.json());
   });
@@ -747,7 +837,16 @@ test("an idle visible reading list warms both timer callables once per throttle 
     await expect
       .poll(() => [...warmups].sort())
       .toEqual(["timetracking-accept", "timetracking-context"]);
-    await expect.poll(() => responses).toEqual([{ result: { warm: true } }]);
+    await expect
+      .poll(() => responses)
+      .toEqual([
+        {
+          result: {
+            warm: true,
+            clock: { receivedAt: expect.any(Number), repliedAt: expect.any(Number) },
+          },
+        },
+      ]);
     // Returning to the page within the throttle window sends nothing new.
     await page.evaluate(() =>
       document.dispatchEvent(new Event("visibilitychange")),
@@ -782,11 +881,7 @@ test("a running timer warms only the stop callable", async ({ page }) => {
   const warmups: string[] = [];
   page.on("request", (request) => {
     const name = /\/(timetracking-(?:accept|context))$/.exec(request.url())?.[1];
-    if (
-      name &&
-      request.postData() === JSON.stringify({ data: { warmup: true } })
-    )
-      warmups.push(name);
+    if (name && acceptWarmup(request.postData())) warmups.push(name);
   });
   try {
     await page.goto("/");

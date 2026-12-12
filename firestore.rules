@@ -24,15 +24,10 @@ service cloud.firestore {
       allow read: if request.auth != null && userId == request.auth.uid;
       allow create: if request.auth != null && userId == request.auth.uid
                     && verifiedAccount()
-                    && v2RowsAvailable(userId)
                     && v2InitialQueue(request.resource.data, operationId)
                     && request.resource.data.intent.connection.provider != 'none'
                     && getAfter(/databases/$(database)/documents/users/$(userId)/timerOperations/$(operationId)).data.intent == request.resource.data.intent
                     && !exists(/databases/$(database)/documents/users/$(userId)/timerOperations/$(operationId));
-    }
-    function v2RowsAvailable(userId) {
-      let path = /databases/$(database)/documents/users/$(userId)/functionQuotas/timeTrackingQueueRows;
-      return !exists(path) || get(path).data.windowStartedAt <= request.time - duration.value(3600,'s') || get(path).data.count < 60;
     }
     function v2Id(id) {
       return id is string && id.matches('[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}');
@@ -51,14 +46,23 @@ service cloud.firestore {
              && ((intent.action == 'start' && intent.end == null && intent.remote == null)
                  || (intent.action in ['stop','clear'] && (intent.action == 'clear' || (validTimerStart(intent.end)))));
     }
+    // A stop's clocks (shared/timeTracking.ts StopClock): clockOffset, the
+    // server's offset from the stopping device's clock as that device last
+    // estimated it, and startClockOffset, the stopped timer's from
+    // activeTimerClock. Each absent when unknown and from older clients.
+    // They live here, not on the queue row: released clients decode a queue
+    // row with an exact key list, and read this document only for its intent.
     function v2Acknowledgement(ack, operationId) {
       return ack.keys().hasAll(['version','operationId','timerId','bookId','action','acceptedAt','intent'])
-             && ack.keys().hasOnly(['version','operationId','timerId','bookId','action','acceptedAt','intent'])
+             && ack.keys().hasOnly(['version','operationId','timerId','bookId','action','acceptedAt','intent','clockOffset','startClockOffset'])
+             && (ack.action == 'stop' || !ack.keys().hasAny(['clockOffset','startClockOffset']))
+             && ack.get('clockOffset', 0) is int && ack.get('startClockOffset', 0) is int
              && ack.version == 2 && ack.operationId == operationId
              && ack.timerId == ack.intent.timerId && ack.bookId == ack.intent.bookId
              && ack.action == ack.intent.action && ack.acceptedAt is int
              && v2Intent(ack.intent, operationId);
     }
+    // Exactly the keys released clients decode (shared/timeTracking.ts).
     function v2InitialQueue(row, operationId) {
       return row.keys().hasAll(['version','intent','status','createdAt','attempts','claimedAt','retryAt','prepared','errorCode','successorId','resolution','rowCounted'])
              && row.keys().hasOnly(['version','intent','status','createdAt','attempts','claimedAt','retryAt','prepared','errorCode','successorId','resolution','rowCounted'])
@@ -76,11 +80,15 @@ service cloud.firestore {
                          || (connection.provider == 'toggl' && connection.accountId == 'legacy'
                              && connection.workspaceId == user.toggl.workspaceId && connection.projectId == user.toggl.projectId))));
     }
+    // configuration/timeTracking is the Threeggle kill switch only: None and
+    // Toggl starts never read it (|| short-circuits the get), and a missing
+    // document refuses Threeggle starts. A stored timerWriteVersion is ignored.
     function v2StartsEnabled(connection) {
-      let controls = get(/databases/$(database)/documents/configuration/timeTracking).data;
-      return controls.timerWriteVersion == 2
-             && (connection.provider != 'threeggle' || controls.threeggleEnabled == true);
+      return connection.provider != 'threeggle'
+             || get(/databases/$(database)/documents/configuration/timeTracking).data.threeggleEnabled == true;
     }
+    // Exactly the keys released clients decode: a start's clock offset goes
+    // on the book beside it (activeTimerClock), never into the timer.
     function v2LocalTimer(timer, intent) {
       return timer == {'version':2,'timerId':intent.timerId,'operationId':intent.operationId,
                       'connection':intent.connection,'state':'local','start':intent.start,
@@ -142,12 +150,6 @@ service cloud.firestore {
       let bookId = after.state == 'active' ? after.bookId : after.cleared.bookId;
       return after.version == 2 && v2BookTransition(userId,bookId,after);
     }
-    function legacyStartAllowed(userId) {
-      // Old local starts cannot pin an explicitly configured revision.
-      // Readers remain compatible, while those stale writers must refresh.
-      let path = /databases/$(database)/documents/users/$(userId);
-      return !exists(path) || !get(path).data.keys().hasAny(['timeTracking']);
-    }
 
     // Own-user private data, but a signed-up stranger's too: every field a
     // client may write is allowlisted and byte-capped (SEC-039), so one
@@ -172,10 +174,11 @@ service cloud.firestore {
       allow update: if request.auth != null && userId == request.auth.uid
                     && validBookTitle()
                     && validBookTimerTransition(userId, bookId)
+                    && validBookTimerClockTransition()
                     && validBookPageStateTransition()
                     && validBookProgressSourceTransition(userId, bookId)
                     && ((request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                           'activeTimer', 'currentPage', 'currentPageUpdateId',
+                           'activeTimer', 'activeTimerClock', 'currentPage', 'currentPageUpdateId',
                            'pagesRead', 'timeRead', 'finished', 'finishedAt', 'lastReadAt', 'updatedAt'
                          ])
                          && validBookProgressFields())
@@ -184,13 +187,10 @@ service cloud.firestore {
                             && bookLastReadAtUnchanged()
                             && validBookAuthorsTransition()
                             && validBookCatalogLinkTransition()));
-      // A local timer has no remote side effect. The UI explicitly warns
-      // that its unsaved interval will be lost. Server-backed and uncertain
-      // Toggl lifecycle states must be cleared through their stop/resolve path.
+      // A book with a running timer is deleted only after its timer is
+      // stopped or cleared through the timer lifecycle.
       allow delete: if request.auth != null && userId == request.auth.uid
-                    && (resource.data.get('activeTimer', null) == null
-                        || (validLocalTimer(resource.data.activeTimer)
-                            && validDeletedLocalTimerClaim(userId, bookId)));
+                    && resource.data.get('activeTimer', null) == null;
 
       // Writes are validated so a client cannot forge owner — which the
       // collectionGroup rule below trusts for cross-book stats reads — nor
@@ -448,14 +448,14 @@ service cloud.firestore {
                   && lifecycleId == 'current';
       allow update: if request.auth != null && userId == request.auth.uid
                     && lifecycleId == 'current'
-                    && (request.resource.data.get("version", 1) == 2 ? v2ClaimTransition(userId) : validClientTimerClaimTransition(userId));
+                    && request.resource.data.get("version", 1) == 2
+                    && v2ClaimTransition(userId);
     }
 
     // The fields a progress or timer update may touch without the full
     // shape check are typed here, cheaply (get() with a default rather than
-    // hasAny branches: this runs inside every timer batch, and the tightest
-    // of them — the outcome-unknown clear — sits nearest the expression
-    // budget). Page state types currentPage/pageCount/finished, the timer
+    // hasAny branches: this runs inside every timer batch, which sits near
+    // the expression budget). Page state types currentPage/pageCount/finished, the timer
     // transition types activeTimer, and the progress-source transition pins
     // currentPageUpdateId to an existing document id.
     function validBookProgressFields() {
@@ -507,7 +507,7 @@ service cloud.firestore {
     function validBookShape() {
       let book = request.resource.data;
       return book.keys().hasOnly([
-               'activeTimer', 'authorIds', 'coverUrl', 'createdAt',
+               'activeTimer', 'activeTimerClock', 'authorIds', 'coverUrl', 'createdAt',
                'currentPage', 'currentPageUpdateId', 'fiction', 'finished', 'finishedAt', 'isbn',
                'language', 'lastReadAt', 'workId', 'editionId', 'matchMethod', 'linkedAt',
                'owner', 'pageCount', 'pagesRead', 'timeRead', 'publishedDate',
@@ -839,13 +839,29 @@ service cloud.firestore {
              && after.updatedAt is timestamp;
     }
 
-    // The callable owns Toggl lifecycle maps. Clients may start/stop a
-    // local timer, clear a confirmed unknown outcome, or clear an ordinary
-    // remote timer while queuing its offline stop. They cannot forge or
-    // erase a start claim while the server may be issuing the remote POST.
+    // A new book has no timer: timers start only through the v2 lifecycle.
     function validInitialBookTimer() {
       let timer = request.resource.data.get('activeTimer', null);
-      return timer == null;
+      return timer == null
+             && request.resource.data.get('activeTimerClock', null) == null;
+    }
+
+    // activeTimerClock (shared/timeTracking.ts TimerStartClock) holds the
+    // starting device's clock offset and install for a local timer, beside
+    // it because released clients decode the timer map with an exact key
+    // list but ignore unknown book fields. It is set only by the batch that
+    // starts that timer, and may be cleared (null) by any write. Released
+    // clients leave it behind on stop; readers ignore a clock whose timerId
+    // is not the running timer's.
+    function validBookTimerClockTransition() {
+      let before = resource.data.get('activeTimerClock', null);
+      let clock = request.resource.data.get('activeTimerClock', null);
+      return clock == before || clock == null
+             || (clock.keys().hasAll(['timerId','startClockOffset','installId'])
+                 && clock.keys().hasOnly(['timerId','startClockOffset','installId'])
+                 && clock.startClockOffset is int && v2Id(clock.installId)
+                 && resource.data.get('activeTimer', null) == null
+                 && clock.timerId == request.resource.data.activeTimer.timerId);
     }
 
     function validBookProgressSourceTransition(userId, bookId) {
@@ -916,176 +932,13 @@ service cloud.firestore {
              || validChangedBookTimerTransition(userId, bookId, before, after);
     }
 
+    // Every timer write goes through the v2 lifecycle: its claim names the
+    // acknowledgement whose create rule validates the whole transition.
+    // The v1 timer functions and their writers are retired.
     function validChangedBookTimerTransition(userId, bookId, before, after) {
-      let claimPath = /databases/$(database)/documents/users/$(userId)/timerLifecycle/current;
-      let beforeClaim = get(claimPath).data;
-      let afterClaim = getAfter(claimPath).data;
-      return afterClaim.get("version", 1) == 2 ? v2BookTransition(userId, bookId, afterClaim) : (before == null
-                 && validLocalTimer(after)
-                 && validIdleTimerClaim(beforeClaim)
-                 && localClaimMatchesTimer(afterClaim, bookId, after))
-             || (after == null
-                 && (localClaimMatchesTimer(beforeClaim, bookId, before)
-                     || unknownClaimMatchesTimer(beforeClaim, bookId, before))
-                 && validClearedTimerClaim(afterClaim, beforeClaim))
-             || (validRemoteTimer(before)
-                 && validStoppingTimer(after)
-                 && remoteClaimMatchesTimer(beforeClaim, bookId, before)
-                 && validStoppingTimerClaim(afterClaim)
-                 && afterClaim.bookId == bookId
-                 && afterClaim.entryId == after.entryId
-                 && afterClaim.start == after.start
-                 && afterClaim.queueId == after.queueId);
-    }
-
-    function validLocalTimer(timer) {
-      return timer is map
-             && timer.keys().hasAll(['start', 'operationId'])
-             && timer.keys().hasOnly(['start', 'operationId'])
-             && validTimerStart(timer.start)
-             && timer.operationId is string
-             && timer.operationId.size() > 0
-             && timer.operationId.size() <= 100;
-    }
-
-    function validRemoteTimer(timer) {
-      return timer is map
-             && timer.keys().hasAll(['entryId', 'start'])
-             && timer.keys().hasOnly(['entryId', 'start'])
-             && timer.entryId is int
-             && timer.entryId > 0
-             && validTimerStart(timer.start);
-    }
-
-    function validUnknownTimer(timer) {
-      return timer is map
-             && timer.keys().hasAll([
-                  'state', 'operationId', 'start', 'claimedAt', 'error'
-                ])
-             && timer.keys().hasOnly([
-                  'state', 'operationId', 'start', 'claimedAt', 'error'
-                ])
-             && timer.state == 'outcome-unknown'
-             && timer.operationId is string
-             && timer.operationId.size() > 0
-             && timer.operationId.size() <= 100
-             && validTimerStart(timer.start)
-             && timer.claimedAt is timestamp
-             && timer.error is string
-             && timer.error.size() > 0
-             && timer.error.size() <= 1000;
-    }
-
-    function validStoppingTimer(timer) {
-      return timer is map
-             && timer.keys().hasAll(['state', 'entryId', 'start', 'queueId'])
-             && timer.keys().hasOnly(['state', 'entryId', 'start', 'queueId'])
-             && timer.state == 'stopping'
-             && timer.entryId is int
-             && timer.entryId > 0
-             && validTimerStart(timer.start)
-             && timer.queueId is string
-             // One document id: no slash, the server interpolates it into a
-             // path (SEC-040).
-             && timer.queueId.matches('[^/]{1,600}');
-    }
-
-    function validIdleTimerClaim(claim) {
-      return claim is map
-             && claim.keys().hasAll(['version', 'state', 'cleared'])
-             && claim.keys().hasOnly(['version', 'state', 'cleared'])
-             && claim.version == 1
-             && claim.state == 'idle'
-             && (claim.cleared == null || validActiveTimerClaim(claim.cleared));
-    }
-
-    function validClearedTimerClaim(after, before) {
-      return validIdleTimerClaim(after) && after.cleared == before;
-    }
-
-    function validActiveTimerClaim(claim) {
-      return validLocalTimerClaim(claim)
-             || validRemoteTimerClaim(claim)
-             || validStartingTimerClaim(claim)
-             || validUnknownTimerClaim(claim)
-             || validStoppingTimerClaim(claim);
-    }
-
-    function validClaimBookId(claim) {
-      return claim.version == 1
-             && claim.bookId is string
-             && claim.bookId.size() > 0
-             && claim.bookId.size() <= 500
-             && !claim.bookId.matches('.*[/].*')
-             && claim.bookId != '.'
-             && claim.bookId != '..';
-    }
-
-    function validLocalTimerClaim(claim) {
-      return claim is map
-             && claim.keys().hasAll(['version', 'state', 'bookId', 'operationId', 'start'])
-             && claim.keys().hasOnly(['version', 'state', 'bookId', 'operationId', 'start'])
-             && validClaimBookId(claim)
-             && claim.state == 'local'
-             && claim.operationId is string
-             && claim.operationId.size() > 0
-             && claim.operationId.size() <= 100
-             && validTimerStart(claim.start);
-    }
-
-    function validRemoteTimerClaim(claim) {
-      return claim is map
-             && claim.keys().hasAll(['version', 'state', 'bookId', 'entryId', 'start'])
-             && claim.keys().hasOnly(['version', 'state', 'bookId', 'entryId', 'start'])
-             && validClaimBookId(claim)
-             && claim.state == 'remote'
-             && claim.entryId is int
-             && claim.entryId > 0
-             && validTimerStart(claim.start);
-    }
-
-    function validStartingTimerClaim(claim) {
-      return claim is map
-             && claim.keys().hasAll(['version', 'state', 'bookId', 'operationId', 'start', 'claimedAt'])
-             && claim.keys().hasOnly(['version', 'state', 'bookId', 'operationId', 'start', 'claimedAt'])
-             && validClaimBookId(claim)
-             && claim.state == 'starting'
-             && claim.operationId is string
-             && claim.operationId.size() > 0
-             && claim.operationId.size() <= 100
-             && validTimerStart(claim.start)
-             && claim.claimedAt is timestamp;
-    }
-
-    function validUnknownTimerClaim(claim) {
-      return claim is map
-             && claim.keys().hasAll(['version', 'state', 'bookId', 'operationId', 'start', 'claimedAt', 'error'])
-             && claim.keys().hasOnly(['version', 'state', 'bookId', 'operationId', 'start', 'claimedAt', 'error'])
-             && validClaimBookId(claim)
-             && claim.state == 'outcome-unknown'
-             && claim.operationId is string
-             && claim.operationId.size() > 0
-             && claim.operationId.size() <= 100
-             && validTimerStart(claim.start)
-             && claim.claimedAt is timestamp
-             && claim.error is string
-             && claim.error.size() > 0
-             && claim.error.size() <= 1000;
-    }
-
-    function validStoppingTimerClaim(claim) {
-      return claim is map
-             && claim.keys().hasAll(['version', 'state', 'bookId', 'entryId', 'start', 'queueId'])
-             && claim.keys().hasOnly(['version', 'state', 'bookId', 'entryId', 'start', 'queueId'])
-             && validClaimBookId(claim)
-             && claim.state == 'stopping'
-             && claim.entryId is int
-             && claim.entryId > 0
-             && validTimerStart(claim.start)
-             && claim.queueId is string
-             // One document id: no slash, the server interpolates it into a
-             // path (SEC-040).
-             && claim.queueId.matches('[^/]{1,600}');
+      let afterClaim = getAfter(/databases/$(database)/documents/users/$(userId)/timerLifecycle/current).data;
+      return afterClaim.get("version", 1) == 2
+             && v2BookTransition(userId, bookId, afterClaim);
     }
 
     function validTimerStart(start) {
@@ -1095,338 +948,12 @@ service cloud.firestore {
              && start.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})');
     }
 
-    function localClaimMatchesTimer(claim, bookId, timer) {
-      return validLocalTimerClaim(claim)
-             && validLocalTimer(timer)
-             && claim.bookId == bookId
-             && claim.operationId == timer.operationId
-             && claim.start == timer.start;
-    }
-
-    function remoteClaimMatchesTimer(claim, bookId, timer) {
-      return validRemoteTimerClaim(claim)
-             && validRemoteTimer(timer)
-             && claim.bookId == bookId
-             && claim.entryId == timer.entryId
-             && claim.start == timer.start;
-    }
-
-    function unknownClaimMatchesTimer(claim, bookId, timer) {
-      return validUnknownTimerClaim(claim)
-             && validUnknownTimer(timer)
-             && claim.bookId == bookId
-             && claim.operationId == timer.operationId
-             && claim.start == timer.start
-             && claim.claimedAt == timer.claimedAt
-             && claim.error == timer.error;
-    }
-
-    function validClientTimerClaimTransition(userId) {
-      let before = resource.data;
-      let after = request.resource.data;
-      return (validIdleTimerClaim(before)
-              && legacyStartAllowed(userId)
-              && validLocalTimerClaim(after)
-              && validLocalBookStart(userId, after))
-             || (validLocalTimerClaim(before)
-                 && validClearedTimerClaim(after, before)
-                 && validLocalBookClear(userId, before))
-             || (validUnknownTimerClaim(before)
-                 && validClearedTimerClaim(after, before)
-                 && validUnknownBookClear(userId, before))
-             || (validRemoteTimerClaim(before)
-                 && validStoppingTimerClaim(after)
-                 && validRemoteBookStopQueue(userId, before, after));
-    }
-
-    function validLocalBookStart(userId, claim) {
-      let path = /databases/$(database)/documents/users/$(userId)/books/$(claim.bookId);
-      return exists(path)
-             && get(path).data.get('activeTimer', null) == null
-             && localClaimMatchesTimer(
-                  claim, claim.bookId, getAfter(path).data.activeTimer
-                );
-    }
-
-    function validLocalBookClear(userId, claim) {
-      let path = /databases/$(database)/documents/users/$(userId)/books/$(claim.bookId);
-      return exists(path)
-             && localClaimMatchesTimer(claim, claim.bookId, get(path).data.activeTimer)
-             && (!existsAfter(path)
-                 || getAfter(path).data.get('activeTimer', null) == null);
-    }
-
-    function validUnknownBookClear(userId, claim) {
-      let path = /databases/$(database)/documents/users/$(userId)/books/$(claim.bookId);
-      return exists(path)
-             && existsAfter(path)
-             && unknownClaimMatchesTimer(claim, claim.bookId, get(path).data.activeTimer)
-             && getAfter(path).data.get('activeTimer', null) == null;
-    }
-
-    function validRemoteBookStopQueue(userId, before, after) {
-      let path = /databases/$(database)/documents/users/$(userId)/books/$(before.bookId);
-      let queuePath = /databases/$(database)/documents/users/$(userId)/togglQueue/$(after.queueId);
-      let item = getAfter(queuePath).data;
-      return before.bookId == after.bookId
-             && before.entryId == after.entryId
-             && before.start == after.start
-             && after.queueId == before.bookId + '_' + before.start
-             && exists(path)
-             && existsAfter(path)
-             && validRemoteTimer(get(path).data.activeTimer)
-             && get(path).data.activeTimer.entryId == before.entryId
-             && get(path).data.activeTimer.start == before.start
-             && validStoppingTimer(getAfter(path).data.activeTimer)
-             && getAfter(path).data.activeTimer.entryId == after.entryId
-             && getAfter(path).data.activeTimer.start == after.start
-             && getAfter(path).data.activeTimer.queueId == after.queueId
-             && existsAfter(queuePath)
-             && item.type == 'stop'
-             && item.timerClaimVersion == 1
-             && item.bookId == before.bookId
-             && item.entryId == before.entryId
-             && item.start == before.start;
-    }
-
-    function validDeletedLocalTimerClaim(userId, bookId) {
-      let path = /databases/$(database)/documents/users/$(userId)/timerLifecycle/current;
-      let before = get(path).data;
-      let after = getAfter(path).data;
-      return localClaimMatchesTimer(before, bookId, resource.data.activeTimer)
-             && validClearedTimerClaim(after, before);
-    }
-    // Offline Toggl sync queue: the only row a client can create is the
-    // atomic offline-stop row — the deterministic `bookId_start` row written
-    // in the same batch that clears that exact timer (SEC-002: ordinary
-    // creates, which the client stopped writing on 2026-08-24, are gone, so
-    // no client can mint a queue row that is not coupled to a real timer
-    // clear). An owner can read its lifecycle; the Admin SDK alone writes
-    // processing, error and synced states. A client retry can only set
-    // pending plus a new server timestamp, only after the same stale
-    // windows the client sweep uses, never before a server-pinned deferral
-    // has ended, and never after the fifth claim. The timestamp makes a
-    // retry of an unchanged pending status emit a production Firestore
-    // event.
-    //
-    // Two server-owned counters bound the queue. functionQuotas/togglQueue
-    // meters remote Toggl calls (ten per hour); an over-quota row is
-    // deferred, not refused, so an offline stop never rolls its timer back
-    // and its interval is never lost. functionQuotas/togglQueueRows counts
-    // rows themselves (sixty per hour, moved by the trigger the first time
-    // it touches a row) and closes this create rule once full: a client can
-    // start and stop timers as fast as it likes, so without it one account
-    // yields unlimited rows and Eventarc deliveries. The count lags the
-    // writes by one delivery, so a burst overshoots but cannot sustain; a
-    // refused stop leaves the timer running. Retry writes bypass both: the
-    // server claim transaction remains the authoritative gate, and the
-    // marker plus the deferral limit a stuck row to one delivery request
-    // per ten-minute window and one per quota window respectively.
+    // The retired v1 Toggl queue. The v1 timer functions that drained it
+    // are deleted, and no stored v1 timer or unresolved row remained when
+    // they were (toggl-v1-audit.ts), so clients no longer create or retry
+    // rows. Existing rows stay readable as history.
     match /users/{userId}/togglQueue/{queueId} {
       allow read: if request.auth != null && userId == request.auth.uid;
-      allow create: if request.auth != null && userId == request.auth.uid
-                    && togglConfigured(userId)
-                    && validInitialTogglQueueItem()
-                    && request.resource.data.get('timerClaimVersion', 0) == 1
-                    && validAtomicTimerStop(userId, queueId)
-                    && togglQueueRowsAvailable(userId);
-      allow update: if request.auth != null && userId == request.auth.uid
-                    && togglConfigured(userId)
-                    && request.resource.data.diff(resource.data).affectedKeys()
-                         .hasOnly(['status', 'retryRequestedAt'])
-                    && request.resource.data.diff(resource.data).affectedKeys()
-                         .hasAll(['retryRequestedAt'])
-                    && !resource.data.keys().hasAny(["legacyResolution"])
-                    && togglRetryMarkerOpen()
-                    && request.resource.data.status == 'pending'
-                    && validRetryTogglQueueItem()
-                    && resource.data.get('attempts', 0) < 5
-                    && togglRetryWindowOpen();
-    }
-
-    // createdAt stays client-chosen (an offline stop is recorded with the
-    // device clock) but may not run ahead of the server by more than the
-    // skew allowance: the retry window and the deferred row's expiry are
-    // both measured from it, and a forward-dated row was re-armable at
-    // once and, once deferred, TTL-immortal.
-    function validInitialTogglQueueItem() {
-      let item = request.resource.data;
-      return validTogglQueuePayload(item)
-             && item.status == 'pending'
-             && item.createdAt is timestamp
-             && item.createdAt <= request.time + duration.value(300, 's')
-             && item.keys().hasOnly([
-                  'type', 'bookId', 'bookTitle', 'start', 'stop', 'entryId',
-                  'timerClaimVersion', 'status', 'createdAt'
-                ]);
-    }
-
-    function validRetryTogglQueueItem() {
-      let item = request.resource.data;
-      return validTogglQueuePayload(item)
-             && item.status == 'pending'
-             && item.createdAt is timestamp
-             && item.retryRequestedAt is timestamp
-             && item.retryRequestedAt == request.time
-             && item.keys().hasOnly([
-                  'type', 'bookId', 'bookTitle', 'start', 'stop', 'entryId',
-                  'timerClaimVersion', 'status', 'createdAt', 'attempts', 'claimedAt', 'error',
-                  'expiresAt', 'retryRequestedAt', 'deferredUntil', 'deferrals'
-                ])
-             && ((!item.keys().hasAny(['attempts', 'claimedAt', 'error']))
-                  || (item.attempts is int
-                      && item.attempts > 0
-                      && item.attempts < 5
-                      && item.claimedAt is timestamp
-                      // The update rule pins affectedKeys to status and
-                      // retryRequestedAt, so error can never change here;
-                      // only its type is worth asserting.
-                      && (!item.keys().hasAny(['error']) || item.error is string)));
-    }
-
-    function validTogglQueuePayload(item) {
-      return item.keys().hasAll([
-               'type', 'bookTitle', 'start', 'stop', 'status', 'createdAt'
-             ])
-             && item.type in ['create', 'stop']
-             && (!item.keys().hasAny(['timerClaimVersion'])
-                 || item.timerClaimVersion == 1)
-             && (!item.keys().hasAny(['bookId'])
-                  || (item.bookId is string
-                      && item.bookId.matches('[^/]{1,500}')
-                      && item.bookId != '.'
-                      && item.bookId != '..'))
-             && item.bookTitle is string
-             && item.bookTitle.size() > 0
-             && item.bookTitle.size() <= 500
-             && item.start is string
-             && item.start.size() > 0
-             && item.start.size() <= 64
-             && item.start.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})')
-             && item.stop is string
-             && item.stop.size() > 0
-             && item.stop.size() <= 64
-             && item.stop.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})')
-             && (item.type == 'create'
-                  ? !item.keys().hasAny(['entryId'])
-                  : (item.keys().hasAll(['entryId'])
-                     && item.entryId is int
-                     && item.entryId > 0));
-    }
-
-    // The one client-creatable queue row: the deterministic row written in
-    // the same batch that clears that exact timer. A full claim quota must
-    // not make an offline stop roll its book timer back, so the remote-call
-    // quota is not consulted here; the row counter is (see the match).
-    function validAtomicTimerStop(userId, queueId) {
-      let item = request.resource.data;
-      let bookId = item.get('bookId', '');
-      let path = /databases/$(database)/documents/users/$(userId)/books/$(bookId);
-      let claimPath = /databases/$(database)/documents/users/$(userId)/timerLifecycle/current;
-      let before = get(path).data;
-      let after = getAfter(path).data;
-      let timer = before.get('activeTimer', null);
-      let beforeClaim = get(claimPath).data;
-      let afterClaim = getAfter(claimPath).data;
-      return item.keys().hasAll(['bookId'])
-             && item.timerClaimVersion == 1
-             && queueId == bookId + '_' + item.start
-             && exists(path)
-             && ((item.type == 'create'
-                  && validLocalTimer(timer)
-                  && timer.start == item.start
-                  && localClaimMatchesTimer(beforeClaim, bookId, timer)
-                  && after.get('activeTimer', null) == null
-                  && validClearedTimerClaim(afterClaim, beforeClaim))
-                 || (item.type == 'stop'
-                     && validRemoteTimer(timer)
-                     && timer.entryId == item.entryId
-                     && timer.start == item.start
-                     && validRemoteTimerClaim(beforeClaim)
-                     && beforeClaim.bookId == bookId
-                     && beforeClaim.entryId == timer.entryId
-                     && beforeClaim.start == timer.start
-                     && validStoppingTimer(after.activeTimer)
-                     && after.activeTimer.queueId == queueId
-                     && validStoppingTimerClaim(afterClaim)
-                     && afterClaim.bookId == bookId
-                     && afterClaim.entryId == after.activeTimer.entryId
-                     && afterClaim.start == after.activeTimer.start
-                     && afterClaim.queueId == after.activeTimer.queueId));
-    }
-
-    // A row the server deferred (quota window full) carries the
-    // server-pinned end of that window; no retry marker before it, so a
-    // deferred row costs one delivery per window instead of six. The
-    // trigger only stamps pending rows and clears the stamp on every
-    // transition, but the gate covers every branch rather than trust that.
-    function togglRetryWindowOpen() {
-      return togglDeferralEnded()
-             && (resource.data.status == 'error'
-             || (resource.data.status == 'pending'
-                 && resource.data.createdAt is timestamp
-                 && resource.data.createdAt
-                    < request.time - duration.value(600, 's'))
-             || (resource.data.status == 'processing'
-                 && resource.data.claimedAt is timestamp
-                 && resource.data.claimedAt
-                    < request.time - duration.value(21600, 's')));
-    }
-
-    function togglDeferralEnded() {
-      return !resource.data.keys().hasAny(['deferredUntil'])
-             || (resource.data.deferredUntil is timestamp
-                 && resource.data.deferredUntil <= request.time);
-    }
-
-    // A pending retry marker suppresses duplicate Eventarc deliveries during
-    // the normal lost-event recovery window. If no function claims it, let a
-    // later sweep refresh the timestamp so the unchanged pending row emits a
-    // new write event. The strict boundary matches the client sweep.
-    function togglRetryMarkerOpen() {
-      return !resource.data.keys().hasAny(['retryRequestedAt'])
-             || (resource.data.retryRequestedAt is timestamp
-                 && resource.data.retryRequestedAt
-                    < request.time - duration.value(600, 's'));
-    }
-
-    // Status-only mirror written by toggl-savetoken (SEC-004): the
-    // credential itself lives in the `secrets` database, which client
-    // rules deny outright and this engine cannot reach either (get()
-    // reads the database it runs in). The gate checks that the server
-    // recorded a connection, not the credential; the pre-SEC-004 shape
-    // (with apiToken) fails hasOnly, so a queue create against an
-    // unmigrated account refuses rather than trusting a stale token.
-    function togglConfigured(userId) {
-      let path = /databases/$(database)/documents/users/$(userId);
-      let toggl = get(path).data.get('toggl', null);
-      return exists(path)
-             && get(path).data.get("timeTracking", {"provider":"toggl"}).provider == "toggl"
-             && toggl is map
-             && toggl.keys().hasAll(['workspaceId', 'projectId', 'connectedAt'])
-             && toggl.keys().hasOnly(['workspaceId', 'projectId', 'connectedAt'])
-             && toggl.workspaceId is int
-             && toggl.workspaceId > 0
-             && toggl.projectId is int
-             && toggl.projectId > 0
-             && toggl.connectedAt is timestamp;
-    }
-
-    // Mirrors functions/src/togglQueueLimits.ts (TOGGL_QUEUE_ROW_LIMIT,
-    // TOGGL_QUEUE_WINDOW_MS) and the shape applyQuota writes. Only the Admin
-    // SDK can write the counter, so a malformed document is a server bug and
-    // fails closed here; a missing or expired one is an open window.
-    function togglQueueRowsAvailable(userId) {
-      let path = /databases/$(database)/documents/users/$(userId)/functionQuotas/togglQueueRows;
-      return !exists(path)
-             || (get(path).data.keys().hasAll(['windowStartedAt', 'count'])
-                 && get(path).data.keys().hasOnly(['windowStartedAt', 'count'])
-                 && get(path).data.windowStartedAt is timestamp
-                 && get(path).data.count is int
-                 && get(path).data.count >= 0
-                 && (get(path).data.windowStartedAt
-                       <= request.time - duration.value(3600, 's')
-                     || get(path).data.count < 60));
     }
 
     // A separate marker opts an already-public profile into search. Keeping

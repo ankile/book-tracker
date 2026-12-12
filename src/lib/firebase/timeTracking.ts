@@ -1,15 +1,34 @@
 import {
+  collection,
   doc,
   getDocFromServer,
+  getDocsFromServer,
+  limit,
   onSnapshot,
+  query,
   waitForPendingWrites,
+  where,
   writeBatch,
 } from "firebase/firestore";
 import type { Unsubscribe } from "firebase/firestore";
 import { FirebaseError } from "firebase/app";
 import { db } from "./db.ts";
 import { auth } from "./auth.ts";
-import { timerAccept, timerClear, timerReplace } from "./functions.ts";
+import {
+  timerAccept,
+  timerAcknowledge,
+  timerClear,
+  timerReplace,
+} from "./functions.ts";
+import { acceptWarmupSettled } from "./timerWarmup.ts";
+import {
+  clockProbe,
+  clockRequest,
+  installId,
+  knownClockOffset,
+  rememberClockSample,
+  serverNow,
+} from "./timerClock.ts";
 import {
   listOutbox,
   putOutbox,
@@ -20,6 +39,8 @@ import type { OutboxRecord } from "./timerOutbox.ts";
 import {
   claimV2,
   decodeTimerControls,
+  deviceOffset,
+  stopClockFields,
   decodeTimerIntent,
   idleV2,
   initialQueue,
@@ -29,8 +50,10 @@ import {
 } from "../../../shared/timeTracking.ts";
 import type {
   Connection,
+  StopClock,
   TimerControls,
   TimerIntent,
+  TimerStartClock,
   TimerV2,
   TimerInterval,
 } from "../../../shared/timeTracking.ts";
@@ -38,7 +61,10 @@ import {
   decodeTimeTrackingResponse,
   wireRecord,
 } from "../../../shared/time-tracking-api.ts";
-import type { TimeTrackingContext } from "../../../shared/time-tracking-api.ts";
+import type {
+  TimeTrackingContext,
+  TimeTrackingEntry,
+} from "../../../shared/time-tracking-api.ts";
 import { addError } from "../stores/errors.ts";
 
 export function isTimerV2(timer: unknown): timer is TimerV2 {
@@ -52,7 +78,7 @@ export function watchTimerControls(
     doc(db, "configuration", "timeTracking"),
     { includeMetadataChanges: true },
     (snap) => {
-      // An empty cache is not a server decision to use the legacy writer.
+      // An empty cache is not a server decision that Threeggle is off.
       // Wait for confirmation, or use a real configuration cached earlier.
       if (!snap.exists() && snap.metadata.fromCache) return;
       next(decodeTimerControls(snap.data()));
@@ -131,7 +157,13 @@ function commitLocal(row: OutboxRecord): Promise<void> {
     book = doc(db, "users", row.uid, "books", intent.bookId),
     claim = doc(db, "users", row.uid, "timerLifecycle", "current");
   const batch = writeBatch(db),
-    now = Date.now();
+    now = Date.now(),
+    // The batch may reach the server long after this commit, so the server
+    // cannot measure this device's clock from it; it carries this device's
+    // offset as last measured (timerClock.ts), or none.
+    live = knownClockOffset(),
+    install = installId();
+  let stopClock: StopClock | null = null;
   if (intent.action === "start") {
     const timer: TimerV2 = {
       version: 2,
@@ -145,12 +177,24 @@ function commitLocal(row: OutboxRecord): Promise<void> {
       queueId: null,
       errorCode: null,
     };
-    batch.update(book, { activeTimer: timer });
+    // Another device may stop this timer: the book keeps the offset of the
+    // clock that stamped the start, beside the timer (TimerStartClock).
+    const startClock: TimerStartClock | null =
+      live === null
+        ? null
+        : { timerId: intent.timerId, startClockOffset: live, installId: install };
+    batch.update(book, { activeTimer: timer, activeTimerClock: startClock });
     batch.set(claim, claimV2(intent.bookId, timer));
   } else {
     const timer = row.timer;
     if (!timer)
       throw new Error("A stop operation must preserve the timer it stopped.");
+    // The end is this device's tap; the start the starting device's.
+    if (intent.action === "stop")
+      stopClock = {
+        clockOffset: deviceOffset(row.startClock, live, install),
+        startClockOffset: row.startClock?.startClockOffset ?? null,
+      };
     if (timer.remote !== null && intent.action === "stop") {
       const stopping: TimerV2 = {
         ...timer,
@@ -162,7 +206,7 @@ function commitLocal(row: OutboxRecord): Promise<void> {
       batch.update(book, { activeTimer: stopping });
       batch.set(claim, claimV2(intent.bookId, stopping));
     } else {
-      batch.update(book, { activeTimer: null });
+      batch.update(book, { activeTimer: null, activeTimerClock: null });
       batch.set(
         claim,
         idleV2(intent.bookId, { ...timer, operationId: intent.operationId }),
@@ -175,10 +219,12 @@ function commitLocal(row: OutboxRecord): Promise<void> {
       );
   }
   // Store the full canonical intent: an acknowledgement cannot authorize a
-  // second body that happens to reuse the same ID.
+  // second body that happens to reuse the same ID. A stop's clocks go here,
+  // where the worker reads them, never on the queue row (shared/timeTracking.ts).
   batch.set(doc(db, "users", row.uid, "timerOperations", intent.operationId), {
     ...operationAck(intent, now),
     intent,
+    ...(stopClock === null ? {} : stopClockFields(stopClock)),
   });
   return batch.commit();
 }
@@ -186,10 +232,24 @@ async function sendRow(row: OutboxRecord): Promise<void> {
   belongs(row.uid);
   if (row.method === "batch") return commitLocal(row);
   if (row.method === "accept") {
-    await timerAccept({
+    // A call sent while the warm-up is in flight would boot a second
+    // instance; the warm one answers sooner.
+    await acceptWarmupSettled();
+    // The clock fields let the server correct this device's times by its
+    // clock offset, as it stands now, even on a replay hours after the tap.
+    const probe = clockProbe();
+    const live = knownClockOffset();
+    const reply = await timerAccept({
       intent: row.intent,
       expectedRunning: row.expectedRunning,
+      ...clockRequest(
+        probe,
+        row.intent.action === "start"
+          ? live
+          : deviceOffset(row.startClock, live, installId()),
+      ),
     });
+    rememberClockSample(reply.data, probe);
     return;
   }
   if (row.method === "clear") {
@@ -387,6 +447,18 @@ async function deliverSavedOperation(
       }
     });
 }
+// The server starts an accepted start at its own clock, not at the tap. A
+// start still unsent minutes after the tap is not what the reader asked for,
+// so it goes to recovery instead of starting a timer hours late. A stop
+// carries its own end and replays at any age.
+export const START_REPLAY_MS = 2 * 60 * 1000;
+function staleStart(row: OutboxRecord, now: number): boolean {
+  return (
+    row.method === "accept" &&
+    row.intent.action === "start" &&
+    now - Date.parse(row.intent.start) > START_REPLAY_MS
+  );
+}
 export async function reconcileTimerOutbox(uid: string): Promise<void> {
   if (!navigator.onLine) return;
   await withTimerLock(uid, async () => {
@@ -407,6 +479,13 @@ export async function reconcileTimerOutbox(uid: string): Promise<void> {
         continue;
       }
       if (row.state === "recovery") continue;
+      if (staleStart(row, Date.now())) {
+        await putOutbox({ ...row, state: "recovery", errorCode: "stale_start" });
+        addError(
+          `Reading “${row.intent.description}” was not started: the start could not be sent within two minutes. Start it again if you are still reading.`,
+        );
+        continue;
+      }
       try {
         await sendRow(row);
       } catch (error) {
@@ -428,18 +507,143 @@ export async function reconcileTimerOutbox(uid: string): Promise<void> {
     }
   });
 }
+// Threeggle refuses a start whose expectedRunning no longer matches its
+// running activity, atomically and with that activity in the receipt. The
+// accept callable records the receipt before it returns, so a start it
+// accepted reads it here: the running activity when the start was refused
+// as running_changed, otherwise null. The tap holds its button while it
+// reads, so the read is bounded, and a read that fails or times out is
+// "unknown": the start may well be running, and the recovery pass surfaces
+// a real refusal (surfaceRefusedStarts).
+export const RECEIPT_TIMEOUT_MS = 5_000;
+const receiptTimeout = new Error("The receipt read timed out.");
+export async function refusedStart(
+  uid: string,
+  operationId: string,
+): Promise<{ current: TimeTrackingEntry | null } | null | "unknown"> {
+  belongs(uid);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(receiptTimeout),
+      RECEIPT_TIMEOUT_MS,
+    );
+  });
+  const result = await Promise.race([
+    getDocFromServer(doc(db, "users", uid, "timeTrackingResults", operationId)),
+    deadline,
+  ]).then(
+    (snap) => snap,
+    // Only a read that did not come back is "unknown"; a refused or broken
+    // one is a bug and is thrown.
+    (error: unknown) => {
+      if (error === receiptTimeout || (error instanceof FirebaseError && error.code === "unavailable")) return null;
+      throw error;
+    },
+  ).finally(() => clearTimeout(timer));
+  if (result === null) return "unknown";
+  if (!result.exists() || result.get("response") === undefined) return null;
+  const response = decodeTimeTrackingResponse(result.get("response"));
+  if (response.ok || response.error.code !== "running_changed") return null;
+  const details = response.error.details;
+  if (details === undefined || !("current" in details))
+    throw new Error("Threeggle refused the start without its running activity.");
+  return { current: details.current };
+}
+// Start operations a live tap (startTimerV2) still owns: it reads their
+// receipt, acknowledges a refusal and prompts to switch itself, so the
+// recovery pass must not also report them.
+export const startsInFlight = new Set<string>();
+// A running_changed refusal the tap that sent the start never saw: its
+// delivery hit the client deadline, a concurrent replay delivered it, or the
+// receipt could not be read. Nothing started remotely and the server cleared
+// the starting timer, but logs no issue for it (an expected answer to a
+// stale snapshot). So the reader learns what Threeggle was tracking here,
+// and the row is settled as the tap would have. It is not started again: a
+// background pass long after the tap must not start or switch a timer.
+//
+// Only a refusal of a tap from the last day is still news. Older ones (the
+// first pass after this shipped would otherwise find every historical one)
+// stay unacknowledged in the Settings recovery list, and cannot crowd a new
+// one out of the limit. A start row is only ever created by the accept
+// callable, so its createdAt is the server's clock at acceptance, and the
+// cutoff is put on the server's clock too (serverNow).
+export const REFUSAL_RECENT_MS = 24 * 60 * 60 * 1000;
+export async function surfaceRefusedStarts(
+  uid: string,
+  now = serverNow(),
+): Promise<void> {
+  belongs(uid);
+  const since = now - REFUSAL_RECENT_MS;
+  const rows = await getDocsFromServer(
+    query(
+      collection(db, "users", uid, "timeTrackingQueue"),
+      where("errorCode", "==", "running_changed"),
+      where("resolution", "==", null),
+      where("createdAt", ">=", since),
+      limit(20),
+    ),
+  );
+  for (const snap of rows.docs) {
+    const row = decodeQueueV2(snap.data());
+    if (row.intent.action !== "start" || row.status !== "terminal") continue;
+    if (startsInFlight.has(row.intent.operationId)) continue;
+    const refused = await refusedStart(uid, row.intent.operationId);
+    if (refused === "unknown") continue; // the next pass reads it again
+    if (refused === null)
+      throw new Error("A refused timer start has no refusal receipt.");
+    // The banner goes first: an acknowledge that lands but times out on
+    // the client would otherwise lose it, and the next pass would no longer
+    // find the row. A failed acknowledge costs at most a repeat.
+    addError(
+      refused.current === null
+        ? `Reading “${row.intent.description}” did not start because Threeggle's activity changed. Start it again if you are still reading.`
+        : `Threeggle was tracking “${refused.current.description}”, so reading “${row.intent.description}” did not start. Start it again to switch.`,
+    );
+    await timerAcknowledge({
+      operationId: row.intent.operationId,
+      remoteChecked: true,
+    });
+  }
+}
+// Whether a legacy togglQueue row offers its acknowledge button: a create
+// the server's acknowledgeLegacyTogglFailure would accept, which enforces
+// it. Its claimedAt is the server's clock, so `now` is too (serverNow).
+export function legacyAcknowledgeable(
+  get: (field: string) => unknown,
+  now: number,
+): boolean {
+  const state = get("status"),
+    attempts = get("attempts"),
+    claimed = get("claimedAt");
+  const capped = typeof attempts === "number" && attempts >= 5;
+  const stale =
+    typeof claimed === "object" &&
+    claimed !== null &&
+    "toMillis" in claimed &&
+    typeof claimed.toMillis === "function" &&
+    claimed.toMillis() < now - 21600000;
+  return (
+    get("type") === "create" &&
+    (state === "outcome-unknown" ||
+      (state === "error" && capped) ||
+      (state === "processing" && capped && stale))
+  );
+}
 export function pendingOperation(
   uid: string,
   intent: TimerIntent,
   method: OutboxRecord["method"],
   timer: TimerV2 | null = null,
   expectedRunning: OutboxRecord["expectedRunning"] = null,
+  startClock: TimerStartClock | null = null,
 ): OutboxRecord {
   return {
     uid,
     id: intent.operationId,
     intent,
     timer,
+    startClock,
     method,
     expectedRunning,
     sourceId: null,

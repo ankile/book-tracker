@@ -9,11 +9,12 @@ import {Timestamp, getFirestore, type QuerySnapshot} from 'firebase-admin/firest
 import {externalIndexDigestInput} from '../shared/catalogIdentity.ts';
 import {scanCatalog} from '../shared/catalogScan.ts';
 import type {AdminCatalogOperation} from '../src/lib/interfaces/catalog.ts';
+import {emulatorPorts} from '../src/lib/firebase/emulatorPorts.ts';
 
 const PROJECT_ID = 'book-tracker-d8f24';
 const ADMIN_UID = '1Cf0CaNfgnVSvTrF5dYjzRd9Xri2';
 const PASSWORD = 'valid-test-password';
-const FUNCTIONS_ORIGIN = `http://127.0.0.1:5001/${PROJECT_ID}/europe-west1`;
+const FUNCTIONS_ORIGIN = `http://127.0.0.1:${emulatorPorts(process.env).functions}/${PROJECT_ID}/europe-west1`;
 
 // Every callable enforces App Check (SEC-068). The Functions emulator skips
 // token verification and unsafe-decodes whatever JWT the header carries, so
@@ -30,8 +31,8 @@ function emulatorAppCheckToken(): string {
 }
 
 function requireLocalEmulators(): void {
-  assert.match(process.env.FIRESTORE_EMULATOR_HOST ?? '', /^(?:127\.0\.0\.1|localhost):8080$/);
-  assert.match(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '', /^(?:127\.0\.0\.1|localhost):9099$/);
+  assert.match(process.env.FIRESTORE_EMULATOR_HOST ?? '', /^(?:127\.0\.0\.1|localhost):\d+$/);
+  assert.match(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '', /^(?:127\.0\.0\.1|localhost):\d+$/);
 }
 
 const workInput = (title: string, authorId: string) => ({
@@ -79,7 +80,7 @@ test('all admin catalog operations use real callable transactions and preserve p
   });
   await db.doc(`users/${ADMIN_UID}`).set({uid: ADMIN_UID});
   const clientAuth = getAuth(clientApp);
-  connectAuthEmulator(clientAuth, 'http://127.0.0.1:9099', {disableWarnings: true});
+  connectAuthEmulator(clientAuth, `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`, {disableWarnings: true});
   await signInWithEmailAndPassword(clientAuth, adminEmail, PASSWORD);
 
   async function callable<T>(name: string, data: unknown): Promise<T> {
@@ -633,7 +634,7 @@ test('a Word Counter estimate is stored on the reader\'s linked edition', async 
     email: readerEmail, password: PASSWORD, emailVerified: true,
   });
   const clientAuth = getAuth(clientApp);
-  connectAuthEmulator(clientAuth, 'http://127.0.0.1:9099', {disableWarnings: true});
+  connectAuthEmulator(clientAuth, `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`, {disableWarnings: true});
   await signInWithEmailAndPassword(clientAuth, readerEmail, PASSWORD);
 
   const authorId = `word-author-${suffix}`;

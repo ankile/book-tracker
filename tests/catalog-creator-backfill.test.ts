@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Timestamp } from 'firebase-admin/firestore';
 
-import { planCatalogCreators, type CreatorBook, type CreatorInput } from '../catalog-creator-backfill.ts';
+import { planCatalogCreators, type CreatorBook, type CreatorInput } from '../scripts/migrations/catalog-creator-backfill.ts';
 
 const book = (uid: string, bookId: string, at: number, data: Record<string, unknown>): CreatorBook => ({
   uid, bookId, data: { createdAt: Timestamp.fromMillis(at), workId: null, editionId: null, ...data },

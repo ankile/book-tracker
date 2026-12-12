@@ -8,15 +8,12 @@ import {
   decodeBook,
   decodeBookUpdate,
   decodeCatalogAuthor,
-  decodeLiveQueueSweepItem,
   decodePlanEntry,
   decodeReadingPlanSettings,
   decodeProfile,
   decodeProfileDiscovery,
   decodeProfileView,
   profileView,
-  decodeQueueSweepBatch,
-  decodeQueueSweepItem,
   decodeUser,
 } from '../src/lib/firebase/decoders.ts';
 
@@ -470,193 +467,6 @@ test('book decoder rejects malformed timer lifecycle data', () => {
   );
 });
 
-const queueData = (overrides: Record<string, unknown> = {}) => ({
-  type: 'create',
-  bookTitle: 'Typed Boundaries',
-  start: '2026-08-24T12:00:00.000Z',
-  stop: '2026-08-24T12:20:00.000Z',
-  status: 'pending',
-  createdAt,
-  ...overrides,
-});
-
-test('queue decoder accepts changed retries and terminal uncertain creates', () => {
-  const expiresAt = Timestamp.fromMillis(Date.now() + 90 * 24 * 60 * 60 * 1000);
-  const retried = decodeQueueSweepItem('retry', queueData({
-    retryRequestedAt: updatedAt,
-    attempts: 1,
-    claimedAt: createdAt,
-    expiresAt,
-    error: 'transient',
-  }), 'users/owner/togglQueue/retry');
-  assert.equal(retried.retryRequestedAt, updatedAt);
-
-  const uncertain = decodeQueueSweepItem('uncertain', queueData({
-    status: 'outcome-unknown',
-    attempts: 1,
-    claimedAt: createdAt,
-    error: 'POST outcome unknown',
-  }), 'users/owner/togglQueue/uncertain');
-  assert.equal(uncertain.status, 'outcome-unknown');
-  assert.equal(uncertain.deferredUntil, null);
-  // A server-deferred pending row carries the end of its quota window; the
-  // claim clears it, so any other status with the stamp is corrupt.
-  const deferredUntil = Timestamp.fromMillis(Date.now() + 60 * 60 * 1000);
-  const deferred = decodeQueueSweepItem('deferred', queueData({
-    deferredUntil,
-    expiresAt,
-  }), 'users/owner/togglQueue/deferred');
-  assert.equal(deferred.deferredUntil, deferredUntil);
-  assert.equal(deferred.deferrals, 0);
-  assert.equal(decodeQueueSweepItem('deferred-thrice', queueData({
-    deferredUntil, deferrals: 3,
-  }), 'users/owner/togglQueue/deferred-thrice').deferrals, 3);
-  assert.throws(
-    () => decodeQueueSweepItem('deferrals-bad', queueData({deferrals: -1}), 'users/owner/togglQueue/deferrals-bad'),
-    /deferrals.*non-negative/,
-  );
-  assert.throws(
-    () => decodeQueueSweepItem('deferred-error', queueData({
-      status: 'error',
-      attempts: 1,
-      claimedAt: createdAt,
-      error: 'transient',
-      deferredUntil,
-    }), 'users/owner/togglQueue/deferred-error'),
-    /a deferral only on a pending queue item/,
-  );
-  assert.throws(
-    () => decodeQueueSweepItem('deferred-bad', queueData({
-      deferredUntil: 'soon',
-    }), 'users/owner/togglQueue/deferred-bad'),
-    /deferredUntil.*Firestore Timestamp/,
-  );
-  assert.throws(
-    () => decodeQueueSweepItem('bad-expiry', queueData({
-      retryRequestedAt: updatedAt,
-      attempts: 1,
-      claimedAt: createdAt,
-      expiresAt: 'later',
-      error: 'transient',
-    }), 'users/owner/togglQueue/bad-expiry'),
-    /expiresAt.*Firestore Timestamp/,
-  );
-});
-
-test('queue decoder accepts pre-migration retry metadata and oversized errors', () => {
-  const legacyPending = decodeQueueSweepItem('legacy-pending', queueData({
-    attempts: 1,
-    claimedAt: createdAt,
-    error: 'legacy failure',
-  }), 'users/owner/togglQueue/legacy-pending');
-  assert.equal(legacyPending.retryRequestedAt, null);
-
-  const oversized = 'x'.repeat(2_000);
-  const legacyError = decodeQueueSweepItem('legacy-error', queueData({
-    status: 'error',
-    attempts: 1,
-    claimedAt: createdAt,
-    error: oversized,
-  }), 'users/owner/togglQueue/legacy-error');
-  assert.equal(legacyError.error, oversized.slice(0, 1000));
-
-  const staleProcessing = decodeQueueSweepItem('legacy-processing', queueData({
-    status: 'processing',
-    attempts: 1,
-    claimedAt: createdAt,
-    error: 'retained by an old claim',
-  }), 'users/owner/togglQueue/legacy-processing');
-  assert.equal(staleProcessing.status, 'processing');
-});
-
-test('queue batch decoding isolates a malformed row from repairable rows', () => {
-  const decoded = decodeQueueSweepBatch([
-    {id: 'healthy', value: queueData(), path: 'users/owner/togglQueue/healthy'},
-    {
-      id: 'malformed',
-      value: queueData({type: 'invalid'}),
-      path: 'users/owner/togglQueue/malformed',
-    },
-    {
-      id: 'legacy',
-      value: queueData({attempts: 1, claimedAt: createdAt}),
-      path: 'users/owner/togglQueue/legacy',
-    },
-  ]);
-  assert.deepEqual(decoded.items.map((item) => item.id), ['healthy', 'legacy']);
-  assert.deepEqual(decoded.invalidIds, ['malformed']);
-});
-
-test('live queue decoding skips terminal races and fresh corruption', () => {
-  assert.equal(decodeLiveQueueSweepItem('synced', queueData({
-    status: 'synced',
-    attempts: 1,
-    claimedAt: createdAt,
-    entryId: 42,
-  }), 'users/owner/togglQueue/synced'), null);
-  assert.equal(decodeLiveQueueSweepItem(
-    'malformed',
-    queueData({type: 'invalid'}),
-    'users/owner/togglQueue/malformed',
-  ), null);
-  assert.equal(decodeLiveQueueSweepItem(
-    'healthy',
-    queueData(),
-    'users/owner/togglQueue/healthy',
-  )?.id, 'healthy');
-});
-
-test('queue decoder accepts correlated book ids and rejects invalid document ids', () => {
-  const correlated = decodeQueueSweepItem('correlated', queueData({
-    bookId: 'book-123',
-  }), 'users/owner/togglQueue/correlated');
-  assert.equal(correlated.bookId, 'book-123');
-  assert.throws(
-    () => decodeQueueSweepItem('invalid-book', queueData({
-      bookId: 'books/123',
-    }), 'users/owner/togglQueue/invalid-book'),
-    /one Firestore document id/,
-  );
-});
-
-test('queue decoder rejects outcome-unknown stop operations', () => {
-  assert.throws(
-    () => decodeQueueSweepItem('stop', queueData({
-      type: 'stop',
-      entryId: 42,
-      status: 'outcome-unknown',
-      attempts: 1,
-      claimedAt: createdAt,
-      error: 'invalid lifecycle',
-    }), 'users/owner/togglQueue/stop'),
-    /only for a create operation/,
-  );
-});
-
-test('queue decoder rejects malformed lifecycle metadata', () => {
-  assert.throws(
-    () => decodeQueueSweepItem('negative', queueData({
-      status: 'processing',
-      attempts: -1,
-      claimedAt: createdAt,
-    }), 'users/owner/togglQueue/negative'),
-    /non-negative/,
-  );
-  assert.throws(
-    () => decodeQueueSweepItem('unclaimed', queueData({
-      status: 'processing',
-      attempts: 1,
-    }), 'users/owner/togglQueue/unclaimed'),
-    /claim metadata/,
-  );
-  assert.throws(
-    () => decodeQueueSweepItem('invalid-time', queueData({
-      start: 'today',
-    }), 'users/owner/togglQueue/invalid-time'),
-    /ISO timestamp/,
-  );
-});
-
 test('update decoder enforces the pagesRead arithmetic invariant', () => {
   const correction = decodeBookUpdate('page-count-clamp', {
     owner,
@@ -736,4 +546,43 @@ test('reading plan settings decoder bounds the override', () => {
   assert.equal(decodeReadingPlanSettings({ dailyMinutesOverride: null, updatedAt }, 'p').dailyMinutesOverride, null);
   assert.throws(() => decodeReadingPlanSettings({ dailyMinutesOverride: 0, updatedAt }, 'p'), /positive number/);
   assert.throws(() => decodeReadingPlanSettings({ dailyMinutesOverride: 45, updatedAt, extra: 1 }, 'p'), /only keys/);
+});
+
+// Word Counter calls the catalog-setwordestimate callable with the payload
+// its own builder emits (test-fixtures/word-counter-setwordestimate.json
+// says where each part comes from). The server decoder must accept those
+// payloads unchanged, and the fixture must carry exactly the validator's
+// keys, so a field renamed or added on either side fails here.
+test("the server's setwordestimate decoder accepts Word Counter's payloads verbatim", async () => {
+  const { registerHooks } = await import('node:module');
+  const { readFile } = await import('node:fs/promises');
+  const functionsSrc = new URL('../functions/src/', import.meta.url).href;
+  // functions/src imports ../shared extensionless through its build-time
+  // copy (functions/src/shared); point those at the repository's shared/.
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.startsWith(functionsSrc) && specifier.startsWith('./shared/')) {
+        return next(new URL(`../shared/${specifier.slice('./shared/'.length)}.ts`, import.meta.url).href, context);
+      }
+      const resolved = next(specifier, context);
+      return resolved.url.startsWith(functionsSrc) ? { ...resolved, format: 'module-typescript' } : resolved;
+    },
+  });
+  const decoders = await import(new URL('../functions/src/decoders.ts', import.meta.url).href) as {
+    decodeSetWordEstimateRequest(value: unknown): unknown;
+  };
+  const fixture = JSON.parse(await readFile(
+    new URL('../test-fixtures/word-counter-setwordestimate.json', import.meta.url),
+    'utf8',
+  )) as { validatorFields: string[]; payloads: Record<string, unknown>[] };
+
+  assert.ok(fixture.payloads.length >= 2);
+  for (const payload of fixture.payloads) {
+    assert.deepEqual(Object.keys(payload).sort(), [...fixture.validatorFields].sort());
+    assert.deepEqual(decoders.decodeSetWordEstimateRequest(payload), payload);
+  }
+  // Both optional blocks travel as explicit nulls, never as absent keys.
+  assert.ok(fixture.payloads.some((payload) => payload.readability === null));
+  assert.ok(fixture.payloads.some((payload) => payload.vocabulary === null));
+  assert.throws(() => decoders.decodeSetWordEstimateRequest({ ...fixture.payloads[0], source: 'word-counter' }));
 });

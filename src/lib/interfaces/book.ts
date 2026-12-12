@@ -1,4 +1,4 @@
-import type {TimerV2} from '../../../shared/timeTracking.ts';
+import type {TimerStartClock, TimerV2} from '../../../shared/timeTracking.ts';
 import type { DocumentReference, Timestamp } from 'firebase/firestore';
 import type { LegacyEmbeddedAuthor } from './author.ts';
 import type { CatalogLink } from './catalog.ts';
@@ -72,6 +72,9 @@ interface BookBase extends BookMetadata, CatalogLink {
   createdAt: Timestamp;
   updatedAt: Timestamp;
   activeTimer: ActiveTimer | null;
+  // The running v2 local timer's start clock (shared/timeTracking.ts
+  // TimerStartClock), or null: none, another timer's, or a remote timer.
+  activeTimerClock: TimerStartClock | null;
 }
 
 export interface CurrentBook extends BookBase {
@@ -97,7 +100,3 @@ export interface LegacyEmbeddedAuthorsBook extends LegacyBookBase {
 }
 
 export type Book = CurrentBook | LegacyStringAuthorBook | LegacyEmbeddedAuthorsBook;
-
-export function isTogglTimer(timer: ActiveTimer): timer is TogglActiveTimer {
-  return !('state' in timer) && 'entryId' in timer && timer.entryId !== undefined;
-}

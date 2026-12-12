@@ -9,7 +9,9 @@ const pageSource = readFileSync('src/routes/+page.svelte', 'utf8');
 test('the main page offers the first book only once the whole library has loaded empty', () => {
   // Whole library, not the unfinished subset BookList shows: "no books
   // whatsoever" is the condition.
-  assert.match(pageSource, /Database\.getAllBooks\(current\.uid\)/);
+  assert.match(pageSource, /Database\.getAllBooks\(userId\)/);
+  // Keyed on the uid: a re-emitted user object must not restart the listener.
+  assert.match(pageSource, /const userId = \$derived\(\$user\?\.uid\);/);
   // undefined is the not-yet-loaded sentinel; the button must not flash
   // over a list that is still loading.
   assert.match(pageSource, /allBooks !== undefined && allBooks\.length === 0/);

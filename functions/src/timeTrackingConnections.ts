@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
-import type { Transaction } from "firebase-admin/firestore";
+import type { DocumentSnapshot, Transaction } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v1/https";
 import { assertLiveAccount } from "./callerGuards";
 import { consumeQuota } from "./quota";
@@ -32,6 +32,14 @@ export async function timerCredential(
       : await credentialRef(uid, connection.revision).get();
   const token: unknown = doc.get("apiToken");
   return typeof token === "string" && token.length > 0 ? token : null;
+}
+// The secrets database is a separate Firestore client with its own gRPC
+// channel, so warming only the default database left the first credential
+// read of a fresh instance paying the channel setup (~200 ms) inside the
+// tap. Reading the caller's credential parent opens that channel without
+// needing the connection revision or loading the token.
+export async function warmCredentialStore(uid: string): Promise<void> {
+  await secrets.doc(`timeTrackingTokens/${uid}`).get();
 }
 export async function assertConnectionIdle(
   tx: Transaction,
@@ -72,12 +80,12 @@ export async function assertConnectionIdle(
     );
   }
 }
-export async function assertCurrentConnection(
-  tx: Transaction,
-  uid: string,
+// The judgement of assertCurrentConnection on a user snapshot the caller
+// already read, so a transaction can fetch it in its single getAll.
+export function assertConnectionSnapshot(
+  user: DocumentSnapshot,
   expected: Connection,
-): Promise<void> {
-  const user = await tx.get(db.doc(`users/${uid}`));
+): void {
   assertLiveAccount(user.exists, user.get("deletedAt"));
   if (!sameConnection(effectiveConnection(user.data()), expected))
     throw new HttpsError(
@@ -85,17 +93,12 @@ export async function assertCurrentConnection(
       "The time tracking connection changed. Reload before continuing.",
     );
 }
-export async function assertLegacyDestination(
+export async function assertCurrentConnection(
   tx: Transaction,
   uid: string,
+  expected: Connection,
 ): Promise<void> {
-  const user = await tx.get(db.doc(`users/${uid}`));
-  assertLiveAccount(user.exists, user.get("deletedAt"));
-  if (effectiveConnection(user.data()).provider !== "toggl")
-    throw new HttpsError(
-      "failed-precondition",
-      "Toggl is not the selected time tracking app.",
-    );
+  assertConnectionSnapshot(await tx.get(db.doc(`users/${uid}`)), expected);
 }
 export async function connectionQuota(uid: string): Promise<void> {
   const user = await db.doc(`users/${uid}`).get();
@@ -112,17 +115,31 @@ export async function connectionQuota(uid: string): Promise<void> {
       "Too many connection requests. Try again later.",
     );
 }
+// A throttled or failing Threeggle is an outage, not a refusal: the client
+// falls back to a durable local timer on `unavailable`, but treats
+// `failed-precondition` as a broken connection the reader must fix.
+function threeggleOutage(code: string): HttpsError {
+  return new HttpsError(
+    "unavailable",
+    "Threeggle is unavailable right now. Try again shortly.",
+    { code },
+  );
+}
 export async function inspectThreeggle(token: string, includeProjects = true) {
   const response = await threeggleRequest(token, {
     client: "book-tracker",
     action: "context",
   });
-  if (!response.response.ok)
+  if (!response.response.ok) {
+    const code = response.response.error.code;
+    if (response.status === 429 || response.status >= 500)
+      throw threeggleOutage(code);
     throw new HttpsError(
       "failed-precondition",
       "Threeggle refused this timer connection.",
-      { code: response.response.error.code },
+      { code },
     );
+  }
   const context = response.response.result;
   if (
     !("serviceId" in context) ||
@@ -137,10 +154,15 @@ export async function inspectThreeggle(token: string, includeProjects = true) {
     client: "book-tracker",
     action: "projects",
   });
+  if (
+    !projects.response.ok &&
+    (projects.status === 429 || projects.status >= 500)
+  )
+    throw threeggleOutage(projects.response.error.code);
   if (!projects.response.ok || !("projects" in projects.response.result))
     throw new HttpsError(
       "failed-precondition",
-      "Threeggle projects are unavailable.",
+      "Threeggle did not return its projects.",
     );
   return { context, projects: projects.response.result.projects };
 }
@@ -268,10 +290,7 @@ export async function activateConnection(
         const controls = decodeTimerControls(
           (await tx.get(db.doc("configuration/timeTracking"))).data(),
         );
-        if (
-          next.provider === "threeggle" &&
-          (!controls.threeggleEnabled || controls.timerWriteVersion !== 2)
-        )
+        if (next.provider === "threeggle" && !controls.threeggleEnabled)
           throw new HttpsError(
             "failed-precondition",
             "Threeggle integration has not been enabled yet.",

@@ -6,7 +6,8 @@ const {
 
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const {spawnSync}: typeof import("node:child_process") = require("node:child_process");
-const {existsSync, readFileSync, readdirSync}: typeof import("node:fs") = require("node:fs");
+const {existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync}: typeof import("node:fs") = require("node:fs");
+const {tmpdir}: typeof import("node:os") = require("node:os");
 const {join}: typeof import("node:path") = require("node:path");
 const test: typeof import("node:test").test = require("node:test");
 const {getApp}: typeof import("firebase-admin/app") = require("firebase-admin/app");
@@ -62,10 +63,80 @@ test("Functions unit tests are contained to a dead local emulator", async () => 
   assert.equal(connection.servicePath, "127.0.0.1");
   assert.equal(connection.port, 1);
   assert.equal(connection.ssl, false);
-  await assert.rejects(
-    global.fetch("https://firestore.googleapis.com"),
-    /Network access is disabled/,
-  );
+});
+
+// Runs one test file under the containment setup, as `npm test` does, and
+// returns its exit status and output.
+function runUnderSetup(source: string): {status: number | null; output: string} {
+  const directory = mkdtempSync(join(tmpdir(), "fetch-guard-"));
+  try {
+    const file = join(directory, "probe.test.cjs");
+    writeFileSync(file, source);
+    const env = {...process.env};
+    // This file's own runner marks it as a test child; the probe is a run
+    // of its own.
+    delete env.NODE_TEST_CONTEXT;
+    delete env.THREEGGLE_API_URL;
+    delete env.FUNCTIONS_EMULATOR;
+    const result = spawnSync(
+      process.execPath,
+      ["--require", join(__dirname, "setup.cts"), "--test", file],
+      {cwd: join(__dirname, ".."), encoding: "utf8", env, timeout: 30_000},
+    );
+    return {status: result.status, output: result.stdout + result.stderr};
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+}
+const functionsLib = JSON.stringify(join(__dirname, "..", "lib"));
+
+test("an unmocked fetch fails its test even when the code under test swallows the refusal", () => {
+  // threeggleRequest outside the emulator, with no THREEGGLE_API_URL,
+  // targets production Threeggle.
+  const result = runUnderSetup(`
+    const test = require("node:test");
+    require(${functionsLib});
+    const {threeggleRequest} = require(${functionsLib} + "/threeggleTransport");
+    test("forgot to mock fetch", async () => {
+      try {
+        await threeggleRequest("token", {client: "book-tracker", action: "context"});
+      } catch {}
+    });
+  `);
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Unmocked network fetch: https:\/\/flexible-lapwing-141\.convex\.site\/api\/time-tracking\/v1/);
+});
+
+test("a fetch mocked with t.mock.method still answers its test", () => {
+  const result = runUnderSetup(`
+    const assert = require("node:assert/strict");
+    const test = require("node:test");
+    test("mocked", async (t) => {
+      t.mock.method(global, "fetch", async () => new Response("mocked"));
+      assert.equal(await (await fetch("https://api.track.toggl.com/api/v9/me")).text(), "mocked");
+    });
+    test("the guard is back after the mock", async () => {
+      await assert.rejects(fetch("https://api.track.toggl.com/api/v9/me"), /Network access is disabled/);
+    });
+  `);
+  // The second test is still failed for its refused call: that is the guard.
+  assert.match(result.output, /^ok 1 - mocked$/m, result.output);
+  assert.match(result.output, /^not ok 2 - the guard is back after the mock$/m, result.output);
+  assert.match(result.output, /Unmocked network fetch: https:\/\/api\.track\.toggl\.com\/api\/v9\/me/);
+});
+
+test("a fetch outside any test fails the run", () => {
+  const result = runUnderSetup(`
+    const test = require("node:test");
+    test("passes", () => {});
+    test.after(async () => {
+      try {
+        await fetch("https://api.track.toggl.com/api/v9/me");
+      } catch {}
+    });
+  `);
+  assert.notEqual(result.status, 0, result.output);
+  assert.match(result.output, /Unmocked network fetch: https:\/\/api\.track\.toggl\.com\/api\/v9\/me/);
 });
 
 test("the preload replaces a hostile environment before bundle initialization", () => {

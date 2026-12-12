@@ -100,9 +100,11 @@ export function validateBookTitle(value: string): ValidationResult<{ title: stri
 
 export function normalizeInteger(value: NumericInput): number | null {
   if (typeof value === 'number') {
-    return Number.isSafeInteger(value) ? value : null;
+    return Number.isSafeInteger(value) ? value + 0 : null;
   }
   if (typeof value !== 'string' || !/^-?\d+$/.test(value.trim())) return null;
-  const parsed = Number(value);
+  // `+ 0`: "-0" parses to -0, which Firestore stores as a double, and the
+  // rules take only an int page count, page or time.
+  const parsed = Number(value) + 0;
   return Number.isSafeInteger(parsed) ? parsed : null;
 }

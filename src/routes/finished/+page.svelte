@@ -13,11 +13,14 @@
   let filterYear = $state('all'); // 'all', '2020', '2021', etc.
   let searchTerm = $state(''); // Search filter
 
+  // Keyed on the uid, not the user object: the store re-emits the same
+  // account on token and verification refreshes.
+  const userId = $derived($user?.uid);
   let allBooks = $state<Book[]>([]);
 
   $effect(() => {
-    if ($user) {
-      const booksStore = Database.getBooks($user.uid, true);
+    if (userId) {
+      const booksStore = Database.getBooks(userId, true);
       const unsubscribe = booksStore.subscribe((data) => {
         allBooks = data;
       });
@@ -35,7 +38,7 @@
   // Author docs for resolving each book's authorIds into searchable names.
   let authorList = $state<Author[] | undefined>(undefined);
   $effect(() => {
-    if ($user) {
+    if (userId) {
       const authorsStore = Database.getAuthors();
       const unsubscribe = authorsStore.subscribe((data) => (authorList = data));
       return unsubscribe;

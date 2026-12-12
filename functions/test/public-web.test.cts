@@ -24,7 +24,12 @@ const {
   acceptsGzip,
   cachedPublicWebResponse,
   createTtlCache,
+  logCacheEvent,
+  RELEASE_PARAMETER,
+  RENDERED_FOR_RELEASE_HEADER,
+  requestedRelease,
   resolvePublicWebRequest,
+  servePublicWeb,
 }: typeof import("../src/publicWeb") = require("../lib/publicWeb");
 
 const {logger}: typeof import("firebase-functions") = require("firebase-functions");
@@ -281,36 +286,46 @@ test("profile JSON projection answers missing, private, and invalid names identi
   assert.equal(method.status, 405);
 });
 
-test("an unknown or private profile costs one read, a public one two", async () => {
-  const calls = {profile: 0, discovery: 0};
-  const counting = (profiles: Record<string, unknown>): PublicWebRepository => ({
-    getProfile: async (username: string) => {
-      calls.profile += 1;
-      return profiles[username] ?? null;
-    },
-    getDiscovery: async () => {
-      calls.discovery += 1;
-      return marker;
-    },
-    listDiscoveries: async () => [],
-  });
-  await resolvePublicWebRequest(
-    {method: "GET", path: "/profiles/nobody-here"},
-    counting({}),
-    shell,
-  );
-  await resolvePublicWebRequest(
-    {method: "GET", path: "/profiles/ada-lovelace"},
-    counting({"ada-lovelace": storedProfile({public: false})}),
-    shell,
-  );
-  assert.deepEqual(calls, {profile: 2, discovery: 0});
-  await resolvePublicWebRequest(
-    {method: "GET", path: "/profiles/ada-lovelace"},
-    counting({"ada-lovelace": storedProfile()}),
-    shell,
-  );
-  assert.deepEqual(calls, {profile: 3, discovery: 1});
+test("the page issues the profile and marker reads together, not one after the other", async () => {
+  let releaseProfile!: (value: unknown) => void;
+  const order: string[] = [];
+  const repo = repository({discoveries: {"ada-lovelace": marker}});
+  repo.getProfile = () => {
+    order.push("profile");
+    return new Promise((resolve) => {releaseProfile = resolve;});
+  };
+  const discovery = repo.getDiscovery;
+  repo.getDiscovery = (username, signal) => {
+    order.push("discovery");
+    return discovery(username, signal);
+  };
+  const pending = resolvePublicWebRequest({method: "GET", path: "/profiles/ada-lovelace"}, repo, shell);
+  await new Promise(setImmediate);
+  // Both reads are out before the profile has answered.
+  assert.deepEqual(order.sort(), ["discovery", "profile"]);
+  releaseProfile(storedProfile());
+  const response = await pending;
+  assert.equal(response.status, 200);
+  assert.match(response.body, /name="robots" content="index,follow/);
+});
+
+test("a missing or private profile is the same 404 whatever the marker read does", async () => {
+  const outcomes: Record<string, () => Promise<unknown>> = {
+    "marker present": async () => marker,
+    "marker missing": async () => null,
+    "marker read failed": async () => {throw Object.assign(new Error("unavailable"), {code: 14});},
+  };
+  const bodies = new Set<string>();
+  for (const [label, getDiscovery] of Object.entries(outcomes)) {
+    for (const profiles of [{}, {"ada-lovelace": storedProfile({public: false})}]) {
+      const repo = repository({profiles});
+      repo.getDiscovery = getDiscovery;
+      const response = await resolvePublicWebRequest({method: "GET", path: "/profiles/ada-lovelace"}, repo, shell);
+      assert.equal(response.status, 404, label);
+      bodies.add(JSON.stringify(response));
+    }
+  }
+  assert.equal(bodies.size, 1);
 });
 
 test("ttl cache shares in-flight loads, expires, evicts LRU, drops failures, and meters misses", async () => {
@@ -818,6 +833,112 @@ test("memoised responses carry a gzip copy that is served only to callers who ac
   assert.equal(encodeResponse({method: "GET", path: "/profiles/nobody.json", acceptsGzip: true}, missing).headers["Vary"], undefined);
 });
 
+// cloudflare/worker.ts sends ?release=<key>; the echo is what lets
+// `npm run release:verify` see which key an edge-cached response was
+// rendered for (release-check.ts).
+const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+
+test("the release echo takes exactly one short lowercase key from the query and nothing else", () => {
+  assert.equal(RELEASE_PARAMETER, "release");
+  assert.equal(RENDERED_FOR_RELEASE_HEADER, "X-Rendered-For-Release");
+  // Every key the worker sends: final, staged, and the source placeholder.
+  assert.equal(requestedRelease(`/profiles/ada-lovelace?release=${COMMIT}`), COMMIT);
+  assert.equal(requestedRelease(`/sitemap.xml?release=${COMMIT}-staged`), `${COMMIT}-staged`);
+  assert.equal(requestedRelease("/profiles/ada-lovelace.json?release=unreleased"), "unreleased");
+  assert.equal(requestedRelease(`/profiles/ada-lovelace?other=1&release=${"a".repeat(64)}`), "a".repeat(64));
+  for (const url of [
+    "/profiles/ada-lovelace",
+    "/profiles/ada-lovelace?",
+    "/profiles/ada-lovelace?other=1",
+    "/profiles/ada-lovelace?release=",
+    "/profiles/ada-lovelace?release",
+    `/profiles/ada-lovelace?release=${COMMIT}&release=${COMMIT}`,
+    `/profiles/ada-lovelace?release=${COMMIT}&release=other`,
+    `/profiles/ada-lovelace?release=${"a".repeat(65)}`,
+    `/profiles/ada-lovelace?release=${COMMIT.toUpperCase()}`,
+    "/profiles/ada-lovelace?release=a%0D%0ASet-Cookie:%20x=1",
+    "/profiles/ada-lovelace?release=a%0Ab",
+    "/profiles/ada-lovelace?release=a+b",
+    "/profiles/ada-lovelace?release=a%20b",
+    "/profiles/ada-lovelace?release=a/b",
+    "/profiles/ada-lovelace?release=a_b",
+    "/profiles/ada-lovelace?release=a.b",
+    "/profiles/ada-lovelace?release=%C3%A6",
+    "/profiles/ada-lovelace?Release=abc",
+  ]) {
+    assert.equal(requestedRelease(url), undefined, url);
+  }
+});
+
+test("every response shape echoes the requested release and is otherwise unchanged", async () => {
+  const cache = createTtlCache<PublicWebResponse>({
+    ttlMs: 60_000, staleTtlMs: 300_000, maxEntries: 10, maxTransientEntries: 10,
+    maxMissesPerWindow: 10, windowMs: 60_000, retain: (r) => r.status === 200,
+  });
+  let reads = 0;
+  const base = repository({profiles: {"ada-lovelace": storedProfile()}, discoveries: {"ada-lovelace": marker}});
+  const repo: PublicWebRepository = {
+    ...base,
+    getProfile: async (username: string) => {
+      reads += 1;
+      return base.getProfile(username);
+    },
+  };
+  for (const path of ["/profiles/ada-lovelace", "/profiles/ada-lovelace.json", "/profiles/nobody", "/sitemap.xml"]) {
+    for (const method of ["GET", "HEAD", "POST"]) {
+      const unkeyed = {method, path, acceptsGzip: true};
+      const keyed = {...unkeyed, release: `${COMMIT}-staged`};
+      const response = await cachedPublicWebResponse(keyed, repo, shell, cache);
+      const plain = encodeResponse(unkeyed, response);
+      const echoed = encodeResponse(keyed, response);
+      assert.equal(plain.headers[RENDERED_FOR_RELEASE_HEADER], undefined, `${method} ${path}`);
+      assert.equal(echoed.headers[RENDERED_FOR_RELEASE_HEADER], `${COMMIT}-staged`, `${method} ${path}`);
+      const {[RENDERED_FOR_RELEASE_HEADER]: _echo, ...rest} = echoed.headers;
+      assert.deepEqual(rest, plain.headers, `${method} ${path}`);
+      assert.equal(echoed.status, plain.status);
+      assert.deepEqual(echoed.payload, plain.payload);
+    }
+  }
+  // The memo is keyed by path alone: another key is the same response and
+  // costs no further read.
+  const readsBefore = reads;
+  const other = await cachedPublicWebResponse(
+    {method: "GET", path: "/profiles/ada-lovelace", release: COMMIT}, repo, shell, cache,
+  );
+  assert.equal(reads, readsBefore);
+  assert.equal(encodeResponse({method: "GET", path: "/profiles/ada-lovelace", release: COMMIT}, other)
+    .headers[RENDERED_FOR_RELEASE_HEADER], COMMIT);
+});
+
+// The deployed handler's body, end to end, on a route that reads nothing.
+async function serve(url: string): Promise<{status: number; headers: Record<string, string>; body: string}> {
+  const headers: Record<string, string> = {};
+  const sent = {status: 0, headers, body: ""};
+  await servePublicWeb(
+    {method: "GET", url, path: url.split("?")[0], header: () => undefined},
+    {
+      status: (code) => { sent.status = code; },
+      set: (name, value) => { headers[name] = value; },
+      send: (payload) => { sent.body = payload.toString(); },
+    },
+  );
+  return sent;
+}
+
+test("the handler echoes the worker's release from the request URL, and only a valid one", async () => {
+  const keyed = await serve(`/not-a-profile?release=${COMMIT}`);
+  assert.equal(keyed.status, 404);
+  assert.equal(keyed.headers[RENDERED_FOR_RELEASE_HEADER], COMMIT);
+  assert.equal(keyed.headers["Cache-Control"], "public, max-age=60, s-maxage=300");
+  const plain = await serve("/not-a-profile");
+  assert.equal(plain.headers[RENDERED_FOR_RELEASE_HEADER], undefined);
+  assert.deepEqual({...keyed.headers, [RENDERED_FOR_RELEASE_HEADER]: undefined}, {...plain.headers, [RENDERED_FOR_RELEASE_HEADER]: undefined});
+  assert.equal(keyed.body, plain.body);
+  const injected = await serve("/not-a-profile?release=a%0D%0ASet-Cookie:%20x=1");
+  assert.equal(injected.headers[RENDERED_FOR_RELEASE_HEADER], undefined);
+  assert.equal(injected.headers["Set-Cookie"], undefined);
+});
+
 test("sitemap renderer is deterministic and XML-safe", () => {
   const sitemap = renderSitemap([
     {username: "z-reader", updatedAt: new Date("2026-08-25T00:00:00.000Z")},
@@ -1129,13 +1250,16 @@ test("diagnostic observer failures cannot strand cache loads, deadlines or capac
   assert.equal(await cache.get("recovery", async () => 4), 4);
 });
 
-test("expired profile lookup cannot start discovery when initialization returns late", async (t) => {
+test("an expired profile lookup issues no read after the deadline and aborts the ones it started", async (t) => {
   t.mock.timers.enable({apis: ["setTimeout"]});
   let release!: (value: unknown) => void;
-  let discoveries = 0;
+  const signals: (AbortSignal | undefined)[] = [];
   const repo = repository();
-  repo.getProfile = () => new Promise((resolve) => {release = resolve;});
-  repo.getDiscovery = async () => {discoveries++; return marker;};
+  repo.getProfile = (_username, signal) => {
+    signals.push(signal);
+    return new Promise((resolve) => {release = resolve;});
+  };
+  repo.getDiscovery = async (_username, signal) => {signals.push(signal); return marker;};
   const cache = createTtlCache<PublicWebResponse>({...RESPONSE_CACHE_OPTIONS, observe: undefined, loadTimeoutMs: () => 20});
   const pending = cachedPublicWebResponse({method: "GET", path: "/profiles/ada"}, repo, shell, cache);
   await new Promise(setImmediate);
@@ -1143,7 +1267,8 @@ test("expired profile lookup cannot start discovery when initialization returns 
   assert.equal((await pending).status, 503);
   release(storedProfile());
   await new Promise(setImmediate);
-  assert.equal(discoveries, 0);
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every((signal) => signal?.aborted === true));
 });
 
 test("failure cooldown records are bounded and do not swallow programming errors", async () => {
@@ -1164,4 +1289,26 @@ test("capacity rejection sends an empty uncached HEAD response", async () => {
   assert.equal(response.status, 503);
   assert.equal(response.body, "");
   assert.equal(response.headers["Cache-Control"], "no-store");
+});
+
+test("cache hits are not logged; misses, refusals and failures still are", async (t) => {
+  const lines: unknown[][] = [];
+  t.mock.method(logger, "info", (...args: unknown[]) => lines.push(args));
+  assert.equal(RESPONSE_CACHE_OPTIONS.observe, logCacheEvent);
+  let clock = 0;
+  const cache = createTtlCache<string>({
+    ttlMs: 100, staleTtlMs: 1000, maxEntries: 4, maxTransientEntries: 4, maxMissesPerWindow: 2, windowMs: 10_000,
+    now: () => clock, failureCooldownMs: 50, observe: logCacheEvent,
+  });
+  assert.equal(await cache.get("a", async () => "A"), "A");
+  for (let hit = 0; hit < 5; hit += 1) assert.equal(await cache.get("a", async () => "unused"), "A");
+  await assert.rejects(Promise.resolve(cache.get("b", async () => {throw Object.assign(new Error("down"), {code: 14});})));
+  await assert.rejects(Promise.resolve(cache.get("b", async () => "unused")));
+  assert.equal(cache.get("c", async () => "C"), MISS_BUDGET_EXHAUSTED);
+  assert.deepEqual(lines.map(([event, fields]) => [event, (fields as {outcome: string}).outcome]), [
+    ["publicweb.cache", "loaded"],
+    ["publicweb.cache", "unavailable"],
+    ["publicweb.cache", "cooldown"],
+    ["publicweb.cache", "miss-budget"],
+  ]);
 });

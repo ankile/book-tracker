@@ -1,14 +1,17 @@
+import { clearTimeout, setTimeout } from "node:timers";
 import { logger } from "firebase-functions";
 import { logIssue } from "./logging";
 import { phaseTimer } from "./phaseTiming";
 import { wireRecord } from "./shared/time-tracking-api";
-import { getFirestore, Timestamp } from "firebase-admin/firestore";
-import type { DocumentData, Transaction } from "firebase-admin/firestore";
+import { getFirestore } from "firebase-admin/firestore";
+import type {
+  DocumentReference,
+  DocumentSnapshot,
+} from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v1/https";
 import { assertLiveAccount } from "./callerGuards";
-import { applyQuota } from "./quota";
 import {
-  assertCurrentConnection,
+  assertConnectionSnapshot,
   timerCredential,
 } from "./timeTrackingConnections";
 import { threeggleRequest } from "./threeggleTransport";
@@ -22,19 +25,26 @@ import {
   sameConnection,
   effectiveConnection,
   claimV2,
+  correctedStop,
   decodeTimerIntent,
   decodeClaimV2,
   decodeQueueV2,
+  decodeStopClock,
   decodeTimerControls,
+  decodeTimerStartClock,
   decodeTimerV2,
   idleV2,
   initialQueue,
+  NO_CLOCK,
   operationAck,
+  stopClockFields,
 } from "./shared/timeTracking";
 import type {
   PreparedRequest,
   QueueV2,
   RemoteReference,
+  StopClock,
+  TimerStartClock,
   TimerIntent,
   TimerV2,
   TimerInterval,
@@ -57,53 +67,16 @@ function paths(uid: string) {
     queues: db.collection(`users/${uid}/timeTrackingQueue`),
     acks: db.collection(`users/${uid}/timerOperations`),
     results: db.collection(`users/${uid}/timeTrackingResults`),
-    quota: db.doc(`users/${uid}/functionQuotas/timeTrackingQueue`),
-    rows: db.doc(`users/${uid}/functionQuotas/timeTrackingQueueRows`),
   };
 }
-// Claims one delivery attempt for a queue row inside the caller's
-// transaction, after it has read both quota documents. A refused claim
-// returns the deferred or paused row instead.
-function claimRow(
-  tx: Transaction,
-  uid: string,
-  row: QueueV2,
-  quota: DocumentData | undefined,
-  rows: DocumentData | undefined,
-): { next: QueueV2; claimed: boolean } {
-  const p = paths(uid);
-  if (!row.rowCounted) {
-    const rowQuota = applyQuota(tx, p.rows, rows, 60, 3600000, Timestamp.now());
-    if (!rowQuota.granted)
-      return {
-        claimed: false,
-        next: {
-          ...row,
-          status: "pending",
-          retryAt: Date.now() + 3600000,
-          errorCode: "row_limit",
-        },
-      };
-  }
-  const granted = applyQuota(
-    tx,
-    p.quota,
-    quota,
-    row.intent.remote !== null ? 60 : 30,
-    3600000,
-    Timestamp.now(),
-  );
-  if (!granted.granted)
-    return {
-      claimed: false,
-      next: {
-        ...row,
-        rowCounted: true,
-        status: "pending",
-        retryAt: Date.now() + 3600000,
-        errorCode: "rate_limited",
-      },
-    };
+// Claims one delivery attempt for a queue row; the caller writes `next` in
+// its transaction. A row out of attempts is paused instead. There is no
+// per-user hourly quota here any more: the callables require a verified
+// account and App Check, the owner is the only active user, and the
+// attempt cap plus maxInstances already bound what one row can cost.
+// rowCounted is kept true on every claim only because the stored row
+// shape (shared/timeTracking.ts, the rules) still carries it.
+function claimRow(row: QueueV2): { next: QueueV2; claimed: boolean } {
   if (row.attempts >= MAX_ATTEMPTS)
     return {
       claimed: false,
@@ -127,28 +100,97 @@ function claimRow(
     },
   };
 }
+// Resolves with the row once no live worker holds it: it is no longer
+// processing, or its lease has run out (then a claim transaction may take
+// it over). A snapshot listener, not polling, so the usual one-second wait
+// for an inline callable costs one read. The expiry is armed from the
+// caller's claimedAt before subscribing, so a listen stream that never
+// delivers still releases the wait when the lease ends; that release then
+// reads the row once instead.
+export function leaseReleased(
+  ref: DocumentReference,
+  claimedAt: number,
+): Promise<DocumentSnapshot> {
+  return new Promise((resolve, reject) => {
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    let latest: DocumentSnapshot | undefined;
+    let unsubscribe: (() => void) | undefined;
+    const release = (snap: DocumentSnapshot) => {
+      clearTimeout(expiry);
+      unsubscribe?.();
+      resolve(snap);
+    };
+    // One second past the lease, so the claim's strict expiry test passes.
+    const arm = (claimed: number) => {
+      clearTimeout(expiry);
+      expiry = setTimeout(
+        () => {
+          if (latest) return release(latest);
+          unsubscribe?.();
+          ref.get().then(resolve, reject);
+        },
+        claimed + LEASE_MS - Date.now() + 1000,
+      );
+    };
+    arm(claimedAt);
+    unsubscribe = ref.onSnapshot(
+      (snap) => {
+        latest = snap;
+        const current: unknown = snap.get("claimedAt");
+        if (
+          snap.exists &&
+          snap.get("status") === "processing" &&
+          typeof current === "number" &&
+          current + LEASE_MS > Date.now()
+        )
+          arm(current);
+        else release(snap);
+      },
+      (error) => {
+        clearTimeout(expiry);
+        reject(error);
+      },
+    );
+  });
+}
+
+// A call's clock as the accept callable trusts it (timeTracking.ts): server
+// clock minus the device clock (null from a client that sends no sentAt),
+// and the calling install.
+export type RequestClock = { offset: number | null; installId: string | null };
+export const NO_REQUEST_CLOCK: RequestClock = { offset: null, installId: null };
+// A claimed row, with the clocks its device times are corrected by.
+export type ClaimedRow = { item: QueueV2; clock: StopClock };
+
 // Accepting a remote operation also claims its first delivery in the same
 // transaction. The callable then delivers it inline, and the queue trigger
 // sees a leased row instead of racing the callable for a pending one.
+// A stop's acknowledgement keeps the clocks of the delivery that created it
+// (StopClock): a replay of an accepted operation changes nothing, and every
+// later delivery of the row (retry, sweep, lease takeover) corrects the
+// device's times by them. A local start keeps its device's offset beside the
+// timer on the book (activeTimerClock), for whichever device stops it.
 export async function acceptTimerIntent(
   uid: string,
   submitted: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
-): Promise<QueueV2 | null> {
+  requestClock: RequestClock,
+): Promise<ClaimedRow | null> {
+  const clockOffset = requestClock.offset;
   const intent = decodeTimerIntent(submitted);
   const p = paths(uid),
     book = db.doc(`users/${uid}/books/${intent.bookId}`);
   return db.runTransaction(async (tx) => {
-    const [ack, bookSnap, claimSnap, controlsSnap, user, quota, rows] =
-      await Promise.all([
-        tx.get(p.acks.doc(intent.operationId)),
-        tx.get(book),
-        tx.get(p.claim),
-        tx.get(db.doc("configuration/timeTracking")),
-        tx.get(p.user),
-        tx.get(p.quota),
-        tx.get(p.rows),
-      ]);
+    // One getAll: a lazily started transaction sends its first read alone
+    // and queues the rest behind it, so parallel tx.get calls cost two
+    // read round trips before the commit.
+    const [ack, bookSnap, claimSnap, controlsSnap, user] = await tx.getAll(
+      p.acks.doc(intent.operationId),
+      book,
+      p.claim,
+      db.doc("configuration/timeTracking"),
+      p.user,
+    );
     assertLiveAccount(user.exists, user.get("deletedAt"));
     if (ack.exists) {
       if (
@@ -170,11 +212,11 @@ export async function acceptTimerIntent(
     const controls = decodeTimerControls(controlsSnap.data());
     const now = Date.now();
     let queue: QueueV2 | null = null;
+    let stopClock: StopClock = NO_CLOCK;
     if (intent.action === "start") {
       if (
-        controls.timerWriteVersion !== 2 ||
-        (intent.connection.provider === "threeggle" &&
-          !controls.threeggleEnabled)
+        intent.connection.provider === "threeggle" &&
+        !controls.threeggleEnabled
       )
         throw new HttpsError(
           "failed-precondition",
@@ -202,7 +244,19 @@ export async function acceptTimerIntent(
         queueId: local ? null : intent.operationId,
         errorCode: null,
       };
+      // A local timer's start is this device's tap: whichever device stops
+      // it corrects that start by this device's offset. A remote start
+      // begins at the server's clock and keeps none.
+      const startClock: TimerStartClock | null =
+        local && clockOffset !== null && requestClock.installId !== null
+          ? {
+              timerId: intent.timerId,
+              startClockOffset: clockOffset,
+              installId: requestClock.installId,
+            }
+          : null;
       if (!local) {
+        // A remote start begins at the server's clock, never the device's.
         queue = initialQueue(intent, now);
         const start = new Date(now).toISOString();
         if (intent.connection.provider === "threeggle")
@@ -228,7 +282,7 @@ export async function acceptTimerIntent(
             entryId: null,
           };
       }
-      tx.update(book, { activeTimer: timer });
+      tx.update(book, { activeTimer: timer, activeTimerClock: startClock });
       tx.set(p.claim, claimV2(intent.bookId, timer));
     } else {
       const current = decodeTimerV2(bookSnap.get("activeTimer"));
@@ -255,9 +309,23 @@ export async function acceptTimerIntent(
           "failed-precondition",
           "Resolve this timer before stopping it.",
         );
+      // The start may have been stamped by another device's clock: the
+      // acknowledgement keeps that device's offset for it.
+      stopClock = {
+        clockOffset,
+        startClockOffset:
+          decodeTimerStartClock(bookSnap.get("activeTimerClock"), current)
+            ?.startClockOffset ?? null,
+      };
       if (intent.connection.provider !== "none")
         queue = initialQueue(intent, now);
-      // Callable stops happen online. Offline batches retain their recorded end.
+      // The tap on the server's clock. Callable stops happen online. Offline
+      // batches retain their recorded end, corrected the same way in prepare.
+      const stopped = correctedStop(
+        intent,
+        stopClock.clockOffset,
+        stopClock.startClockOffset,
+      );
       if (
         queue &&
         intent.connection.provider === "toggl" &&
@@ -267,7 +335,7 @@ export async function acceptTimerIntent(
           provider: "toggl",
           action: "stop_now",
           start: intent.start,
-          end: intent.end,
+          end: new Date(stopped.end).toISOString(),
           description: intent.description,
           entryId: intent.remote.entryId,
         };
@@ -287,7 +355,7 @@ export async function acceptTimerIntent(
             action: "stop",
             requestId: intent.operationId,
             entryKey: intent.remote.entryKey,
-            endTime: Math.min(Date.parse(intent.end), now),
+            endTime: Math.min(stopped.end, now),
           },
         };
       if (current.remote !== null) {
@@ -301,7 +369,7 @@ export async function acceptTimerIntent(
         tx.update(book, { activeTimer: stopping });
         tx.set(p.claim, claimV2(intent.bookId, stopping));
       } else {
-        tx.update(book, { activeTimer: null });
+        tx.update(book, { activeTimer: null, activeTimerClock: null });
         tx.set(
           p.claim,
           idleV2(intent.bookId, {
@@ -314,38 +382,44 @@ export async function acceptTimerIntent(
     tx.create(p.acks.doc(intent.operationId), {
       ...operationAck(intent, now),
       intent,
+      ...stopClockFields(stopClock),
     });
     if (queue === null) return null;
-    const { next, claimed } = claimRow(
-      tx,
-      uid,
-      queue,
-      quota.data(),
-      rows.data(),
-    );
+    const { next, claimed } = claimRow(queue);
     tx.create(p.queues.doc(intent.operationId), next);
-    return claimed ? next : null;
+    return claimed ? { item: next, clock: stopClock } : null;
   });
 }
 
 // The accept callable's path: accept, then deliver the claimed row inline.
 // The credential read only names the submitted revision; acceptance verifies
 // that revision is the active connection before the token is used.
+// Logs `timetracking.accept_timing`: the accept transaction and credential
+// read run in parallel, so they are spans inside the `accept` phase, and
+// `deliver` is the inline delivery.
 export async function acceptAndDeliver(
   uid: string,
   intent: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
+  clock: RequestClock,
 ): Promise<void> {
+  const timing = phaseTimer("timetracking.accept_timing");
   const [claimed, token] = await Promise.all([
-    acceptTimerIntent(uid, intent, expectedRunning),
-    timerCredential(uid, intent.connection),
+    timing.span(
+      "transaction",
+      acceptTimerIntent(uid, intent, expectedRunning, clock),
+    ),
+    timing.span("credential", timerCredential(uid, intent.connection)),
   ]);
+  timing.mark("accept");
   if (intent.connection.provider !== "none")
     await processTimerQueue(
       uid,
       intent.operationId,
-      claimed === null ? undefined : { item: claimed, token },
+      claimed === null ? undefined : { ...claimed, token },
     );
+  timing.mark("deliver");
+  timing.log({ operationId: intent.operationId, action: intent.action });
 }
 
 type Outcome = {
@@ -395,14 +469,13 @@ function writeOutcome(result: TimeTrackingHttpResult): Outcome {
         }),
   };
 }
+// A local timer's interval on the server's clock (correctedStop), moved
+// back whole if it still ends in the future, so its duration is kept.
 function normalizedInterval(
-  intent: TimerIntent,
+  stopped: { start: number; end: number },
   now: number,
 ): { start: string; end: string } {
-  if (intent.end === null)
-    throw new Error("Completed interval requires an end.");
-  const originalStart = Date.parse(intent.start),
-    originalEnd = Date.parse(intent.end);
+  const { start: originalStart, end: originalEnd } = stopped;
   const shift = Math.max(0, originalEnd - now);
   return {
     start: new Date(originalStart - shift).toISOString(),
@@ -411,6 +484,7 @@ function normalizedInterval(
 }
 async function prepare(
   item: QueueV2,
+  clock: StopClock,
   token: string,
 ): Promise<PreparedRequest | Outcome> {
   if (item.prepared !== null) return item.prepared;
@@ -423,9 +497,16 @@ async function prepare(
   )
     throw new Error("Invalid queued intent.");
   if (intent.remote === null) {
-    if (Date.parse(intent.end) <= Date.parse(intent.start))
+    // Started and stopped on different devices, the interval is only in
+    // order once each end is on the server's clock.
+    const stopped = correctedStop(
+      intent,
+      clock.clockOffset,
+      clock.startClockOffset,
+    );
+    if (stopped.end <= stopped.start)
       return { status: "terminal", code: "invalid_time" };
-    const interval = normalizedInterval(intent, Date.now());
+    const interval = normalizedInterval(stopped, Date.now());
     if (connection.provider === "threeggle")
       return {
         provider: "threeggle",
@@ -462,7 +543,10 @@ async function prepare(
     const entry = lookup.response.result.entry;
     // A completed target is sent to stop as well: its immutable receipt then
     // records already_stopped without changing the user's remote edits.
-    const cappedEnd = Math.min(Date.parse(intent.end), Date.now());
+    const cappedEnd = Math.min(
+      correctedStop(intent, clock.clockOffset, clock.startClockOffset).end,
+      Date.now(),
+    );
     if (entry.endTime === null && cappedEnd <= entry.startTime)
       return { status: "paused", code: "end_before_start" };
     return {
@@ -478,7 +562,10 @@ async function prepare(
   }
   if (connection.provider !== "toggl" || intent.remote.provider !== "toggl")
     throw new Error("Timer provider mismatch.");
-  const end = Math.min(Date.parse(intent.end), Date.now());
+  const end = Math.min(
+    correctedStop(intent, clock.clockOffset, clock.startClockOffset).end,
+    Date.now(),
+  );
   if (end <= Date.parse(intent.start))
     return { status: "paused", code: "end_before_start" };
   return {
@@ -505,7 +592,9 @@ async function stopToggl(
   token: string,
   item: QueueV2,
   prepared: Extract<PreparedRequest, { provider: "toggl" }>,
+  inline: boolean,
 ): Promise<Outcome> {
+  const waitOnRateLimit = !inline;
   const connection = item.intent.connection;
   if (
     connection.provider !== "toggl" ||
@@ -515,7 +604,13 @@ async function stopToggl(
     throw new Error("Invalid targeted Toggl stop.");
   const target = `/workspaces/${connection.workspaceId}/time_entries/${prepared.entryId}`;
   const lookup = () =>
-    togglFetch(token, "GET", `/me/time_entries/${prepared.entryId}`);
+    togglFetch(
+      token,
+      "GET",
+      `/me/time_entries/${prepared.entryId}`,
+      undefined,
+      { waitOnRateLimit },
+    );
   const completed = (value: unknown): Outcome => {
     const finalEntry = decodeTogglTimerEntry(value);
     if (finalEntry.id !== prepared.entryId || finalEntry.duration < 0)
@@ -532,8 +627,19 @@ async function stopToggl(
       },
     };
   };
-  if (prepared.action === "stop_now") {
-    let onlineReply = await togglFetch(token, "PATCH", `${target}/stop`);
+  // Only the accept callable's own delivery stops at Toggl's clock: it runs
+  // within a second of the tap. A redelivered stop_now (after a 429, a 5xx
+  // or a lost lease) would land a minute or more late, so it takes the
+  // recorded-end path below and stops at the tap time instead. That end
+  // was put on the server's clock when the request was prepared.
+  if (prepared.action === "stop_now" && inline) {
+    let onlineReply = await togglFetch(
+      token,
+      "PATCH",
+      `${target}/stop`,
+      undefined,
+      { waitOnRateLimit },
+    );
     // Toggl's targeted stop refuses a completed entry. Read the existing
     // result instead of reopening or extending it after an external switch.
     if (onlineReply.status === 409) onlineReply = await lookup();
@@ -546,21 +652,34 @@ async function stopToggl(
   if (entry.id !== prepared.entryId)
     throw new Error("Toggl returned a different target.");
   if (entry.duration >= 0) return completed(entry);
-  if (Date.parse(prepared.end) <= Date.parse(entry.start))
+  // A client clock ahead of the server must not stop the entry in the future.
+  const end = new Date(
+    Math.min(Date.parse(prepared.end), Date.now()),
+  ).toISOString();
+  if (Date.parse(end) <= Date.parse(entry.start))
     return { status: "paused", code: "end_before_start" };
   // A delayed offline stop keeps its recorded end, but never sends stale
   // description/project/start/duration fields. Toggl derives duration from
   // the current start. The provider offers no conditional update for this
   // offline timestamp; a concurrent external stop remains a provider limit.
-  const reply = await togglFetch(token, "PUT", target, { stop: prepared.end });
+  const reply = await togglFetch(
+    token,
+    "PUT",
+    target,
+    { stop: end },
+    { waitOnRateLimit },
+  );
   if (!reply.ok) return togglStopFailure(reply.status);
   return completed(await reply.json());
 }
+// `inline` is the accept callable's first delivery: its receipt is current,
+// and a Toggl 429 becomes a pending retry for the queue instead of a sleep
+// inside the reader's tap.
 async function send(
   token: string,
   item: QueueV2,
   prepared: PreparedRequest,
-  firstDelivery: boolean,
+  inline: boolean,
 ): Promise<Outcome> {
   if (prepared.provider === "threeggle") {
     const result = await threeggleRequest(token, prepared.request);
@@ -597,7 +716,7 @@ async function send(
       if (!valid || result.response.requestId !== prepared.request.requestId)
         throw new Error("Threeggle returned a mismatched write receipt.");
       // A first delivery executed just now, so its receipt is current.
-      if (prepared.request.action === "start" && !firstDelivery) {
+      if (prepared.request.action === "start" && !inline) {
         // Receipts retain execution-time state, even after an external stop or
         // deletion. Check every redelivered start, including retries whose
         // attempt counter was reset after credential repair.
@@ -640,7 +759,7 @@ async function send(
   if (connection.provider !== "toggl")
     throw new Error("Invalid Toggl connection.");
   if (prepared.action === "stop" || prepared.action === "stop_now")
-    return stopToggl(token, item, prepared);
+    return stopToggl(token, item, prepared, inline);
   const start = Math.floor(Date.parse(prepared.start) / 1000);
   const end =
     prepared.end === null ? null : Math.floor(Date.parse(prepared.end) / 1000);
@@ -660,6 +779,7 @@ async function send(
     "POST",
     `/workspaces/${connection.workspaceId}/time_entries`,
     body,
+    { waitOnRateLimit: !inline },
   );
   if (!reply.ok) {
     if (reply.status === 401 || reply.status === 403)
@@ -707,15 +827,21 @@ async function send(
 export async function processTimerQueue(
   uid: string,
   operationId: string,
-  inline?: { item: QueueV2; token: string | null },
+  inline?: ClaimedRow & { token: string | null },
 ): Promise<void> {
   const p = paths(uid),
     ref = p.queues.doc(operationId),
     timing = phaseTimer("timetracking.queue_timing");
-  const item =
-    inline?.item ??
+  const delivery: ClaimedRow | null =
+    inline ??
     (await db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
+      // The acknowledgement holds the clocks the row's device times are
+      // corrected by; it is read in the same getAll, so it costs no trip.
+      const [snap, user, ack] = await tx.getAll(
+        ref,
+        p.user,
+        p.acks.doc(operationId),
+      );
       if (!snap.exists || snap.get("resolution")) return null;
       const row = decodeQueueV2(snap.data());
       if (
@@ -733,26 +859,17 @@ export async function processTimerQueue(
       )
         return null;
       if (row.retryAt !== null && row.retryAt > Date.now()) return null;
-      await assertCurrentConnection(tx, uid, row.intent.connection);
-      const [quota, rows] = await Promise.all([
-        tx.get(p.quota),
-        tx.get(p.rows),
-      ]);
-      const { next, claimed } = claimRow(
-        tx,
-        uid,
-        row,
-        quota.data(),
-        rows.data(),
-      );
+      assertConnectionSnapshot(user, row.intent.connection);
+      const { next, claimed } = claimRow(row);
       tx.set(ref, next);
-      return claimed ? next : null;
+      return claimed ? { item: next, clock: decodeStopClock(ack.data()) } : null;
     }));
   timing.mark("claim");
-  if (item === null) {
+  if (delivery === null) {
     timing.log({ operationId, status: "skipped" });
     return;
   }
+  const { item, clock } = delivery;
   const token = inline
     ? inline.token
     : await timerCredential(uid, item.intent.connection);
@@ -761,7 +878,7 @@ export async function processTimerQueue(
   if (token === null)
     outcome = { status: "paused", code: "credential_missing" };
   else {
-    const prepared = await prepare(item, token);
+    const prepared = await prepare(item, clock, token);
     timing.mark("prepare");
     if (!("provider" in prepared)) outcome = prepared;
     else {
@@ -774,8 +891,8 @@ export async function processTimerQueue(
       const allowed =
         (inline !== undefined && item.prepared !== null && !ambiguous) ||
         (await db.runTransaction(async (tx) => {
-          const current = await tx.get(ref);
-          await assertCurrentConnection(tx, uid, item.intent.connection);
+          const [current, user] = await tx.getAll(ref, p.user);
+          assertConnectionSnapshot(user, item.intent.connection);
           if (
             current.get("claimedAt") !== item.claimedAt ||
             current.get("attempts") !== item.attempts ||
@@ -815,14 +932,12 @@ export async function processTimerQueue(
     }
   }
   const bookRef = db.doc(`users/${uid}/books/${item.intent.bookId}`);
+  // No user read: every path here verified the live account moments ago in
+  // this same call, inline rows in the accept transaction and queued rows
+  // in the claim transaction above, and the remote call has already
+  // happened, so its outcome is recorded rather than refused.
   const recorded = await db.runTransaction(async (tx) => {
-    const [current, user, book, claim] = await Promise.all([
-      tx.get(ref),
-      tx.get(p.user),
-      tx.get(bookRef),
-      tx.get(p.claim),
-    ]);
-    assertLiveAccount(user.exists, user.get("deletedAt"));
+    const [current, book, claim] = await tx.getAll(ref, bookRef, p.claim);
     if (
       current.get("claimedAt") !== item.claimedAt ||
       current.get("attempts") !== item.attempts ||
@@ -859,14 +974,14 @@ export async function processTimerQueue(
           tx.update(bookRef, { activeTimer: remote });
           tx.set(p.claim, claimV2(book.id, remote));
         } else {
-          tx.update(bookRef, { activeTimer: null });
+          tx.update(bookRef, { activeTimer: null, activeTimerClock: null });
           tx.set(p.claim, idleV2(book.id, timer));
         }
       } else if (
         item.intent.action === "start" &&
         outcome.status === "terminal"
       ) {
-        tx.update(bookRef, { activeTimer: null });
+        tx.update(bookRef, { activeTimer: null, activeTimerClock: null });
         tx.set(p.claim, idleV2(book.id, timer));
       } else {
         const stalled: TimerV2 = {
@@ -914,10 +1029,7 @@ export async function processTimerQueue(
     provider: item.intent.connection.provider,
     status: outcome.status,
   });
-  if (
-    recorded &&
-    ["terminal", "paused", "outcome-unknown"].includes(outcome.status)
-  ) {
+  if (recorded && reportsFailure(item.intent.action, outcome)) {
     const failed = { ...item, status: outcome.status, errorCode: outcome.code };
     logger.warn(
       "time_tracking.operation_failed",
@@ -954,6 +1066,17 @@ export function conflictEntries(
   return response.error.details && "entries" in response.error.details
     ? response.error.details.entries
     : [];
+}
+
+// Which recorded outcomes are operational failures worth an issue. A start
+// refused with running_changed is the expected answer to a stale prefetched
+// context: the client re-prompts with the activity Threeggle reported.
+export function reportsFailure(
+  action: QueueV2["intent"]["action"],
+  outcome: { status: string; code?: string | null },
+): boolean {
+  if (action === "start" && outcome.code === "running_changed") return false;
+  return ["terminal", "paused", "outcome-unknown"].includes(outcome.status);
 }
 
 export function timerFailureIssue(item: QueueV2) {

@@ -28,6 +28,7 @@
     reconcileTimerOutbox,
     submitTimerOperation,
     watchTimerControls,
+    legacyAcknowledgeable,
   } from "../firebase/timeTracking.ts";
   import {
     listOutbox,
@@ -36,6 +37,14 @@
   } from "../firebase/timerOutbox.ts";
   import type { OutboxRecord } from "../firebase/timerOutbox.ts";
   import {
+    installId,
+    knownClockOffset,
+    serverNow,
+  } from "../firebase/timerClock.ts";
+  import {
+    correctedStop,
+    decodeStopClock,
+    deviceOffset,
     decodeQueueV2,
     decodeTimerInterval,
     effectiveConnection,
@@ -53,10 +62,7 @@
   let { uid, userDoc }: { uid: string; userDoc: UserDocument } = $props();
   let connection = $derived(effectiveConnection(userDoc));
   let selected = $state<Provider>("none");
-  let controls = $state<TimerControls>({
-    threeggleEnabled: false,
-    timerWriteVersion: 1,
-  });
+  let controls = $state<TimerControls>({ threeggleEnabled: false });
   let token = $state("");
   let projectId = $state("");
   let projects = $state<{ id: string; name: string }[]>([]);
@@ -152,25 +158,15 @@
           .filter((row) => row.get("legacyResolution") === undefined)
           .map((row) => {
             const state: unknown = row.get("status"),
-              title: unknown = row.get("bookTitle"),
-              attempts: unknown = row.get("attempts");
-            const capped = typeof attempts === "number" && attempts >= 5;
-            const claimed: unknown = row.get("claimedAt");
-            const stale =
-              typeof claimed === "object" &&
-              claimed !== null &&
-              "toMillis" in claimed &&
-              typeof claimed.toMillis === "function" &&
-              claimed.toMillis() < Date.now() - 21600000;
+              title: unknown = row.get("bookTitle");
             return {
               id: row.id,
               title: typeof title === "string" ? title : "Reading activity",
               status: typeof state === "string" ? state : "invalid",
-              eligible:
-                row.get("type") === "create" &&
-                (state === "outcome-unknown" ||
-                  (state === "error" && capped) ||
-                  (state === "processing" && capped && stale)),
+              eligible: legacyAcknowledgeable(
+                (field) => row.get(field),
+                serverNow(),
+              ),
             };
           });
       },
@@ -268,8 +264,25 @@
   async function reviewOperation(row: QueueV2) {
     await run(async () => {
       review = row;
-      reviewStart = row.intent.start;
-      reviewEnd = row.intent.end ?? "";
+      // The review starts from the tap on the server's clock: the device
+      // that sent it may have run behind or ahead, and a local timer's start
+      // is the starting device's. Both offsets are on the operation's
+      // acknowledgement (StopClock). What the reader confirms is then taken
+      // as it stands.
+      const clock = decodeStopClock(
+        (
+          await getDocFromServer(
+            doc(db, "users", uid, "timerOperations", row.intent.operationId),
+          )
+        ).data(),
+      );
+      const stopped = correctedStop(
+        row.intent,
+        clock.clockOffset,
+        clock.startClockOffset,
+      );
+      reviewStart = new Date(stopped.start).toISOString();
+      reviewEnd = new Date(stopped.end).toISOString();
       reviewProject =
         row.intent.connection.provider === "threeggle"
           ? row.intent.connection.projectId
@@ -375,9 +388,14 @@
       await timerAcknowledgeLegacy({ queueId: id, remoteChecked: true });
     });
   }
+  // clockOffset corrects a saved operation's device times, and
+  // startClockOffset a local timer's start stamped by the device that
+  // started it; a confirmed interval is the provider's and passes null.
   async function recoverReading(
     row: Pick<OutboxRecord, "intent">,
-    operationId: string | null = null,
+    operationId: string | null,
+    clockOffset: number | null,
+    startClockOffset: number | null,
   ) {
     if (!row.intent.end) return;
     if (
@@ -396,13 +414,10 @@
         );
       recoveredBook = decodeBook(snap.id, snap.data(), snap.ref.path);
       recoveredOperationId = operationId;
+      const stopped = correctedStop(row.intent, clockOffset, startClockOffset);
       recoveredMinutes = Math.max(
         1,
-        Math.round(
-          (Date.parse(row.intent.end ?? row.intent.start) -
-            Date.parse(row.intent.start)) /
-            60000,
-        ),
+        Math.round((stopped.end - stopped.start) / 60000),
       );
     });
   }
@@ -418,6 +433,8 @@
       await recoverReading(
         { intent: { ...queued.intent, ...row.interval } },
         row.id,
+        null,
+        null,
       );
     });
   }
@@ -553,16 +570,11 @@
         </p>{/if}
     {/if}
   {/if}
-  {#if controls.timerWriteVersion !== 2}<p>
-      Connection changes will be available after the timer update is enabled.
-      Existing timers and recovery remain available.
-    </p>{/if}
   <div class="actions">
     <button
       type="button"
       class="primary-button"
       disabled={busy ||
-        controls.timerWriteVersion !== 2 ||
         (selected !== "none" && !token) ||
         (selected === "threeggle" && !projectId)}
       onclick={() => connect()}>Save choice</button
@@ -673,7 +685,11 @@
         <strong>{row.intent.description}</strong>
         <p>Saved on this device · {row.state}</p>
         <p>{row.intent.start}{row.intent.end ? ` to ${row.intent.end}` : ""}</p>
-        {#if row.state === "recovery"}<p>
+        {#if row.state === "recovery" && row.errorCode === "stale_start"}<p>
+            This start could not be sent within two minutes of the tap, so it
+            was not started late. Start the timer again from your reading list
+            if you are still reading, then discard this copy.
+          </p>{:else if row.state === "recovery"}<p>
             The original connection or timer changed. This interval will not be
             sent to your current connection automatically.
           </p>{/if}
@@ -692,8 +708,14 @@
                 type="button"
                 class="secondary-button"
                 disabled={busy}
-                onclick={() => recoverReading(row)}>Open reading form</button
-              >{/if}<button
+                onclick={() =>
+                  recoverReading(
+                    row,
+                    null,
+                    deviceOffset(row.startClock, knownClockOffset(), installId()),
+                    row.startClock?.startClockOffset ?? null,
+                  )}>Open reading form</button
+              >{/if}{#if row.errorCode !== "stale_start"}<button
               type="button"
               class="secondary-button"
               disabled={busy}
@@ -706,7 +728,7 @@
                   });
                   await reconcileTimerOutbox(uid);
                 })}>Retry original operation</button
-            ><button type="button" class="secondary-button" disabled={busy} onclick={() => discard(row)}
+            >{/if}<button type="button" class="secondary-button" disabled={busy} onclick={() => discard(row)}
               >Discard device copy</button
             >{/if}
         </div>

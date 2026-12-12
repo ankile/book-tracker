@@ -8,9 +8,12 @@
   import type { Author } from '$lib/interfaces/author.ts';
   import type { Book } from '$lib/interfaces/book.ts';
 
+  // Keyed on the uid, not the user object: the store re-emits the same
+  // account on token and verification refreshes.
+  const userId = $derived($user?.uid);
   let authorList = $state<Author[] | undefined>(undefined);
   $effect(() => {
-    if ($user) {
+    if (userId) {
       const authorsStore = Database.getAuthors();
       const unsubscribe = authorsStore.subscribe((data) => (authorList = data));
       return unsubscribe;
@@ -19,8 +22,8 @@
 
   let allBooks = $state<Book[] | undefined>(undefined);
   $effect(() => {
-    if ($user) {
-      const booksStore = Database.getAllBooks($user.uid);
+    if (userId) {
+      const booksStore = Database.getAllBooks(userId);
       const unsubscribe = booksStore.subscribe((data) => (allBooks = data));
       return unsubscribe;
     }

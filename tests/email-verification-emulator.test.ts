@@ -12,7 +12,8 @@ import {
 import { refreshVerification, sendVerificationEmail, syncVerifiedClaim } from '../src/lib/firebase/emailVerification.ts';
 
 const PROJECT_ID = 'book-tracker-rules-test';
-const AUTH_EMULATOR = 'http://127.0.0.1:9099';
+// The emulator run's Auth host (tests/setup.ts keeps it on loopback).
+const AUTH_EMULATOR = `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`;
 
 interface OobCode {
   email: string;

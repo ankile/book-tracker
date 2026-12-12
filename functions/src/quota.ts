@@ -25,13 +25,7 @@ export type QuotaDecision =
 // to write, Firestore aborts one commit, and its retry reads limit + 1 and
 // reports firstRefusal false. Without the write the two transactions would
 // not conflict and both would log.
-//
-// applyQuota is the same decision inside a caller's own transaction, for
-// counters that must move atomically with another write (the Toggl queue
-// counts a row in the transaction that first touches it, so a redelivered
-// event cannot count it twice). The read must have happened in that
-// transaction already; the writes are queued on it.
-export function applyQuota(
+function applyQuota(
   tx: Transaction,
   quotaRef: DocumentReference,
   data: Record<string, unknown> | undefined,

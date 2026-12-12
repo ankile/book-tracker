@@ -1,27 +1,23 @@
 <script lang="ts">
   // Small record tiles: momentum vs lifetime pace, biggest day, longest
-  // sitting, median session, fastest finish. Pure derivations from the
-  // page's live listeners.
-  import { computeMomentum, computeSuperlatives } from '$lib/utils/sessions.ts';
+  // sitting, median session, fastest finish. Display only: /me passes the
+  // values it already computed for the published profile (each is a full
+  // pass over the reading history), and a profile page passes the
+  // published records.
   import { formatTime } from '$lib/utils/format.ts';
-  import type { SuperlativeBookView } from '$lib/utils/sessions.ts';
-  import type { BookTimeline } from '$lib/interfaces/analytics.ts';
-  import type { ProfileRecords } from '$lib/interfaces/profile.ts';
-  import type { BookUpdateView } from '$lib/interfaces/reading.ts';
+  import type { Superlatives } from '$lib/interfaces/analytics.ts';
+  import type { Momentum, ProfileRecords } from '$lib/interfaces/profile.ts';
 
-  // timelines is the page-level buildBookTimelines result, computed once
-  // and shared across sections.
   let {
-    sessions = [], books = [], timelines = new Map(), published = null,
+    momentum: liveMomentum = null, superlatives: liveSuperlatives = null, published = null,
   }: {
-    sessions?: BookUpdateView[];
-    books?: SuperlativeBookView[];
-    timelines?: Map<string, BookTimeline>;
+    momentum?: Momentum | null;
+    superlatives?: Superlatives | null;
     published?: ProfileRecords | null;
   } = $props();
 
-  const momentum = $derived(published ? published.momentum : computeMomentum(sessions, new Date()));
-  const superlatives = $derived(published ? published.superlatives : computeSuperlatives(sessions, books, timelines));
+  const momentum = $derived(published ? published.momentum : liveMomentum);
+  const superlatives = $derived(published ? published.superlatives : liveSuperlatives);
 
   const formatDay = (dayKey: string) => {
     const [year, month, day] = dayKey.split('-').map(Number);

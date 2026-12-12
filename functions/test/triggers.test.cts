@@ -77,12 +77,8 @@ interface FunctionsBundle {
     syncqueue: DeployedFunction;
   };
   toggl: {
-    clearstopping: DeployedFunction;
     cleartoken: DeployedFunction;
     savetoken: DeployedFunction;
-    start: DeployedFunction;
-    stop: DeployedFunction;
-    syncqueue: DeployedFunction;
   };
 }
 type Write = [
@@ -135,13 +131,11 @@ test("preserves the deployed function export names", () => {
   ]);
   assert.deepEqual(Object.keys(functions.telemetry), ["reportissue"]);
   assert.deepEqual(Object.keys(functions.timetracking).sort(), ["accept","acknowledge","acknowledgelegacy","clear","connect","context","inspect","replace","retry","sweep","syncqueue"]);
+  // The v1 timer functions (start, stop, clearstopping, syncqueue) are
+  // retired; every timer runs through timetracking-*.
   assert.deepEqual(Object.keys(functions.toggl).sort(), [
-    "clearstopping",
     "cleartoken",
     "savetoken",
-    "start",
-    "stop",
-    "syncqueue",
   ]);
 });
 
@@ -163,9 +157,7 @@ test("keeps every function in europe-west1 on its required generation", () => {
     functions.catalog.workreaders,
     functions.telemetry.reportissue,
     functions.toggl.savetoken,
-    functions.toggl.clearstopping,
-    functions.toggl.start,
-    functions.toggl.stop,
+    functions.toggl.cleartoken,
   ];
   for (const deployedFunction of gen1Functions) {
     assert.equal(deployedFunction.__endpoint.platform, "gcfv1");
@@ -177,7 +169,7 @@ test("keeps every function in europe-west1 on its required generation", () => {
     functions.syncbooksharingprojection,
     functions.syncsharingaccountprojection,
     functions.syncsharingsettingprojection,
-    functions.toggl.syncqueue,
+    functions.timetracking.syncqueue,
   ];
   for (const deployedFunction of gen2Functions) {
     assert.equal(deployedFunction.__endpoint.platform, "gcfv2");
@@ -211,17 +203,17 @@ test("preserves the Firestore and Authentication event contracts", () => {
     "providers/firebase.auth/eventTypes/user.delete",
   );
   assert.equal(
-    functions.toggl.syncqueue.__endpoint.eventTrigger.eventType,
+    functions.timetracking.syncqueue.__endpoint.eventTrigger.eventType,
     "google.cloud.firestore.document.v1.written",
   );
   assert.equal(
-    functions.toggl.syncqueue.__endpoint.eventTrigger.retry,
+    functions.timetracking.syncqueue.__endpoint.eventTrigger.retry,
     true,
   );
   assert.equal(
-    functions.toggl.syncqueue.__endpoint.eventTrigger
+    functions.timetracking.syncqueue.__endpoint.eventTrigger
       .eventFilterPathPatterns.document,
-    "users/{uid}/togglQueue/{queueId}",
+    "users/{uid}/timeTrackingQueue/{operationId}",
   );
   assert.equal(
     functions.deletebookupdates.__endpoint.eventTrigger.eventType,
@@ -897,8 +889,7 @@ test("binds the migrated Runtime Config secret only to booksapi", () => {
   }
   for (const callable of [
     functions.toggl.savetoken,
-    functions.toggl.start,
-    functions.toggl.stop,
+    functions.toggl.cleartoken,
   ]) {
     assert.notEqual(callable.__endpoint.callableTrigger, undefined);
   }
@@ -996,11 +987,7 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "catalog.workreaders": functions.catalog.workreaders,
     "telemetry.reportissue": functions.telemetry.reportissue,
     "toggl.savetoken": functions.toggl.savetoken,
-    "toggl.start": functions.toggl.start,
-    "toggl.stop": functions.toggl.stop,
-    "toggl.clearstopping": functions.toggl.clearstopping,
     "toggl.cleartoken": functions.toggl.cleartoken,
-    "toggl.syncqueue": functions.toggl.syncqueue,
     "timetracking.accept": functions.timetracking.accept,
     "timetracking.acknowledge": functions.timetracking.acknowledge,
     "timetracking.acknowledgelegacy": functions.timetracking.acknowledgelegacy,
@@ -1077,7 +1064,6 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "functions.syncbooksharingprojection",
     "functions.syncsharingaccountprojection",
     "functions.syncsharingsettingprojection",
-    "functions.toggl.syncqueue",
     "functions.timetracking.syncqueue",
     "functions.liveactivity.sync",
   ]);
@@ -1108,13 +1094,9 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "functions.catalog.workreaders": 10,
     "functions.telemetry.reportissue": 10,
     "functions.toggl.savetoken": 10,
-    "functions.toggl.start": 10,
-    "functions.toggl.stop": 10,
-    "functions.toggl.clearstopping": 10,
     "functions.toggl.cleartoken": 10,
     "functions.createUserDocument": 10,
     "functions.deleteUserDocument": 10,
-    "functions.toggl.syncqueue": 5,
     "functions.timetracking.accept": 10,
     "functions.timetracking.acknowledge": 10,
     "functions.timetracking.acknowledgelegacy": 10,
@@ -1139,8 +1121,10 @@ test("runs every function as its dedicated least-privilege identity", () => {
     assert.equal(deployedFunction.__endpoint.maxInstances, caps[name], `${name} maxInstances`);
   }
   // The admin callables are CPU-bound (gen-1 CPU scales with memory) and
-  // the overview is the slowest call in the project; everything else keeps
-  // the defaults so a stranger-invokable function never costs more.
+  // the overview is the slowest call in the project. The time-tracking
+  // callables sit behind a reader's timer tap, where the 1.4 GHz tier
+  // shortens cold boot and every request. Everything else keeps the
+  // defaults.
   for (const adminFunction of [
     functions.admin.overview,
     functions.admin.catalogapply,
@@ -1150,7 +1134,11 @@ test("runs every function as its dedicated least-privilege identity", () => {
     assert.equal(adminFunction.__endpoint.timeoutSeconds, 120);
   }
   for (const [name, deployedFunction] of exported) {
-    if (name.startsWith("functions.admin.") || deployedFunction.__endpoint.platform !== "gcfv1") continue;
+    if (!name.startsWith("functions.timetracking.") || name.endsWith(".syncqueue")) continue;
+    assert.equal(deployedFunction.__endpoint.availableMemoryMb, 1024, `${name} memory`);
+  }
+  for (const [name, deployedFunction] of exported) {
+    if (name.startsWith("functions.admin.") || name.startsWith("functions.timetracking.") || deployedFunction.__endpoint.platform !== "gcfv1") continue;
     // Unset memory is a ResetValue sentinel, never a number.
     assert.notEqual(typeof deployedFunction.__endpoint.availableMemoryMb, "number", `${name} memory`);
   }

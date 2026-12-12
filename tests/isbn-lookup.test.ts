@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { lookupIsbnSources, primaryLookup } from '../src/lib/utils/isbnLookup.ts';
+import { fetchNasjonalbiblioteket, lookupIsbnSources, primaryLookup } from '../src/lib/utils/isbnLookup.ts';
 import { selectLookupMetadata } from '../src/lib/utils/bookMetadata.ts';
 
 const ISBN = '9788205394810';
@@ -103,4 +103,71 @@ test('an unparseable Open Library answer counts as knowing nothing', async () =>
   });
   assert.equal(sources.openLibrary, null);
   assert.equal(sources.google?.title, 'Sult');
+});
+
+// A source that hangs instead of failing is the same outage again: the
+// 2026-09-18 fix kept a failing source from discarding the others, but a
+// request that never answers still held the whole lookup until the
+// browser gave up. Each source now has a deadline, past which it counts
+// as knowing nothing and its requests are aborted.
+test('a hanging source is cut off at its deadline and the others still answer', {timeout: 2_000}, async (t) => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const signals: (AbortSignal | null | undefined)[] = [];
+  const answered = fakeFetch({
+    'https://api.nb.no/catalog/v1/items': () => jsonResponse({
+      _embedded: {items: [{id: 'nb-1', metadata: {title: 'Sult', creators: ['Hamsun, Knut'], pageCount: 199,
+        originInfo: {publisher: 'Gyldendal Norsk Forlag', issued: '2009'}}}]},
+    }),
+    'https://api.nb.no/catalog/v1/metadata/nb-1/mods': () => new Response('<mods:mods/>', {status: 200}),
+  });
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).startsWith('https://openlibrary.org/')) {
+      signals.push(init?.signal);
+      return new Promise<Response>(() => {});
+    }
+    return answered(input, init);
+  }) as typeof fetch;
+  let settled = false;
+  const pending = lookupIsbnSources(ISBN, {
+    fetch: fetchImpl,
+    google: () => new Promise(() => {}),
+  }).finally(() => { settled = true; });
+  const flush = async () => { for (let turn = 0; turn < 5; turn += 1) await new Promise(setImmediate); };
+
+  await flush();
+  assert.equal(settled, false);
+  t.mock.timers.tick(5_000);
+  await flush();
+  // Open Library is given up on and its request aborted; Google, which may
+  // be cold-starting a callable, still has until 10 s.
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0]?.aborted, true);
+  assert.equal(settled, false);
+  t.mock.timers.tick(5_000);
+  const sources = await pending;
+  assert.equal(sources.openLibrary, null);
+  assert.equal(sources.google, null);
+  assert.equal(sources.nb?.publisher, 'Gyldendal Norsk Forlag');
+  assert.equal(primaryLookup(sources)?.title, 'Sult');
+});
+
+// The national library answers in two requests, a search then the item's
+// MODS record; a deadline that aborted only the first would leave a hung
+// MODS request holding the source past its cut-off.
+test('both national library requests carry the lookup signal', async () => {
+  const controller = new AbortController();
+  const signals: Record<string, AbortSignal | null | undefined> = {};
+  const routes = fakeFetch({
+    'https://api.nb.no/catalog/v1/items': () => jsonResponse({
+      _embedded: {items: [{id: 'nb-1', metadata: {title: 'Sult', creators: ['Hamsun, Knut']}}]},
+    }),
+    'https://api.nb.no/catalog/v1/metadata/nb-1/mods': () => new Response('<mods:mods/>', {status: 200}),
+  });
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    signals[new URL(String(input)).pathname] = init?.signal;
+    return routes(input, init);
+  }) as typeof fetch;
+  assert.equal((await fetchNasjonalbiblioteket(ISBN, fetchImpl, controller.signal))?.title, 'Sult');
+  assert.deepEqual(Object.keys(signals).sort(), ['/catalog/v1/items', '/catalog/v1/metadata/nb-1/mods']);
+  for (const [path, signal] of Object.entries(signals)) assert.equal(signal, controller.signal, path);
 });

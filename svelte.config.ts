@@ -1,17 +1,25 @@
 import adapter from '@sveltejs/adapter-static';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import type { Config } from '@sveltejs/kit';
+import { emulatorPorts } from './src/lib/firebase/emulatorPorts.ts';
 
 const verificationVersion = process.env.BOOK_TRACKER_BUILD_VERSION;
 
 // Emulator suites (VITE_EMULATOR=1, set by playwright.config.ts and the
 // README's emulator dev loop) talk to local Auth/Firestore/Functions
-// emulators on their own ports — different origins, so connect-src must
-// name them there. Production builds never set the variable, so the
-// shipped policy contains no loopback origin.
+// emulators on their own ports (firebase.json's, or the free ones
+// emulator-exec.ts chose) — different origins, so connect-src must name
+// them there. Production builds never set the variable, so the shipped
+// policy contains no loopback origin.
+const ports = emulatorPorts(process.env);
 const emulatorConnectSrc: (`http://127.0.0.1:${number}` | `ws://127.0.0.1:${number}`)[] =
 	process.env.VITE_EMULATOR
-		? ['http://127.0.0.1:9099', 'http://127.0.0.1:8080', 'http://127.0.0.1:5001', 'ws://127.0.0.1:8080']
+		? [
+				`http://127.0.0.1:${ports.auth}`,
+				`http://127.0.0.1:${ports.firestore}`,
+				`http://127.0.0.1:${ports.functions}`,
+				`ws://127.0.0.1:${ports.firestore}`
+			]
 		: [];
 
 const config: Config = {

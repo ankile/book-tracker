@@ -10,10 +10,10 @@ const TEST_PASSWORD = 'valid-test-password';
 function requireLocalEmulators(): void {
   const firestoreHost = process.env.FIRESTORE_EMULATOR_HOST;
   const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
-  if (!/^(?:127\.0\.0\.1|localhost):8080$/.test(firestoreHost ?? '')) {
+  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(firestoreHost ?? '')) {
     throw new Error(`Expected the local Firestore emulator, got ${firestoreHost ?? 'unset'}`);
   }
-  if (!/^(?:127\.0\.0\.1|localhost):9099$/.test(authHost ?? '')) {
+  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(authHost ?? '')) {
     throw new Error(`Expected the local Auth emulator, got ${authHost ?? 'unset'}`);
   }
 }

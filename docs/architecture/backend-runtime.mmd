@@ -3,7 +3,7 @@ title: Backend responsibilities and data flows
 ---
 flowchart TB
   accTitle: Book Tracker backend responsibilities and data flows
-  accDescr: High-level request and event paths show how published profiles, book information, issue reporting, restricted operations, optional time tracking, offline recovery, and lifecycle cleanup move through the backend without exposing deployment details.
+  accDescr: High-level request and event paths show how published profiles, book information, issue reporting, restricted operations, optional time tracking, offline recovery, and lifecycle cleanup move through the backend without exposing deployment details. Timer starts use context prepared in advance, are accepted only if the running timer is unchanged, and fall back to a durable local timer when the selected service is unavailable.
 
   classDef source fill:#f7f8f8,stroke:#8b9691,color:#263331,stroke-width:2px;
   classDef mediation fill:#fff7e8,stroke:#b98a3c,color:#5b421f,stroke-width:2px;
@@ -16,7 +16,7 @@ flowchart TB
     direction LR
     webrequest["<b>Visitor or indexer</b><br/>Published profile request"]:::source
     webdelivery["<b>Web delivery layer</b><br/>Routes dynamic profile traffic"]:::mediation
-    publicrenderer["<b>Profile renderer</b><br/>Checks publication state<br/>and builds a public response"]:::service
+    publicrenderer["<b>Profile renderer</b><br/>Reads profile and discovery state together, retries a transient read once, and builds a public response"]:::service
     publicprojection[("<b>Published profile projection</b><br/>Only fields intended for sharing")]:::data
     webresponse["<b>Public response</b><br/>Page, data projection, or not found"]:::source
     webrequest --> webdelivery --> publicrenderer --> publicprojection --> webresponse
@@ -54,20 +54,22 @@ flowchart TB
 
   subgraph timerpath[Optional time tracking]
     direction LR
-    timerbrowser["<b>Signed-in reader</b><br/>Connects or uses a reading timer"]:::source
-    timerapi["<b>Integration service</b><br/>Authorizes requests and protects credentials"]:::service
+    timerbrowser["<b>Signed-in reader</b><br/>Connects or uses a reading timer. Start context is prepared while the list is visible; requests have bounded client deadlines"]:::source
+    timerapi["<b>Integration service</b><br/>Authorizes requests and protects credentials. Accepts a start only if the running timer is unchanged, otherwise the app asks again"]:::service
     timerstate[("<b>Private timer state</b><br/>Connection revisions · shared timer claim<br/>immutable acceptance records")]:::data
     timerprovider["<b>External time-tracking service</b><br/>Reading activity"]:::external
+    timerlocal["<b>Durable local timer</b><br/>Used when the selected service is unavailable; joins offline recovery"]:::mediation
     timerbrowser --> timerapi --> timerstate
     timerapi --> timerprovider
+    timerbrowser -->|"service unavailable"| timerlocal
   end
 
   subgraph offlinepath[Offline recovery]
     direction LR
     offlinebrowser["<b>Device goes offline</b><br/>Finishes a timer action"]:::source
-    localqueue["<b>Durable client queue</b><br/>Preserves original intent until server acceptance"]:::mediation
+    localqueue["<b>Durable client queue</b><br/>Preserves original intent until server acceptance. Replayed while the app is visible and on return to the foreground"]:::mediation
     syncedwork[("<b>Validated deferred work</b><br/>Owner-scoped recovery state")]:::data
-    syncworker["<b>Synchronization worker</b><br/>Claims work · freezes requests<br/>retries or requests review"]:::service
+    syncworker["<b>Synchronization worker</b><br/>Claims work · waits out an in-flight request · freezes requests · retries or requests review"]:::service
     syncprovider["<b>External integration</b><br/>Receives the recovered activity"]:::external
     offlinebrowser --> localqueue -->|"reconnect"| syncedwork --> syncworker --> syncprovider
   end

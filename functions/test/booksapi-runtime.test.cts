@@ -5,13 +5,7 @@ const test: typeof import("node:test").test = require("node:test");
 const {getFirestore}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
 
 type TestContext = import("node:test").TestContext;
-type Quota = Record<string, unknown> | undefined;
 type UserData = Record<string, unknown> | undefined;
-interface TransactionStub {
-  get(ref: object): Promise<{data(): Quota}>;
-  set(ref: object, value: Record<string, unknown>): void;
-  update(ref: object, patch: Record<string, unknown>): void;
-}
 interface Deployed {
   booksapi: {
     lookupisbn: {
@@ -30,57 +24,49 @@ const deployed: Deployed = require("../lib");
 const db = getFirestore();
 const authContext = {auth: {uid: "owner", token: {email_verified: true}}};
 
-function snapshot(data: Quota): {data(): Quota} {
-  return {data: () => data};
-}
-
-function installQuotaStore(
+// The only Firestore the lookup touches is the caller's user document; any
+// other access (a quota transaction, say) hits the dead emulator host and
+// fails the test.
+function installUserStore(
   t: TestContext,
   userData: UserData = {},
-): {quota(): Quota; userReads(): number} {
-  const quotaRef = {};
-  let quota: Quota;
+  respond: (answer: () => void) => void = (answer) => answer(),
+): {userReads(): number} {
   let userReads = 0;
   t.mock.method(db, "collection", (name: string) => {
     assert.equal(name, "users");
     return {doc: (uid: string) => {
       assert.equal(uid, "owner");
-      return {get: async () => {
+      return {get: () => new Promise((resolve) => {
         userReads += 1;
-        return {
+        respond(() => resolve({
           exists: userData !== undefined,
           get: (field: string) => userData?.[field],
-        };
-      }};
+        }));
+      })};
     }};
   });
-  t.mock.method(db, "doc", (path: string) => {
-    assert.equal(path, "users/owner/functionQuotas/booksApi");
-    return quotaRef;
-  });
-  t.mock.method(db, "runTransaction", async (handler: (transaction: TransactionStub) => Promise<unknown>) => handler({
-    get: async (ref: object) => {
-      assert.equal(ref, quotaRef);
-      return snapshot(quota);
-    },
-    set: (ref: object, value: Record<string, unknown>) => {
-      assert.equal(ref, quotaRef);
-      quota = value;
-    },
-    update: (ref: object, patch: Record<string, unknown>) => {
-      assert.equal(ref, quotaRef);
-      quota = {...quota, ...patch};
-    },
-  }));
-  return {quota: () => quota, userReads: () => userReads};
+  return {userReads: () => userReads};
 }
 
-test("lookupisbn rejects unverified and deleted accounts before quota or fetch", async (t) => {
-  const store = installQuotaStore(t, {deletedAt: {seconds: 1}});
+const lifeVolume = () => new Response(JSON.stringify({
+  totalItems: 1,
+  items: [{
+    volumeInfo: {
+      title: "Life",
+      authors: ["Keith Richards", "James Fox"],
+      pageCount: 576,
+      imageLinks: {thumbnail: "http://books.example/life.jpg"},
+    },
+  }],
+}), {status: 200});
+
+test("lookupisbn rejects unverified accounts before any read, and a deleted account's refusal wins over the lookup", async (t) => {
+  const store = installUserStore(t, {deletedAt: {seconds: 1}});
   let fetchCalls = 0;
   t.mock.method(global, "fetch", async () => {
     fetchCalls += 1;
-    throw new Error("fetch must not run");
+    return lifeVolume();
   });
   await assert.rejects(
     deployed.booksapi.lookupisbn.run(
@@ -90,21 +76,54 @@ test("lookupisbn rejects unverified and deleted accounts before quota or fetch",
     (error) => hasCode(error, "failed-precondition") && messageMatches(error, /Verify your email/),
   );
   assert.equal(store.userReads(), 0);
+  assert.equal(fetchCalls, 0);
   await assert.rejects(
     deployed.booksapi.lookupisbn.run({isbn: "9780000000002"}, authContext),
     (error) => hasCode(error, "failed-precondition") &&
       messageMatches(error, /account has been deleted/),
   );
   assert.equal(store.userReads(), 1);
-  assert.equal(store.quota(), undefined);
-  assert.equal(fetchCalls, 0);
+});
+
+// Both settle as rejections: the account check (deleted) and the lookup
+// (a non-transient Google answer). The refusal is what the caller sees.
+test("a deleted account's refusal wins over a failed lookup", async (t) => {
+  installUserStore(t, {deletedAt: {seconds: 1}});
+  let fetchCalls = 0;
+  t.mock.method(global, "fetch", async () => {
+    fetchCalls += 1;
+    return new Response("forbidden", {status: 403});
+  });
+  await assert.rejects(
+    deployed.booksapi.lookupisbn.run({isbn: "9780316034418"}, authContext),
+    (error) => hasCode(error, "failed-precondition") &&
+      messageMatches(error, /account has been deleted/),
+  );
+  assert.equal(fetchCalls, 1, "the lookup ran and failed alongside the refusal");
+});
+
+test("lookupisbn asks Google Books while the account check is still in flight", async (t) => {
+  let answerUserRead!: () => void;
+  installUserStore(t, {}, (answer) => {answerUserRead = answer;});
+  let fetchCalls = 0;
+  t.mock.method(global, "fetch", async () => {
+    fetchCalls += 1;
+    return lifeVolume();
+  });
+  const pending = deployed.booksapi.lookupisbn.run({isbn: "9780316034418"}, authContext);
+  await new Promise(setImmediate);
+  assert.equal(fetchCalls, 1, "the lookup does not wait for the user read");
+  answerUserRead();
+  assert.equal((await pending).volume?.title, "Life");
 });
 
 test("lookupisbn returns sanitized partial metadata", async (t) => {
-  const quota = installQuotaStore(t);
+  installUserStore(t);
   let requestedUrl: string | URL | Request | undefined;
-  t.mock.method(global, "fetch", async (url: string | URL | Request) => {
+  let requestSignal: AbortSignal | null | undefined;
+  t.mock.method(global, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
     requestedUrl = url;
+    requestSignal = init?.signal;
     return new Response(JSON.stringify({
       totalItems: 1,
       items: [{
@@ -129,28 +148,15 @@ test("lookupisbn returns sanitized partial metadata", async (t) => {
     requestedUrl,
     "https://books.example/volumes?key=secret&q=isbn:9780000000002&country=NO",
   );
-  assert.equal(quota.quota()?.count, 1);
+  assert.ok(requestSignal instanceof AbortSignal);
 });
 
-test("lookupisbn retries transient Google Books failures without charging quota again", async (t) => {
-  const quota = installQuotaStore(t);
+test("lookupisbn retries a transient Google Books failure once", async (t) => {
+  installUserStore(t);
   let fetchCalls = 0;
   t.mock.method(global, "fetch", async () => {
     fetchCalls += 1;
-    if (fetchCalls < 3) {
-      return new Response("temporarily unavailable", {status: 503});
-    }
-    return new Response(JSON.stringify({
-      totalItems: 1,
-      items: [{
-        volumeInfo: {
-          title: "Life",
-          authors: ["Keith Richards", "James Fox"],
-          pageCount: 576,
-          imageLinks: {thumbnail: "http://books.example/life.jpg"},
-        },
-      }],
-    }), {status: 200});
+    return fetchCalls < 2 ? new Response("temporarily unavailable", {status: 503}) : lifeVolume();
   });
 
   assert.deepEqual(
@@ -165,12 +171,11 @@ test("lookupisbn retries transient Google Books failures without charging quota 
       imageLinks: {thumbnail: "http://books.example/life.jpg"},
     }},
   );
-  assert.equal(fetchCalls, 3);
-  assert.equal(quota.quota()?.count, 1);
+  assert.equal(fetchCalls, 2);
 });
 
 test("lookupisbn does not retry a non-transient Google Books rejection", async (t) => {
-  const quota = installQuotaStore(t);
+  installUserStore(t);
   let fetchCalls = 0;
   t.mock.method(global, "fetch", async () => {
     fetchCalls += 1;
@@ -185,11 +190,10 @@ test("lookupisbn does not retry a non-transient Google Books rejection", async (
     (error) => hasCode(error, "internal"),
   );
   assert.equal(fetchCalls, 1);
-  assert.equal(quota.quota()?.count, 1);
 });
 
-test("lookupisbn stops after four transient Google Books failures", async (t) => {
-  const quota = installQuotaStore(t);
+test("lookupisbn stops after two transient Google Books failures", async (t) => {
+  installUserStore(t);
   let fetchCalls = 0;
   t.mock.method(global, "fetch", async () => {
     fetchCalls += 1;
@@ -203,8 +207,34 @@ test("lookupisbn stops after four transient Google Books failures", async (t) =>
     ),
     (error) => hasCode(error, "unavailable"),
   );
-  assert.equal(fetchCalls, 4);
-  assert.equal(quota.quota()?.count, 1);
+  assert.equal(fetchCalls, 2);
+});
+
+// AbortSignal.timeout runs on Node's internal timers, which mock timers do
+// not drive, so the test stands in its own signals and fires them by hand.
+test("a hung Google Books request is cut off by its 5 s attempt deadline inside an 8 s total", {timeout: 5_000}, async (t) => {
+  installUserStore(t);
+  const timeouts = new Map<number, AbortController>();
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const controller = new AbortController();
+    timeouts.set(ms, controller);
+    return controller.signal;
+  });
+  let fetchCalls = 0;
+  t.mock.method(global, "fetch", (_url: unknown, init?: RequestInit) => {
+    fetchCalls += 1;
+    // A request that never answers, released only by its signal, as fetch is.
+    return new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+    });
+  });
+  const pending = deployed.booksapi.lookupisbn.run({isbn: "9780316034418"}, authContext);
+  await new Promise(setImmediate);
+  assert.deepEqual([...timeouts.keys()].sort(), [5_000, 8_000]);
+  timeouts.get(5_000)?.abort(new DOMException("attempt timed out", "TimeoutError"));
+  await assert.rejects(pending, (error) => hasCode(error, "unavailable") &&
+    messageMatches(error, /did not answer in time/));
+  assert.equal(fetchCalls, 1);
 });
 
 test("the Functions emulator returns a local miss without outbound fetch", async (t) => {
@@ -217,7 +247,7 @@ test("the Functions emulator returns a local miss without outbound fetch", async
       process.env.FUNCTIONS_EMULATOR = previous;
     }
   });
-  const quota = installQuotaStore(t);
+  const store = installUserStore(t);
   t.mock.method(global, "fetch", async () => {
     throw new Error("The Functions emulator must not call Google Books.");
   });
@@ -229,34 +259,7 @@ test("the Functions emulator returns a local miss without outbound fetch", async
     ),
     {volume: null},
   );
-  assert.equal(quota.quota()?.count, 1);
-});
-
-test("lookupisbn enforces the per-user hourly quota before fetch", async (t) => {
-  installQuotaStore(t);
-  let fetchCalls = 0;
-  t.mock.method(global, "fetch", async () => {
-    fetchCalls += 1;
-    return new Response(JSON.stringify({totalItems: 0}), {status: 200});
-  });
-
-  for (let index = 0; index < 60; index += 1) {
-    assert.deepEqual(
-      await deployed.booksapi.lookupisbn.run(
-        {isbn: "9780000000002"},
-        authContext,
-      ),
-      {volume: null},
-    );
-  }
-  await assert.rejects(
-    deployed.booksapi.lookupisbn.run(
-      {isbn: "9780000000002"},
-      authContext,
-    ),
-    (error) => hasCode(error, "resource-exhausted"),
-  );
-  assert.equal(fetchCalls, 60);
+  assert.equal(store.userReads(), 1);
 });
 
 function hasCode(error: unknown, code: string): boolean {

@@ -2,10 +2,10 @@
   // The plan's headline numbers and the sentence they add up to, with the
   // evidence behind the daily budget and the reader's scenario control.
   import BookSummary from '../BookSummary.svelte';
-  import type { SnapshotState } from '../../firebase/db.ts';
+  import type { ListenerState } from '../../firebase/db.ts';
   import type { PlanEntry, PlanSnapshot } from '../../interfaces/readingPlan.ts';
   import { PLAN_WINDOW_DAYS, type DailyBudget, type Schedule, type YearSummary } from '../../utils/readingPlan.ts';
-  import { formatFullDate, formatHours, formatMonth } from '../../utils/planView.ts';
+  import { formatFullDate, formatHours, formatMonth, historyNote as noteFor } from '../../utils/planView.ts';
 
   let {
     budget, scenario, schedule, year, pagesLeft, rowCount, crossingTitle, historyState, planState, timerRunning, onscenario,
@@ -17,7 +17,7 @@
     pagesLeft: number;
     rowCount: number;
     crossingTitle: string | null;
-    historyState: SnapshotState | undefined;
+    historyState: ListenerState;
     planState: PlanSnapshot<PlanEntry[]> | undefined;
     timerRunning: boolean;
     onscenario: (minutes: number | null) => void;
@@ -53,7 +53,9 @@
   const headline = $derived.by(() => {
     if (rowCount === 0) return '';
     if (minutesPerDay <= 0) {
-      return `No reading recorded between ${window}. Set a daily scenario below to see dates.`;
+      return historyState === 'failed'
+        ? 'Your reading history could not be loaded. Set a daily scenario below to see dates.'
+        : `No reading recorded between ${window}. Set a daily scenario below to see dates.`;
     }
     if (!schedule.complete) {
       return `At ${Math.round(minutesPerDay)} minutes a day the known books take ${formatHours(schedule.knownMinutes)}; the queue's end needs every book's pages and pace.`;
@@ -72,12 +74,7 @@
     ? `Average of the ${PLAN_WINDOW_DAYS} completed reading days ${window}, days without reading included, from ${budget.sessions} saved ${budget.sessions === 1 ? 'session' : 'sessions'} across your library. Today's ${Math.round(budget.todayMinutes)} recorded minutes reduce today's budget and are not in the average. Sessions count on the day they were saved; a session that ran past the 3 a.m. boundary is not split. Book pace comes from lifetime evidence, not this window.`
     : `Your scenario replaces the measured ${Math.round(budget.minutesPerDay)} minutes a day (${window}). Today's ${Math.round(budget.todayMinutes)} recorded minutes still reduce today's budget.`);
 
-  const historyNote = $derived.by(() => {
-    if (historyState === undefined) return 'Loading reading history; the budget may still change.';
-    if (historyState.hasPendingWrites) return 'A saved session is still waiting for the server; the budget includes it.';
-    if (historyState.fromCache) return 'History shown from this device’s cache; it may be incomplete until the server confirms it.';
-    return null;
-  });
+  const historyNote = $derived(noteFor(historyState));
 
   const saveNote = $derived.by(() => {
     if (planState === undefined) return null;

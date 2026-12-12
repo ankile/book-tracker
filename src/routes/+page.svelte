@@ -10,12 +10,13 @@
   // library has actually loaded and holds no book at all, finished or not:
   // the store is undefined until the first snapshot, and a flash of "add
   // your first book" over a loading list would be wrong for everyone else.
+  // Keyed on the uid, not the user object: the store re-emits the same
+  // account on token and verification refreshes.
+  const userId = $derived($user?.uid);
   let allBooks = $state<Book[] | undefined>(undefined);
   $effect(() => {
-    const current = $user;
-    if (!current) return;
-    const booksStore = Database.getAllBooks(current.uid);
-    return booksStore.subscribe((books) => (allBooks = books));
+    if (!userId) return;
+    return Database.getAllBooks(userId).subscribe((books) => (allBooks = books));
   });
   const libraryEmpty = $derived(allBooks !== undefined && allBooks.length === 0);
   let firstBookModal = $state(false);

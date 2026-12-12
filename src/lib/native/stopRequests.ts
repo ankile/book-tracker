@@ -1,6 +1,7 @@
 // A lock-screen Stop waiting for the Reading list. The bridge files it;
 // the Reading list runs its normal stop flow for it once the books load.
 import { writable } from 'svelte/store';
+import { holdLaunchRelease } from '../app-update.ts';
 import { Database } from '../firebase/db.ts';
 import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
@@ -18,6 +19,8 @@ export function claimShows(timerId: string | null | undefined): void {
 }
 
 export function requestStop(request: StopRequest): void {
+  // The stop flow must not be reloaded away by a new release.
+  holdLaunchRelease();
   pending.set(request);
   if (window.location.pathname !== '/') {
     void import('$app/navigation').then(({ goto }) => goto('/'));

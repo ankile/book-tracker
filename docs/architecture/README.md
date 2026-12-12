@@ -56,6 +56,20 @@ deterministic SVG generator.
 - A managed delivery layer serves the application and published profile pages.
 - The browser owns the user interface, session-aware navigation, local caching,
   and offline work.
+- The installed app answers navigations to application pages from its own
+  cached shell before touching the network. Published profiles, the sitemap,
+  and static files stay network-first. The app checks for a new release when it
+  returns to the foreground, and the next navigation after a release is a full
+  load of the new version.
+- Only application pages load identity and data access. A device with a saved
+  session draws the signed-in layout at once while identity restores the
+  session. An anonymous visit to a published profile loads neither.
+- Timer starts use context prepared while the book list is visible. The backend
+  accepts a start only if the running timer is unchanged since the reader chose
+  it; otherwise the app asks again. If the selected time-tracking service is
+  unavailable, the start falls back to a durable local timer. Interactive timer
+  requests have bounded client deadlines, and recovery of saved timer work runs
+  while the app is visible and again when it returns to the foreground.
 - Managed identity establishes the signed-in user. Data permissions enforce
   owner scope and validate writes.
 - Backend services perform operations that require server-side authorization,
@@ -67,6 +81,9 @@ deterministic SVG generator.
   define the browser's private-data permissions.
 - Operational telemetry records bounded health and issue signals without
   becoming part of the product's public data model.
+- A release publishes the site and the backend together, keeps the previous
+  release's application files available so open pages keep working, refreshes
+  the delivery cache, and then checks the live site through the public domain.
 
 ## Security model
 
@@ -140,7 +157,27 @@ The renderer writes SVG and PNG versions, then verifies that:
 
 - every application page appears in the navigation diagram and route matrix;
 - every Mermaid source has an accessible title and description;
-- every SVG and PNG exists and is newer than its source;
+- every SVG and PNG exists and is the render of its current source, shared
+  styles and render settings: the renderer records a hash of each image's
+  inputs (its source, the shared styles and `render-settings.sh`, which holds
+  the sizes, backgrounds and the pinned mermaid-cli, mermaid, puppeteer and
+  Chrome for Testing versions; any edit to it, comments included, marks every
+  image stale) and of the image itself in `rendered-from.json`, and the
+  verifier recomputes both, so a source edited without a render, or an image
+  replaced by hand or by a merge, fails. Commit `rendered-from.json` with the
+  images. `node docs/architecture/rendered.ts` records whatever is on disk,
+  so run it only through `render.sh`, which renders into a temporary
+  directory and replaces the committed images only once every render has
+  succeeded. It keeps an image whose inputs are unchanged since its committed
+  render, since Chrome's rasterizer can differ by a few anti-aliased pixels
+  between identical runs, judging `site-access.png` by the new
+  `site-access.svg`, and prints which images it replaced and which it kept.
+  It stops if `mmdc` would load another mermaid or puppeteer than the pinned
+  ones, or puppeteer would drive another Chrome. The renderer downloads that
+  Chrome for Testing into puppeteer's cache on its first run and uses it for
+  every image, even where puppeteer is set up to use another browser. To
+  re-render every image anyway, delete `rendered-from.json` and run
+  `render.sh`;
 - the public sources do not contain common forms of infrastructure identifiers.
 
 Run the verifier directly when checking an existing render:

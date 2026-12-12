@@ -38,6 +38,34 @@ export type TimerV2 = {
   queueId: string | null;
   errorCode: string | null;
 };
+// Released clients (66e0232) decode a timer, a queue row and the timer
+// controls with an exact key list, so clock offsets never go on those
+// documents. A local timer's start offset lives beside it on the book
+// (activeTimerClock), which those clients read leniently, and a stop's
+// offsets on its acknowledgement (timerOperations), which they read only
+// for its intent. tests/released-client-compat.test.ts holds that line.
+//
+// A local timer's start is stamped by the device that started it, which
+// need not be the one that stops it. startClockOffset is the server clock
+// minus that device's clock as the device estimated it when it started the
+// timer (timerClock.ts), and installId names that device's install, so the
+// same install can reuse it when it stops without a fresh measurement.
+// Absent when the start had no measurement, on remote timers (their start
+// is the provider's) and from older clients.
+export type TimerStartClock = {
+  timerId: string;
+  startClockOffset: number;
+  installId: string;
+};
+// A stop's clocks, kept on its acknowledgement: clockOffset is the server
+// clock minus the stopping device's clock, startClockOffset the stopped
+// timer's (TimerStartClock). Null when unknown, and on operations from
+// older clients and on reviewed replacements, whose times are the reader's.
+export type StopClock = {
+  clockOffset: number | null;
+  startClockOffset: number | null;
+};
+export const NO_CLOCK: StopClock = { clockOffset: null, startClockOffset: null };
 export type ClaimV2 =
   | {
       version: 2;
@@ -95,12 +123,132 @@ export type OperationAck = {
   action: TimerIntent["action"];
   acceptedAt: number;
 };
-export type TimerControls = {
-  threeggleEnabled: boolean;
-  timerWriteVersion: 1 | 2;
-};
+export type TimerControls = { threeggleEnabled: boolean };
 
 export type TimerInterval = { start: string; end: string };
+
+// A device clock this close to the server's is taken as it is: an offset
+// measured on a call also holds the call's transit and a cold boot.
+export const CLOCK_TOLERANCE_MS = 15_000;
+// What to add to a device-stamped time to put it on the server's clock.
+export function clockCorrection(offset: number | null): number {
+  return offset !== null && Math.abs(offset) > CLOCK_TOLERANCE_MS ? offset : 0;
+}
+export function decodeClockOffset(value: unknown): number | null {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value))
+    fail("clock offset");
+  return value;
+}
+// A timer's start on the server's clock, in ms. A remote timer's start is
+// the provider's own and is never shifted. A local timer's start was stamped
+// by the device that started it, so it is corrected by that device's offset
+// (startOffset); when that is unknown, by `fallback`, the offset of the
+// device reading or stopping it now. The two are usually the same device,
+// and timers from before startOffset existed keep that behaviour.
+export function correctedStart(
+  timer: { start: string; remote: RemoteReference | null },
+  startOffset: number | null,
+  fallback: number | null,
+): number {
+  return (
+    Date.parse(timer.start) +
+    (timer.remote === null ? clockCorrection(startOffset ?? fallback) : 0)
+  );
+}
+// A stop's device-stamped times on the server's clock, in ms. Its end is
+// the stopping device's tap, corrected by that device's offset (offset).
+// Its start is corrected by correctedStart.
+export function correctedStop(
+  intent: TimerIntent,
+  offset: number | null,
+  startOffset: number | null,
+): { start: number; end: number } {
+  if (intent.end === null) throw new Error("A stop requires an end.");
+  return {
+    start: correctedStart(intent, startOffset, offset),
+    end: Date.parse(intent.end) + clockCorrection(offset),
+  };
+}
+// This device's offset for stopping or showing a timer: its live
+// measurement, or else, when this same install stamped the timer's start,
+// the offset it measured then. That keeps both ends of a same-device
+// interval on one clock after a reload or a sleep dropped the measurement
+// (timerClock.ts keeps it in memory only). Another install's start offset
+// says nothing about this device's clock.
+export function deviceOffset(
+  startClock: TimerStartClock | null,
+  live: number | null,
+  installId: string,
+): number | null {
+  if (live !== null) return live;
+  return startClock !== null && startClock.installId === installId
+    ? startClock.startClockOffset
+    : null;
+}
+// How long a running timer has run, in ms, on the server's clock: `now` is
+// this device's clock and `offset` this device's offset (deviceOffset).
+export function runningElapsed(
+  timer: TimerV2,
+  startClock: TimerStartClock | null,
+  now: number,
+  offset: number | null,
+): number {
+  return (
+    now +
+    clockCorrection(offset) -
+    correctedStart(timer, startClock?.startClockOffset ?? null, offset)
+  );
+}
+// The book's activeTimerClock for its running timer, or null. A clock left
+// by an earlier timer (released clients never clear it) is not this one's.
+export function decodeTimerStartClock(
+  value: unknown,
+  timer: TimerV2 | null,
+): TimerStartClock | null {
+  if (value === undefined || value === null) return null;
+  const d = record(
+    value,
+    ["timerId", "startClockOffset", "installId"],
+    "timer start clock",
+  );
+  const startClockOffset = decodeClockOffset(d.startClockOffset);
+  if (startClockOffset === null) fail("timer start clock");
+  const clock = {
+    timerId: id(d.timerId),
+    startClockOffset,
+    installId: id(d.installId),
+  };
+  return timer !== null &&
+    timer.remote === null &&
+    timer.timerId === clock.timerId
+    ? clock
+    : null;
+}
+// A stop's clocks from its acknowledgement document. Every queued operation
+// has one (the rules create both together), so a missing one is a bug.
+export function decodeStopClock(ack: unknown): StopClock {
+  if (!wireRecord(ack)) fail("operation acknowledgement");
+  return {
+    clockOffset:
+      ack.clockOffset === undefined ? null : decodeClockOffset(ack.clockOffset),
+    startClockOffset:
+      ack.startClockOffset === undefined
+        ? null
+        : decodeClockOffset(ack.startClockOffset),
+  };
+}
+// The acknowledgement keys for a stop's clocks: an unknown one is left out.
+export function stopClockFields(
+  clock: StopClock,
+): { clockOffset?: number; startClockOffset?: number } {
+  return {
+    ...(clock.clockOffset === null ? {} : { clockOffset: clock.clockOffset }),
+    ...(clock.startClockOffset === null
+      ? {}
+      : { startClockOffset: clock.startClockOffset }),
+  };
+}
 export function decodeTimerInterval(value: unknown): TimerInterval {
   const interval = record(value, ["start", "end"], "confirmed timer interval");
   const start = iso(interval.start),
@@ -473,23 +621,35 @@ export function operationAck(intent: TimerIntent, now: number): OperationAck {
     acceptedAt: now,
   };
 }
+// configuration/timeTracking is the Threeggle kill switch: false refuses new
+// Threeggle starts and connections, and a missing document means false. None
+// and Toggl timers never depend on it. Production still stores
+// timerWriteVersion, the retired v1/v2 writer switch: it is accepted with any
+// value and ignored, until migrate-retire-timer-write-version.ts deletes it
+// once every device runs a release with this decoder (the 66e0232 bundle
+// requires the field).
 export function decodeTimerControls(value: unknown): TimerControls {
-  if (value === undefined)
-    return { threeggleEnabled: false, timerWriteVersion: 1 };
+  if (value === undefined) return { threeggleEnabled: false };
   const d = record(
     value,
-    ["threeggleEnabled", "timerWriteVersion"],
+    wireRecord(value) && Object.hasOwn(value, "timerWriteVersion")
+      ? ["threeggleEnabled", "timerWriteVersion"]
+      : ["threeggleEnabled"],
     "timer controls",
   );
-  if (
-    typeof d.threeggleEnabled !== "boolean" ||
-    (d.timerWriteVersion !== 1 && d.timerWriteVersion !== 2)
-  )
-    fail("timer controls");
-  return {
-    threeggleEnabled: d.threeggleEnabled,
-    timerWriteVersion: d.timerWriteVersion,
-  };
+  if (typeof d.threeggleEnabled !== "boolean") fail("timer controls");
+  return { threeggleEnabled: d.threeggleEnabled };
+}
+// Why a new timer cannot start: "loading" while the controls are unknown
+// (null; an empty offline cache is not an answer), "disabled" when the kill
+// switch is off. Only a Threeggle start waits on the controls.
+export function timerStartBlock(
+  provider: Provider,
+  controls: TimerControls | null,
+): "loading" | "disabled" | null {
+  if (provider !== "threeggle") return null;
+  if (controls === null) return "loading";
+  return controls.threeggleEnabled ? null : "disabled";
 }
 export function sameConnection(a: Connection, b: Connection): boolean {
   return (

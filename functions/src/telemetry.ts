@@ -6,7 +6,6 @@ import {logIssue} from "./logging";
 import {consumeQuota} from "./quota";
 import {requireLiveUser, requireVerifiedUid} from "./callerGuards";
 import {CALLABLE_MAX_INSTANCES, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} from "./runtime";
-import {logAppCheckPresence} from "./appCheck";
 
 const db = getFirestore();
 
@@ -40,7 +39,6 @@ exports.reportissue = functions
   })
   .region("europe-west1")
   .https.onCall(async (data: unknown, context): Promise<{recorded: true}> => {
-    logAppCheckPresence("telemetry.reportissue", context);
     const uid = requireVerifiedUid(context);
     const issue = decodeIssueReport(data, invalidArgument);
     await requireLiveUser(uid);

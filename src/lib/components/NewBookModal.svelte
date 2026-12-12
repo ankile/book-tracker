@@ -306,10 +306,7 @@
       lookupError = policy.guidance;
       return;
     }
-    const warning = policy.confirmationWarning === null
-      ? ''
-      : ` ${policy.confirmationWarning}`;
-    const confirmed = confirm(`Are you sure you want to delete "${book.title}"? This will delete all reading sessions for this book.${warning}`);
+    const confirmed = confirm(`Are you sure you want to delete "${book.title}"? This will delete all reading sessions for this book.`);
     if (confirmed) {
       // Not awaited: offline, the promise only resolves after reconnect,
       // but the local cache removes the book from the list instantly. A

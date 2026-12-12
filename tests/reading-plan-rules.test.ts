@@ -9,6 +9,7 @@ import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebas
 import type { RulesTestContext, RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import {
   collection,
+  collectionGroup,
   deleteDoc,
   deleteField,
   doc,
@@ -19,6 +20,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
+import { recentReadingQuery } from '../src/lib/firebase/recentReadingQuery.ts';
 
 let environment: RulesTestEnvironment;
 
@@ -327,4 +329,32 @@ test('the daily-minutes scenario is one owner-only document with a bounded overr
   await assertFails(getDoc(settingsRef(stranger, 'owner')));
   await assertFails(setDoc(settingsRef(stranger, 'owner'), { dailyMinutesOverride: 45, updatedAt: Timestamp.now() }));
   await assertSucceeds(deleteDoc(settingsRef(db, 'owner')));
+});
+
+// /to-read's daily budget listens only to the window it can count
+// (Database.getRecentReadingSessions, via recentReadingQuery): owner + type equality, a createdAt
+// lower bound, newest first. That shape must clear the collection-group
+// rule on updates (which keys on owner) for the owner only, and the
+// emulator answering it at all checks the query is well formed.
+test('the windowed reading-session query is the owner\'s alone', async () => {
+  await seedAccount('reader');
+  await seedAccount('stranger');
+  const cutoff = Timestamp.fromMillis(Date.now() - 15 * 86_400_000);
+  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
+    const seed = context.firestore();
+    const owner = doc(seed, 'users', 'reader');
+    const session = (createdAt: Timestamp, type = 'reading') => ({
+      owner, type, createdAt, timeRead: 30, pagesRead: 10, fromPage: 0, toPage: 10, bookId: 'b1',
+    });
+    await setDoc(doc(seed, 'users', 'reader', 'books', 'b1', 'updates', 'recent'), session(Timestamp.now()));
+    await setDoc(doc(seed, 'users', 'reader', 'books', 'b1', 'updates', 'old'), session(Timestamp.fromMillis(cutoff.toMillis() - 86_400_000)));
+    await setDoc(doc(seed, 'users', 'reader', 'books', 'b1', 'updates', 'correction'), session(Timestamp.now(), 'update'));
+  });
+  // The app's own query builder, so a change to its filters is checked here.
+  const windowed = (db: ReturnType<RulesTestContext['firestore']>, uid: string) =>
+    recentReadingQuery(collectionGroup(db, 'updates'), doc(db, 'users', uid), cutoff.toDate());
+  const listed = await assertSucceeds(getDocs(windowed(verified('reader'), 'reader')));
+  assert.deepEqual(listed.docs.map((snapshot) => snapshot.id), ['recent']);
+  await assertFails(getDocs(windowed(verified('stranger'), 'reader')));
+  await assertFails(getDocs(windowed(environment.unauthenticatedContext().firestore(), 'reader')));
 });

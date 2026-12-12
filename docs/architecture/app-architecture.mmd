@@ -3,7 +3,7 @@ title: Book Tracker application architecture
 ---
 flowchart TB
   accTitle: Book Tracker application architecture and trust boundaries
-  accDescr: A managed delivery layer serves the web app and published profile pages. The browser uses managed identity and owner-scoped data permissions. Backend services handle privileged operations and external integrations. Background jobs process lifecycle events and deferred work.
+  accDescr: A managed delivery layer serves the web app and published profile pages. The installed app opens application pages from its cached shell and picks up a new release on the next navigation. Signed-in pages load identity and data access; an anonymous profile visit loads neither. The browser uses managed identity and owner-scoped data permissions. Backend services handle privileged operations and external integrations. Background jobs process lifecycle events and deferred work.
 
   classDef person fill:#f7f8f8,stroke:#8b9691,color:#263331,stroke-width:2px;
   classDef client fill:#e8f2f1,stroke:#35686a,color:#173f41,stroke-width:2px;
@@ -16,8 +16,8 @@ flowchart TB
 
   people["<b>People and indexers</b><br/>Readers · profile visitors<br/>authorized operators · search services"]:::person
   delivery["<b>Managed web delivery</b><br/>Static application assets<br/>and published profile responses"]:::delivery
-  browser["<b>Browser or installed app</b><br/>User interface and client state"]:::client
-  local["<b>Local persistence</b><br/>Cached app shell · account-scoped timer outbox"]:::client
+  browser["<b>Browser or installed app</b><br/>User interface and client state. Signed-in code loads only for app pages"]:::client
+  local["<b>Local persistence</b><br/>Cached app shell, served first for app pages · account-scoped timer outbox"]:::client
 
   identity["<b>Managed identity</b><br/>Sign-in and authenticated sessions"]:::security
   permissions["<b>Data access controls</b><br/>Owner scope and write validation"]:::security
@@ -34,9 +34,9 @@ flowchart TB
   timer["<b>Optional time-tracking service</b><br/>One selected app · reading activity synchronization"]:::external
 
   people -->|"HTTPS"| delivery
-  delivery -->|"application"| browser
+  delivery -->|"application · release check on resume"| browser
   delivery -->|"published profile request"| publicrenderer
-  browser -->|"cache and queued work"| local
+  browser -->|"shell first · queued work"| local
 
   browser -->|"sign in"| identity
   browser -->|"owner reads and writes"| permissions
