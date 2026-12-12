@@ -339,12 +339,19 @@ running; this app's Stop intent never ran. The stop made later in the app
 got `already_stopped` with Threeggle's end time. Threeggle has shown no Live
 Activity for a Book Tracker timer since (Threeggle PR #20).
 
+A third timer the same day, after both fixes, read from the phone's log and
+the function logs: only this app's Live Activity appeared, 10 seconds after
+the start on another device. The reader opened the app, locked the phone and
+tapped Stop on the lock screen three seconds later. The Stop intent ran, the
+app came to the front and the Add Reading form opened; the stop reached the
+server 0.8 seconds after the tap, with the tap time as its end, and Threeggle
+answered `stopped`. That is the case of an app left in the background.
+
 Not yet seen with a real timer:
 
-- Stop on the lock screen opening the Add Reading form for a timer started on
-  another device, with the app closed or in the background. Both are tested
-  in a browser that plays the shell's part, with the server's answer held
-  back.
+- Stop on the lock screen opening the Add Reading form with the app closed
+  (a cold launch). It is tested in a browser that plays the shell's part,
+  with the server's answer held back.
 - A stop on another device ending the phone's activity through the trigger.
   An end push built by the same code and sent by hand removed the activity in
   about a second.
