@@ -115,9 +115,10 @@ exports.report = functions
     response.status(await applyReport(report, deps())).end();
   });
 
-// Not retried: a redelivered start would re-push to every device that has
-// not reported yet, and an end has already been delivered or was for a
-// token that cannot take it. The shell reconciles from the page anyway.
+// Not redelivered: a redelivered start would re-push to every device that
+// has not reported yet, and an end has already been delivered or was for a
+// token that cannot take it. A push APNs refuses for now is sent again
+// inside the one delivery. The shell reconciles from the page anyway.
 exports.sync = onDocumentWritten(
   {
     document: "users/{uid}/timerLifecycle/current",

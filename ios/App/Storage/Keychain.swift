@@ -31,6 +31,21 @@ struct Keychain: SecretStore {
         return String(data: result as! Data, encoding: .utf8)!
     }
 
+    /// Whether items can be read: false from a restart of the phone until its
+    /// first unlock. It asks for the item's data, as `read` does, because the
+    /// attributes alone can be read while the data cannot.
+    func isOpen(probing account: String) -> Bool {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        if status == errSecInteractionNotAllowed { return false }
+        precondition(status == errSecSuccess || status == errSecItemNotFound,
+                     "Keychain probe \(account) failed: \(status)")
+        return true
+    }
+
     func write(_ account: String, _ value: String) {
         delete(account)
         var q = query(account)
@@ -47,7 +62,7 @@ struct Keychain: SecretStore {
     }
 }
 
-struct Registration: Equatable {
+struct Registration: Codable, Equatable {
     let uid: String
     let secret: String
 }
@@ -82,5 +97,32 @@ final class DeviceIdentity {
     func dropRegistration() {
         store.delete("registeredUid")
         store.delete("secret")
+    }
+
+    /// Sign-outs the backend has not been told about, oldest first, each with
+    /// the secret it must be sent with. They stay in the Keychain, so one
+    /// survives the app being terminated before it is delivered.
+    private(set) var retired: [Registration] {
+        get {
+            store.read("retired").map { try! JSONDecoder().decode([Registration].self, from: Data($0.utf8)) } ?? []
+        }
+        set {
+            if newValue.isEmpty {
+                store.delete("retired")
+            } else {
+                store.write("retired", String(decoding: try! JSONEncoder().encode(newValue), as: UTF8.self))
+            }
+        }
+    }
+
+    /// Signs the device out. The registration is kept as retired first, so an
+    /// app terminated in between still tells the backend.
+    func retireRegistration() {
+        retired.append(registration!)
+        dropRegistration()
+    }
+
+    func forgetRetired(_ registration: Registration) {
+        retired.removeAll { $0 == registration }
     }
 }

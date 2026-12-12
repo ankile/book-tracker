@@ -2,6 +2,7 @@
 // (docs/ios-live-activity.md, "Which timers show" and "Web ↔ shell
 // bridge"). Pure: no Firebase, no DOM, so the rules are unit-tested.
 import { decodeClaimV2 } from '../../../shared/timeTracking.ts';
+import type { TimerV2 } from '../../../shared/timeTracking.ts';
 import { isOperationId, wireRecord } from '../../../shared/time-tracking-api.ts';
 import type { Book } from '../interfaces/book.ts';
 import type { StopRequest } from './stopTarget.ts';
@@ -44,17 +45,34 @@ export function shownTimer(claim: unknown): ShownTimer | null {
   return { timerId: timer.timerId, bookId: decoded.bookId, startedAtMs: Date.parse(timer.start) };
 }
 
+// Whether a snapshot may speak for the account: the server confirmed it, or
+// this device wrote it. One served from the cache alone may be from before
+// a timer started or stopped on another device.
+export function confirmedSnapshot(metadata: { fromCache: boolean; hasPendingWrites: boolean }): boolean {
+  return !metadata.fromCache || metadata.hasPendingWrites;
+}
+
 // book is the claim's book, or null when that document does not exist.
-export function timerPayload(shown: ShownTimer | null, book: Book | null): TimerPayload | null {
+// startedAtMs is on the phone's clock, which the Live Activity counts up on:
+// deviceStart reads it from the book's copy of the timer (startOnThisDevice
+// in timerClock.ts). Until the book catches up with the claim it is the
+// claim's start as stamped.
+export function timerPayload(
+  shown: ShownTimer | null,
+  book: Book | null,
+  deviceStart: (book: Book, timer: TimerV2) => number,
+): TimerPayload | null {
   if (shown === null || book === null) return null;
   if (book.id !== shown.bookId) throw new Error(`Book ${book.id} is not the timer's book ${shown.bookId}.`);
+  const timer = book.activeTimer;
+  const own = timer !== null && 'version' in timer && timer.timerId === shown.timerId ? timer : null;
   return {
     timerId: shown.timerId,
     bookId: book.id,
     title: book.title,
     currentPage: book.currentPage,
     pageCount: book.pageCount,
-    startedAtMs: shown.startedAtMs,
+    startedAtMs: own === null ? shown.startedAtMs : deviceStart(book, own),
   };
 }
 

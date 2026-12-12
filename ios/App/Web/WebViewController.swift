@@ -20,6 +20,8 @@ final class WebViewController: UIViewController {
 
     private let mode: Mode
     private var webView: WKWebView!
+    /// Held here: WKWebView keeps its UI delegate weakly.
+    private var pageUI: PageUIDelegate!
     private let retryView = RetryView()
     /// The current page has said `hello`, so it listens for stop events.
     private var pageListening = false
@@ -42,14 +44,25 @@ final class WebViewController: UIViewController {
         // and lets the shell evaluate JavaScript (the stop event) only when
         // the web view is limited to those domains.
         configuration.limitsNavigationsToAppBoundDomains = true
-        let bridge = BridgeHandler(services: services) { [weak self] in
+        let bridge = BridgeHandler(
+            services: services,
+            appIsInBackground: { UIApplication.shared.applicationState == .background }
+        ) { [weak self] in
             self?.pageListening = true
         }
         configuration.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "bookTracker")
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
-        webView.uiDelegate = self
+        pageUI = PageUIDelegate(host: self) { [weak self] request in
+            guard let self, let url = request.url else { return }
+            if isAppURL(url) {
+                webView.load(request)
+            } else {
+                openOutside(url)
+            }
+        }
+        webView.uiDelegate = pageUI
         webView.allowsBackForwardNavigationGestures = true
         // The site sets viewport-fit=cover and pads itself with env(safe-area-inset-*).
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -124,7 +137,12 @@ final class WebViewController: UIViewController {
             arguments: ["detail": detail],
             in: nil,
             in: .page
-        )
+        ) { result in
+            // The request stays in the inbox, so the next `hello` hands it over.
+            if case .failure(let error) = result {
+                log.error("stop event not delivered: \(error.localizedDescription)")
+            }
+        }
     }
 
     private func isAppURL(_ url: URL) -> Bool {
@@ -189,26 +207,6 @@ extension WebViewController: WKNavigationDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         pageListening = false
         webView.reload()
-    }
-}
-
-extension WebViewController: WKUIDelegate {
-    /// `target=_blank` and `window.open`: same origin stays in the app,
-    /// anything else goes to Safari.
-    func webView(
-        _ webView: WKWebView,
-        createWebViewWith configuration: WKWebViewConfiguration,
-        for navigationAction: WKNavigationAction,
-        windowFeatures: WKWindowFeatures
-    ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            if isAppURL(url) {
-                webView.load(navigationAction.request)
-            } else {
-                openOutside(url)
-            }
-        }
-        return nil
     }
 }
 
