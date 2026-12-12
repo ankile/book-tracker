@@ -68,7 +68,7 @@ Every message carries `v: 1`. All times are integer epoch milliseconds.
 |---|---|---|---|
 | `hello` | none | `{deviceId, registeredUid, environment, pendingStop}` | Sent once per page load. `registeredUid` is the uid the stored secret belongs to, or `null`. `environment` is `"development"` or `"production"`. `pendingStop` is `{timerId, atMs}` or `null`. |
 | `register` | `uid`, `secret` | `{}` | The shell stores the secret in the Keychain and reports its tokens. |
-| `timer` | `uid`, `timer` | `{registeredUid}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. Sent on every change while the page is visible, and whenever it becomes visible. The reply names the uid the shell is registered to now, or `null`; the page registers again when it is not the signed-in uid. |
+| `timer` | `uid`, `timer` | `{registeredUid}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. `startedAtMs` is the timer's start on the phone's clock (its elapsed time on the server's clock, counted back from now) once the page's copy of the book has the timer, and the claim's start as stamped until then. Sent on every change while the page is visible, and whenever it becomes visible. The reply names the uid the shell is registered to now, or `null`; the page registers again when it is not the signed-in uid. |
 | `stopHandled` | `timerId` | `{}` | The page consumed a stop request; the shell clears `pendingStop`. If the page's last `timer` message still shows that timer, the stop did not happen and the shell sets the frozen clock running again. |
 | `signedOut` | none | `{}` | The shell ends its activities and drops its registration at once. It keeps the secret only to send `unregister`, and deletes it when that is answered. |
 
@@ -108,6 +108,9 @@ A stop request reaches the page two ways, and the page treats them the same:
 `atMs` is when the reader tapped Stop on the lock screen. The page navigates to
 `/` if needed and runs the normal stop flow for the book whose timer has that
 `timerId`, using `min(Date.now(), max(atMs, timer start))` as the stop time.
+All three are on the phone's clock: the timer start is the provider's or the
+starting device's stamp moved onto it, so a phone clock that is off does not
+stretch a short session to the clocks' difference.
 The Add Reading form opens with the minutes prefilled, exactly as an in-app
 stop does. The page then sends `stopHandled`.
 
@@ -269,6 +272,14 @@ The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
 - The shell ends the activity when the page reports no running timer.
 
 ## Known limits
+
+- An activity's start (`startedAtMs`) is an ActivityKit attribute, fixed when
+  the activity starts. A push-started activity, the usual case for a timer
+  started on another device, counts from the start the trigger stamped on the
+  server's clock, and so does one the app started before its copy of the book
+  had the timer. A phone clock that is off shifts their running time by the
+  difference; iOS's automatic time keeps it under a second. The stop time the
+  page records is corrected either way.
 
 - iOS withholds the update token of a push-started activity until the reader
   has tapped Always Allow under one on the lock screen. Until then the
