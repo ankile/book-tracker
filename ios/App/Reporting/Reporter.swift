@@ -13,19 +13,25 @@ struct ReportedActivity: Codable, Equatable {
 }
 
 /// What changed since the last report. Empty fields are left out of the body.
-struct ReportChange: Equatable {
+struct ReportChange: Codable, Equatable {
     var pushToStartToken: String?
     var activities: [ReportedActivity] = []
     var ended: [String] = []
-    var unregister = false
 
     var isEmpty: Bool {
-        pushToStartToken == nil && activities.isEmpty && ended.isEmpty && !unregister
+        pushToStartToken == nil && activities.isEmpty && ended.isEmpty
     }
 }
 
+/// A change waiting to be sent, and the account it was meant for. It holds no
+/// secret: that is read from the Keychain when the change is sent.
+struct QueuedReport: Codable, Equatable {
+    let uid: String
+    let change: ReportChange
+}
+
 /// The report endpoint's request body (docs/ios-live-activity.md).
-struct ReportBody: Codable, Equatable {
+struct ReportBody: Encodable, Equatable {
     var v = 1
     let uid: String
     let deviceId: String
@@ -42,7 +48,7 @@ protocol BackgroundTaskRunner {
     @MainActor func begin(_ name: String) -> () -> Void
 }
 
-/// Posts token changes to the report endpoint. A body it could not deliver
+/// Posts token changes to the report endpoint. A change it could not deliver
 /// stays queued, in order, and is retried when the network returns and on
 /// foreground. Nothing is reported until a secret is registered.
 @MainActor
@@ -53,7 +59,7 @@ final class Reporter {
     private let environment: String
     private let defaults: UserDefaults
     private let backgroundTask: BackgroundTaskRunner
-    private let queueKey = "reportQueue"
+    private let queueKey = "queuedReports"
     private var flushing = false
 
     init(
@@ -70,75 +76,121 @@ final class Reporter {
         self.environment = environment
         self.defaults = defaults
         self.backgroundTask = backgroundTask
+        // The first release queued whole request bodies, secret included,
+        // under this key. They are never read.
+        defaults.removeObject(forKey: "reportQueue")
     }
 
-    private(set) var queue: [ReportBody] {
+    private(set) var queue: [QueuedReport] {
         get {
-            defaults.data(forKey: queueKey).map { try! JSONDecoder().decode([ReportBody].self, from: $0) } ?? []
+            defaults.data(forKey: queueKey).map { try! JSONDecoder().decode([QueuedReport].self, from: $0) } ?? []
         }
         set {
             defaults.set(try! JSONEncoder().encode(newValue), forKey: queueKey)
         }
     }
 
-    /// Queues the change under the current registration and sends the queue.
+    /// Queues the change for the registered account and sends the queue.
     /// The returned task is the send attempt.
     @discardableResult
     func report(_ change: ReportChange) -> Task<Void, Never> {
         precondition(!change.isEmpty)
         guard let registration = identity.registration else { return Task {} }
-        queue.append(ReportBody(
-            uid: registration.uid,
-            deviceId: identity.deviceId,
-            secret: registration.secret,
-            environment: environment,
-            pushToStartToken: change.pushToStartToken,
-            activities: change.activities.isEmpty ? nil : change.activities,
-            ended: change.ended.isEmpty ? nil : change.ended,
-            unregister: change.unregister ? true : nil
-        ))
+        queue.append(QueuedReport(uid: registration.uid, change: change))
         return Task { await flush() }
     }
 
-    /// Sends queued bodies oldest first, stopping at the first one that could
-    /// not be delivered.
+    /// Drops the registration and tells the backend to delete this device.
+    /// Changes still queued for that account are dropped unsent.
+    @discardableResult
+    func unregister() -> Task<Void, Never> {
+        guard let registration = identity.registration else { return Task {} }
+        identity.retireRegistration()
+        queue.removeAll { $0.uid == registration.uid }
+        return Task { await flush() }
+    }
+
+    /// Sends pending sign-outs, then queued changes oldest first, stopping at
+    /// the first request that could not be delivered.
     func flush() async {
-        guard !flushing, !queue.isEmpty else { return }
+        guard !flushing, !(queue.isEmpty && identity.retired.isEmpty) else { return }
         flushing = true
         let end = backgroundTask.begin("liveactivity-report")
         defer {
             flushing = false
             end()
         }
-        while let body = queue.first {
-            var request = URLRequest(url: endpoint)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try! JSONEncoder().encode(body)
-            let status: Int
-            do {
-                let (_, response) = try await session.data(for: request)
-                status = (response as! HTTPURLResponse).statusCode
-            } catch {
-                log.info("report not delivered, will retry: \(error.localizedDescription)")
-                return
-            }
-            switch status {
-            case 204:
-                queue.removeFirst()
-            case 400:
-                log.error("report endpoint rejected a malformed body; dropping it")
-                queue.removeFirst()
-            case 401:
-                log.info("report endpoint does not know this device; dropping the registration")
-                if identity.registration?.secret == body.secret {
-                    identity.dropRegistration()
+        while true {
+            if let registration = identity.retired.first {
+                guard let status = await post(body(registration, change: nil)) else { return }
+                switch status {
+                case 204, 400, 401:
+                    if status != 204 {
+                        log.error("report endpoint answered \(status) to an unregister; dropping it")
+                    }
+                    identity.forgetRetired(registration)
+                default:
+                    log.error("report endpoint answered \(status), will retry")
+                    return
                 }
-                queue.removeAll { $0.secret == body.secret }
+                continue
+            }
+            guard let entry = queue.first else { return }
+            guard let registration = identity.registration, registration.uid == entry.uid else {
+                // Queued for an account this device no longer reports for.
+                queue.removeFirst()
+                continue
+            }
+            guard let status = await post(body(registration, change: entry.change)) else { return }
+            switch status {
+            case 204, 400:
+                if status == 400 {
+                    log.error("report endpoint rejected a malformed body; dropping it")
+                }
+                // A sign-out while the request was out removes the entry itself.
+                if queue.first == entry {
+                    queue.removeFirst()
+                }
+            case 401:
+                // A registration replaced while the request was out is left
+                // alone: the entry is sent again under it, or dropped above.
+                if identity.registration == registration {
+                    log.info("report endpoint does not know this device; dropping the registration")
+                    identity.dropRegistration()
+                    queue.removeAll { $0.uid == registration.uid }
+                }
             default:
                 log.error("report endpoint answered \(status), will retry")
                 return
             }
+        }
+    }
+
+    private func body(_ registration: Registration, change: ReportChange?) -> ReportBody {
+        ReportBody(
+            uid: registration.uid,
+            deviceId: identity.deviceId,
+            secret: registration.secret,
+            environment: environment,
+            pushToStartToken: change?.pushToStartToken,
+            activities: change.flatMap { $0.activities.isEmpty ? nil : $0.activities },
+            ended: change.flatMap { $0.ended.isEmpty ? nil : $0.ended },
+            unregister: change == nil ? true : nil
+        )
+    }
+
+    /// The response status, or nil when the request did not get one.
+    private func post(_ body: ReportBody) async -> Int? {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try! JSONEncoder().encode(body)
+        do {
+            let (_, response) = try await session.data(for: request)
+            return (response as! HTTPURLResponse).statusCode
+        } catch {
+            log.info("report not delivered, will retry: \(error.localizedDescription)")
+            return nil
         }
     }
 }

@@ -68,9 +68,9 @@ Every message carries `v: 1`. All times are integer epoch milliseconds.
 |---|---|---|---|
 | `hello` | none | `{deviceId, registeredUid, environment, pendingStop}` | Sent once per page load. `registeredUid` is the uid the stored secret belongs to, or `null`. `environment` is `"development"` or `"production"`. `pendingStop` is `{timerId, atMs}` or `null`. |
 | `register` | `uid`, `secret` | `{}` | The shell stores the secret in the Keychain and reports its tokens. |
-| `timer` | `uid`, `timer` | `{registeredUid}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. Sent on every change while the page is visible, and whenever it becomes visible. The reply names the uid the shell is registered to now, or `null`; the page registers again when it is not the signed-in uid. |
+| `timer` | `uid`, `timer` | `{registeredUid}` | The full desired state. `timer` is `null` or `{timerId, bookId, title, currentPage, pageCount, startedAtMs}`. `startedAtMs` is the timer's start on the phone's clock (its elapsed time on the server's clock, counted back from now) once the page's copy of the book has the timer, and the claim's start as stamped until then. Sent on every change while the page is visible, and whenever it becomes visible. The reply names the uid the shell is registered to now, or `null`; the page registers again when it is not the signed-in uid. |
 | `stopHandled` | `timerId` | `{}` | The page consumed a stop request; the shell clears `pendingStop`. If the page's last `timer` message still shows that timer, the stop did not happen and the shell sets the frozen clock running again. |
-| `signedOut` | none | `{}` | The shell ends its activities, unregisters, and deletes the secret. |
+| `signedOut` | none | `{}` | The shell ends its activities and drops its registration at once. It keeps the secret only to send `unregister`, and deletes it when that is answered. |
 
 `deviceId` is a UUID the shell generates once and keeps in the Keychain.
 
@@ -86,6 +86,18 @@ the desired timer. Until the next `timer` message it only removes duplicates.
 Otherwise an activity started by a push while the app is suspended would be
 ended against a stale "no timer".
 
+For the same reason the page speaks only from a confirmed claim: a snapshot
+the server has confirmed since the page last became visible, or one this
+device wrote. Two things can make what the page holds older than the timer:
+
+- The page keeps an offline cache, and when the app opens its first snapshot
+  comes from that cache. A claim served from the cache alone produces no
+  `timer` message. A book missing from the cache alone is not treated as
+  missing; a cached book is good enough to show.
+- A page in the background is suspended and hears nothing. It stops listening
+  to the claim when it is hidden and listens anew when it is shown, so the
+  claim it confirmed before it left is never used after it returns.
+
 ### Shell → web
 
 A stop request reaches the page two ways, and the page treats them the same:
@@ -94,13 +106,25 @@ A stop request reaches the page two ways, and the page treats them the same:
 - Page loading: the `hello` reply's `pendingStop`.
 
 `atMs` is when the reader tapped Stop on the lock screen. The page navigates to
-`/` if needed, waits for the book list, and runs the normal stop flow for the
-book whose timer has that `timerId`, using
-`min(Date.now(), max(atMs, timer start))` as the stop time. The Add Reading
-form opens with the minutes prefilled, exactly as an in-app stop does. If no
-book has that timer, the request is dropped. Either way the page then sends
-`stopHandled`. A timer that is still `starting` cannot be stopped yet: the
-request waits until its start resolves.
+`/` if needed and runs the normal stop flow for the book whose timer has that
+`timerId`, using `min(Date.now(), max(atMs, timer start))` as the stop time.
+All three are on the phone's clock: the timer start is the provider's or the
+starting device's stamp moved onto it, so a phone clock that is off does not
+stretch a short session to the clocks' difference.
+The Add Reading form opens with the minutes prefilled, exactly as an in-app
+stop does. The page then sends `stopHandled`.
+
+The request waits until it can be decided:
+
+- The confirmed claim shows another timer or none: the timer is over, and the
+  request is dropped and acknowledged with `stopHandled`.
+- The confirmed claim shows the timer: the stop runs as soon as a book has it
+  and it is no longer `starting`.
+- No confirmed claim, device online: the request waits for one. This is the
+  case while the page loads and for as long as it is hidden. The books it has
+  may be from before the timer started or stopped elsewhere.
+- No confirmed claim, device offline: the stop runs if a book in the cache
+  has the timer, and otherwise waits.
 
 ## Registration callable
 
@@ -150,7 +174,12 @@ it started before that write reaches the server, and after an offline stop
 and start the claim can still name the timer before it.
 
 A request the shell could not deliver (offline) is retried when the network
-returns and on the next foreground.
+returns and on the next foreground. What waits in `UserDefaults` is the change
+and the uid it was for, never the secret: that is read from the Keychain when
+the change is sent, and a change queued for an account the device no longer
+reports for is dropped unsent. A sign-out waits in the Keychain with the
+secret it must be sent with, is sent before any queued change, and is dropped
+once the endpoint answers 204, 400 or 401.
 
 ## Device record
 
@@ -186,7 +215,8 @@ removes `liveActivityDevices/{uid}` recursively.
   `updateToken` for it, and remove that `activities` entry from every device.
 
 APNs answering 410, or 400 with `BadDeviceToken`, removes that token from the
-device record.
+device record. APNs answering 429, 500 or 503 did not take the push for now:
+it is sent again after 1 second and again after 3 more, then given up.
 
 ## APNs requests
 
@@ -243,13 +273,68 @@ The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
 
 ## Known limits
 
-- A force-quit app may not be woken when a push starts an activity, so it
-  never reports that activity's update token and a stop on another device
-  cannot end it. It ends when the app is next opened, or goes stale 8 hours
-  after the timer started.
-- Stop opening the app from the lock screen is verified on iOS 26 only.
-- The trigger does not retry. A start or end push lost to a crash or an APNs
-  failure is not sent again; the shell corrects itself when the app is opened.
+- An activity's start (`startedAtMs`) is an ActivityKit attribute, fixed when
+  the activity starts. A push-started activity, the usual case for a timer
+  started on another device, counts from the start the trigger stamped on the
+  server's clock, and so does one the app started before its copy of the book
+  had the timer. A phone clock that is off shifts their running time by the
+  difference; iOS's automatic time keeps it under a second. The stop time the
+  page records is corrected either way.
+
+- iOS withholds the update token of a push-started activity until the reader
+  has tapped Always Allow under one on the lock screen. Until then the
+  activity is reported with no token and a stop on another device cannot end
+  it: it ends when the app is next opened, or goes stale 8 hours after the
+  timer started. An activity the phone starts itself gets its token at once.
+  Seen on iOS 26 (2026-12-11): the token arrived the second the prompt was
+  answered. The first answer did not carry over to the next activity; the
+  second did, and later push-started activities reported a token within two
+  seconds, whether the app was suspended or had been terminated by the
+  system.
+- An app the reader force-quit is not woken by a start push, so it reports no
+  update token either, with the same result.
+- If a start push launches the app on a restarted phone before its first
+  unlock, the Keychain and the app's stored state are still closed. The shell
+  starts nothing until they open: on the system's notice of the first unlock,
+  or when the app is next brought to the screen. The activity is reported
+  then, so a stop on another device before that cannot end it. The waiting is
+  tested against a stand-in for the Keychain; a restarted phone has not been
+  tried.
+- The Stop button has been tried on iOS 26 only.
+- The trigger is not redelivered, and a push that got no answer from APNs is
+  not sent again, because either could start a second activity on a phone
+  that cannot remove it. A start or end push lost that way, to a crash, or to
+  APNs refusing it for more than a few seconds stays lost; the shell corrects
+  itself when the app is opened.
+
+## Seen in production
+
+One real timer on 2026-12-11, iOS 26, read from the function logs:
+
+- Start: the phone had reported nothing 6 seconds after the timer started,
+  so the trigger sent one start push, 8 seconds after the start. APNs
+  accepted it, and the phone reported the activity within a second and again
+  two seconds later.
+- Stop: the reader tapped Stop on the lock screen and the app opened, but no
+  form did; the stop accepted 6 seconds later was made by hand in the app.
+  The timer had started on another device while the app was closed, so the
+  page's cache still said "no timer". The page passed that on, which ended
+  the activity, and dropped the stop request because no cached book had the
+  timer. The page has waited for a confirmed claim since. An app left in
+  the background would have lost the stop the same way, to the claim it had
+  confirmed before the timer started; that is closed too.
+- The phone reported the activity ended before the trigger ran, so the
+  trigger had nothing to end and sent no push.
+
+Not yet seen with a real timer:
+
+- Stop on the lock screen opening the Add Reading form for a timer started on
+  another device, with the app closed or in the background. Both are tested
+  in a browser that plays the shell's part, with the server's answer held
+  back.
+- A stop on another device ending the phone's activity through the trigger.
+  An end push built by the same code and sent by hand removed the activity in
+  about a second.
 
 ## Release
 

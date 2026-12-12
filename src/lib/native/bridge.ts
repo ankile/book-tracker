@@ -5,13 +5,14 @@ import type { Unsubscribe } from 'firebase/firestore';
 import { db } from '../firebase/db.ts';
 import { decodeBook } from '../firebase/decoders.ts';
 import { registerLiveActivityDevice } from '../firebase/functions.ts';
+import { startOnThisDevice } from '../firebase/timerClock.ts';
 import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
-import { decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
+import { confirmedSnapshot, decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
 import type { HelloReply, ShellMessage, ShownTimer } from './protocol.ts';
 import { post } from './shell.ts';
 import type { ShellHandler } from './shell.ts';
-import { requestStop } from './stopRequests.ts';
+import { claimShows, requestStop } from './stopRequests.ts';
 
 function failed(error: unknown): void {
   addError(`The iPhone app bridge failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -62,47 +63,76 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
   };
   window.addEventListener('booktracker-native', onEvent);
 
-  // undefined until each snapshot arrives; book is null when it is missing.
+  // undefined until a confirmed snapshot arrives; book is null when it is
+  // missing. A claim served from the cache alone is not acted on: it may
+  // say "no timer" from before one started on another device, and the shell
+  // would end that timer's activity. Metadata changes are listened to so
+  // the server confirming an unchanged cached document is seen.
   let shown: ShownTimer | null | undefined;
   let book: Book | null | undefined;
   let watchedBookId: string | null = null;
   let stopBook: Unsubscribe | undefined;
+  let stopClaim: Unsubscribe | undefined;
   const publish = () => {
     if (shown === undefined || (shown !== null && book === undefined)) return;
-    // Only a visible page speaks for the timer. A snapshot that lands after
-    // the app went to the background would leave the shell holding a stale
-    // answer while it is suspended; becoming visible publishes again.
-    if (document.visibilityState !== 'visible') return;
-    void post(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null) })
+    void post(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null, startOnThisDevice) })
       .then((reply) => ensureRegistered(decodeTimerReply(reply).registeredUid))
       .catch(failed);
   };
-  const stopClaim = onSnapshot(doc(db, 'users', uid, 'timerLifecycle', 'current'), (snap) => {
-    shown = shownTimer(snap.exists() ? snap.data() : undefined);
-    const bookId = shown?.bookId ?? null;
-    if (bookId !== watchedBookId) {
-      stopBook?.();
-      stopBook = undefined;
-      book = undefined;
-      watchedBookId = bookId;
-      if (bookId !== null) {
-        stopBook = onSnapshot(doc(db, 'users', uid, 'books', bookId), (bookSnap) => {
-          book = bookSnap.exists() ? decodeBook(bookSnap.id, bookSnap.data(), bookSnap.ref.path) : null;
-          publish();
-        }, failed);
+  const watch = () => {
+    stopClaim = onSnapshot(doc(db, 'users', uid, 'timerLifecycle', 'current'), { includeMetadataChanges: true }, (snap) => {
+      if (!confirmedSnapshot(snap.metadata)) return;
+      shown = shownTimer(snap.exists() ? snap.data() : undefined);
+      claimShows(shown?.timerId ?? null);
+      const bookId = shown?.bookId ?? null;
+      if (bookId !== watchedBookId) {
+        stopBook?.();
+        stopBook = undefined;
+        book = undefined;
+        watchedBookId = bookId;
+        if (bookId !== null) {
+          stopBook = onSnapshot(doc(db, 'users', uid, 'books', bookId), { includeMetadataChanges: true }, (bookSnap) => {
+            // A cached book is good enough to show; a book missing from the
+            // cache alone is not known to be missing.
+            if (bookSnap.exists()) book = decodeBook(bookSnap.id, bookSnap.data(), bookSnap.ref.path);
+            else if (confirmedSnapshot(bookSnap.metadata)) book = null;
+            else return;
+            publish();
+          }, failed);
+        }
       }
-    }
-    publish();
-  }, failed);
+      publish();
+    }, failed);
+  };
+  const unwatch = () => {
+    stopClaim?.();
+    stopClaim = undefined;
+    stopBook?.();
+    stopBook = undefined;
+    shown = undefined;
+    book = undefined;
+    watchedBookId = null;
+    claimShows(undefined);
+  };
 
-  const onVisible = () => publish();
-  document.addEventListener('visibilitychange', onVisible);
+  // Only a visible page knows the claim. In the background the page is
+  // suspended and hears nothing, so what the server confirmed before says
+  // nothing about now: a timer may have started or stopped elsewhere. The
+  // claim is dropped when the page hides and listened to anew when it shows;
+  // a listener added anew is confirmed only by an answer the server gives
+  // after that. This holds while nothing else listens to the claim document:
+  // a second listener would hand its view, already confirmed, to this one.
+  const onVisibility = () => {
+    if (document.visibilityState !== 'visible') unwatch();
+    else if (stopClaim === undefined) watch();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+  onVisibility();
 
   return () => {
     stopped = true;
     window.removeEventListener('booktracker-native', onEvent);
-    document.removeEventListener('visibilitychange', onVisible);
-    stopClaim();
-    stopBook?.();
+    document.removeEventListener('visibilitychange', onVisibility);
+    unwatch();
   };
 }
