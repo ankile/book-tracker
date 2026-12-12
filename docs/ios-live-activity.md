@@ -270,6 +270,11 @@ The key, key id and team id are function secrets: `APNS_AUTH_KEY`,
   `{timerId, atMs}` to the page as described above.
 - Tapping the activity anywhere else opens the app.
 - The shell ends the activity when the page reports no running timer.
+- A timer tracked in Threeggle creates a Threeggle entry, and Threeggle's
+  iPhone app has a Live Activity of its own. It shows none for an entry Book
+  Tracker started (key `book-tracker:…`), so this activity is the only one
+  for a reading timer. Threeggle's stop would end its entry without telling
+  Book Tracker.
 
 ## Known limits
 
@@ -325,6 +330,14 @@ One real timer on 2026-12-11, iOS 26, read from the function logs:
   confirmed before the timer started; that is closed too.
 - The phone reported the activity ended before the trigger ran, so the
   trigger had nothing to end and sent no push.
+
+A second timer the same day, read from the phone's system log
+(`log collect --device`): Threeggle's Live Activity appeared 2 seconds after
+the start and this app's 10 seconds after. The reader tapped Stop on
+Threeggle's, which ended the Threeggle entry and left Book Tracker's timer
+running; this app's Stop intent never ran. The stop made later in the app
+got `already_stopped` with Threeggle's end time. Threeggle has shown no Live
+Activity for a Book Tracker timer since (Threeggle PR #20).
 
 Not yet seen with a real timer:
 
