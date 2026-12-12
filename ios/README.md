@@ -4,7 +4,10 @@ A native shell around https://book.ankile.com whose job is the reading timer's
 Live Activity on the lock screen and in the Dynamic Island. The interface with
 the web page and the backend is `docs/ios-live-activity.md`.
 
-- `App/`: the app. A full-screen `WKWebView`, the `bookTracker` bridge
+- `App/`: the app. A full-screen `WKWebView` whose UI delegate
+  (`Web/PageUIDelegate.swift`) opens new windows and shows the page's
+  `alert()` and `confirm()` (WebKit shows neither by itself, and `confirm()`
+  would answer false), the `bookTracker` bridge
   (`Bridge/`), the Live Activity controller and its ActivityKit seam
   (`LiveActivity/`), the token reporter (`Reporting/`), Keychain storage
   (`Storage/`), the gate that holds the start until the phone's first unlock
