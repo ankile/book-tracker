@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AppleButton from './AppleButton.svelte';
   import Button from "./Button.svelte";
   import { signIn, signUp } from "$lib/firebase/auth.ts";
   import {
@@ -164,6 +165,7 @@
       <p class="error" role="alert">{errorMessage}</p>
     {/if}
   </form>
+  <AppleButton bind:pending={authAttempt.pending} />
 
   <div class="left">
     <p class="bottom-text">

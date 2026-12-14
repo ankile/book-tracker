@@ -7,6 +7,9 @@ import {
   getAuth,
   initializeAuth,
   onAuthStateChanged,
+  OAuthProvider,
+  linkWithCredential,
+  signInWithCredential,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   signOut as firebaseSignOut
@@ -133,3 +136,16 @@ export async function signOut(): Promise<void> {
   }
 }
 
+
+export async function finishApple(token: { idToken: string; rawNonce: string }, linkTo?: string) {
+  const credential = new OAuthProvider('apple.com').credential(token);
+  if (linkTo !== undefined) {
+    const current = signedInUser();
+    if (current.uid !== linkTo) throw new Error('Account changed');
+    await linkWithCredential(current, credential);
+    user.reemit();
+  } else {
+    if (auth.currentUser) throw new Error('Already signed in');
+    await signInWithCredential(auth, credential);
+  }
+}

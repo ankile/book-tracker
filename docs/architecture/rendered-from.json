@@ -8,12 +8,12 @@
     "output": "32a5866c3e7bc39b3fbb51e70abec481f4b071a57e1c3dc5c1e277205bef5695"
   },
   "app-architecture.svg": {
-    "inputs": "bb8e3971e20fa1c3790aa19ecaf62973a5ca9c0a7db22969bf65f6d7467a81cf",
-    "output": "5b3c7d6200f1e5590779e69e385e193ef71a605b337014ab78c4f7813120cdcd"
+    "inputs": "60ad9741a6855bf39434c6b10caf4ef39348330a042362ea4b946759b29e018d",
+    "output": "1f165556687535e82c47e5d9368332a682789c9dfddad490cd7b0737ba3000cf"
   },
   "app-architecture.png": {
-    "inputs": "bb8e3971e20fa1c3790aa19ecaf62973a5ca9c0a7db22969bf65f6d7467a81cf",
-    "output": "bc19a2dd5da5f0b0edcfe6403724482ba8fc5820cbf0af71963ea5cde2d09c9d"
+    "inputs": "60ad9741a6855bf39434c6b10caf4ef39348330a042362ea4b946759b29e018d",
+    "output": "f12df9a684f67f5b325a49d98d540a63315a84e10a71f98fe2f5353a9ceb9475"
   },
   "backend-runtime.svg": {
     "inputs": "68ab0847a13766431ae071e0cfbd9f992b50771100c1401680f8c927d3ed4bd3",
@@ -24,12 +24,12 @@
     "output": "46c2a998f8bb4a42486fc59772efc83a16b6553436d7a03f8b9ecd92f2eb8fdf"
   },
   "site-functionality.svg": {
-    "inputs": "4b6d7dac37697cf5b4ef2db7570059a0cc469cb57b84357015f5a84c9911e61b",
-    "output": "c0a7f594812924a086d34f88166816bce2e2a14b33c86c60fe6345126ac4c51d"
+    "inputs": "798397443b1817e15864379459b35b3957c87c9f1de44d298cbc578a930c206b",
+    "output": "6a988ab757dcb2da6142b7a62caa1f274d9456e1f0ea45090ae08bc11c12b083"
   },
   "site-functionality.png": {
-    "inputs": "4b6d7dac37697cf5b4ef2db7570059a0cc469cb57b84357015f5a84c9911e61b",
-    "output": "976a3267f2664ad9ac3784c2b874caf8841235d4d445d1ed14e8c6a2695947ea"
+    "inputs": "798397443b1817e15864379459b35b3957c87c9f1de44d298cbc578a930c206b",
+    "output": "9810bce77fd73a8ad3b910b64b32a4a4d24a5239344c8adf21db52037d2bc68b"
   },
   "site-access.svg": {
     "inputs": "de929e3879de4de87996b6a376f929731df17f02d9809c5029277625b2adefe6",

@@ -52,6 +52,8 @@ final class WebViewController: UIViewController {
         }
         configuration.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "bookTracker")
 
+        configuration.userContentController.addScriptMessageHandler(
+            AppleSignIn(), contentWorld: .page, name: "bookTrackerApple")
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         pageUI = PageUIDelegate(host: self) { [weak self] request in

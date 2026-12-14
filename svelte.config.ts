@@ -61,6 +61,7 @@ const config: Config = {
 			directives: {
 				'default-src': ['self'],
 				'script-src': [
+					'https://appleid.cdn-apple.com/appleauth/static/jsapi/',
 					'self',
 					'sha256-/x7W7R75k8Roq0WaVRQX9blP4OufE5xbAdzklGxsgpw=',
 					'https://www.google.com/recaptcha/',

@@ -14,6 +14,7 @@
   import StatCard from '$lib/components/StatCard.svelte';
   import StatGrid from '$lib/components/StatGrid.svelte';
   import { Database, type BookSharingSettings, type ListenerState } from '$lib/firebase/db.ts';
+  import AppleButton from '$lib/components/AppleButton.svelte';
   import TimeTrackingSettings from '$lib/components/TimeTrackingSettings.svelte';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
@@ -1236,6 +1237,13 @@
     <details class="settings" open={typeof window !== "undefined" && window.location.hash === "#time-tracking"}>
       <summary>Settings</summary>
       <div class="settings-body">
+        {#if $user}
+          {#if $user.providerData.some((provider) => provider.providerId === 'apple.com')}
+            <p role="status">Apple connected</p>
+          {:else}
+            <AppleButton linkTo={$user.uid} />
+          {/if}
+        {/if}
         <div class="toggl-card share-card">
           <div class="profile-heading">
             <h2>Profile</h2>

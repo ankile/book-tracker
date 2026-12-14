@@ -577,3 +577,9 @@ is recorded in [MIGRATIONS.md](MIGRATIONS.md).
 ## License
 
 MIT
+
+## Sign in with Apple
+
+The public site uses the Apple JS popup. The iPhone shell requests the credential through AuthenticationServices, restricted to the main production document. Both paths give Firebase an Apple ID token plus the original nonce. Configure the Apple provider with the web Services ID and the signed app’s bundle ID. Older shells without the native bridge continue to offer password login.
+
+Readers can create an account with Apple. Existing readers should first log in with their password, then choose **My site → Settings → Connect Apple** so a hidden Apple email does not start a separate library.

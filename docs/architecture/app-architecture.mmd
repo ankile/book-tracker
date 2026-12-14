@@ -19,7 +19,7 @@ flowchart TB
   browser["<b>Browser or installed app</b><br/>User interface and client state. Signed-in code loads only for app pages"]:::client
   local["<b>Local persistence</b><br/>Cached app shell, served first for app pages · account-scoped timer outbox"]:::client
 
-  identity["<b>Managed identity</b><br/>Sign-in and authenticated sessions"]:::security
+  identity["<b>Managed identity</b><br/>Email or Apple sign-in<br/>and authenticated sessions"]:::security
   permissions["<b>Data access controls</b><br/>Owner scope and write validation"]:::security
   appdata[("<b>Application data</b><br/>Private libraries · shared book catalog<br/>sharing data · deferred work · operations data")]:::data
 
