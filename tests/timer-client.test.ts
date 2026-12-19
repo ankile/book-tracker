@@ -1161,3 +1161,45 @@ test('inline delivery on online stop resolves interval or surfaces review withou
     /remote stop needs review/,
   );
 });
+
+test('inline delivery is ignored when operationId is unconfirmed, and slow online stops open fallback listeners after 2.5s', async (t) => {
+  // Mismatched operationId must not trust inline delivery or skip server ack/receipt checks.
+  state.handlers.set('context', () => contextAnswer(null));
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    state.docs.set(`users/reader/timerOperations/${intent.operationId}`, { intent });
+    state.docs.set(`users/reader/timeTrackingResults/${intent.operationId}`, { response: started(intent.operationId) });
+    return {
+      accepted: true,
+      operationId: '00000000-0000-0000-0000-000000000000',
+      delivery: { status: 'terminal', response: runningChanged(entry('wrong', 'Wrong'))(intent.operationId) },
+    };
+  });
+  const { prompts, done } = start(threeggle, []);
+  await done;
+  assert.deepEqual(prompts, [], 'unconfirmed inline refusal must be ignored');
+  assert.ok(state.reads.some((path: string) => path.includes('timerOperations')), 'fell back to server ack read');
+  assert.ok(state.reads.some((path: string) => path.includes('timeTrackingResults')), 'fell back to server receipt read');
+
+  // Slow online stop opens fallback Firestore listeners at 2.5s before the 15s deadline.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  state.allowListeners = true;
+  const stop = savedIntent('stop', Date.now() - 120_000);
+  const expectedInterval = { start: '2026-12-19T10:00:00.000Z', end: '2026-12-19T10:20:00.000Z' };
+  const hung = deferred<unknown>();
+  t.after(() => hung.resolve({ accepted: true, operationId: stop.operationId }));
+  state.handlers.set('accept', (data: unknown) => (data as { warmup?: true }).warmup ? { warm: true } : hung.promise);
+  state.docs.set(`users/reader/timeTrackingResults/${stop.operationId}`, { interval: expectedInterval });
+  const { delivery } = await submitTimerOperation(pendingOperation('reader', stop, 'accept'));
+  let resolved: unknown = 'pending';
+  const wait = waitForTimerStop('reader', stop.operationId, new AbortController().signal, delivery, true)
+    .then((value) => { resolved = value; });
+  await settle();
+  assert.equal(resolved, 'pending', 'no fallback listener before the 2.5s grace period');
+  assert.deepEqual(state.listeners, [], 'no listeners attached before 2.5s');
+  t.mock.timers.tick(2500);
+  await wait;
+  assert.deepEqual(resolved, expectedInterval, 'fallback listener delivered the interval after 2.5s');
+  assert.ok(state.listeners.includes(`users/reader/timeTrackingResults/${stop.operationId}`));
+});

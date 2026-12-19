@@ -343,3 +343,33 @@ test('activation keeps only its own release; a waiting worker takes over only wh
   await worker.activate();
   assert.deepEqual([...worker.caches.keys()].sort(), ['book-tracker-next-release', 'unrelated-cache']);
 });
+
+test('a transient caches.open failure falls back to the network and is not permanently cached', async () => {
+  const worker = await startWorker('cache-open-retry', releaseA);
+  await worker.install();
+  await worker.activate();
+  const realOpen = globalThis.caches.open;
+  let failOnce = true;
+  globalThis.caches.open = async (key: string) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('storage busy');
+    }
+    return realOpen.call(globalThis.caches, key);
+  };
+  try {
+    // First asset request hits the transient open error and falls back to network.
+    worker.fetches.length = 0;
+    const first = await worker.request('/_app/immutable/chunks/a.js', 'cors');
+    assert.equal(await first?.text(), 'network /_app/immutable/chunks/a.js');
+    assert.equal(worker.fetches.length, 1);
+
+    // Next request retries caches.open() and serves from the precache without network.
+    worker.fetches.length = 0;
+    const second = await worker.request('/_app/immutable/chunks/a.js', 'cors');
+    assert.equal(await second?.text(), 'network /_app/immutable/chunks/a.js');
+    assert.equal(worker.fetches.length, 0);
+  } finally {
+    globalThis.caches.open = realOpen;
+  }
+});

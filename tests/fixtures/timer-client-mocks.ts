@@ -18,6 +18,8 @@ export const state = {
   // promise of the test's choosing (one that hangs or rejects) instead.
   reads: [] as string[],
   readOverrides: new Map<string, () => Promise<never>>(),
+  listeners: [] as string[],
+  allowListeners: false,
 };
 export function reset(): void {
   state.calls.length = 0;
@@ -27,6 +29,8 @@ export function reset(): void {
   state.batches.length = 0;
   state.reads.length = 0;
   state.readOverrides.clear();
+  state.listeners.length = 0;
+  state.allowListeners = false;
 }
 
 // functions.ts
@@ -128,6 +132,19 @@ export function writeBatch() {
   };
 }
 export async function waitForPendingWrites(): Promise<void> {}
-export function onSnapshot(): never {
-  throw new Error('Unexpected listener.');
+export function onSnapshot(
+  ref: { path: string },
+  onNext: (snap: { exists: () => boolean; get: (field: string) => unknown; data: () => Record<string, unknown> | undefined }) => void,
+): () => void {
+  if (!state.allowListeners) throw new Error('Unexpected listener.');
+  state.listeners.push(ref.path);
+  const data = state.docs.get(ref.path);
+  queueMicrotask(() => {
+    onNext({
+      exists: () => data !== undefined,
+      get: (field: string) => data?.[field],
+      data: () => data,
+    });
+  });
+  return () => {};
 }

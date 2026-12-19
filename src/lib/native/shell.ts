@@ -53,6 +53,10 @@ export function subscribeShellEvents(listener: (event: Event) => void): () => vo
   };
 }
 
+export function clearShellEvents(): void {
+  bufferedEvents.length = 0;
+}
+
 // Sent once per page load so the pre-Auth launch preflight and the signed-in
 // bridge share the same `hello` round-trip. A rejected `hello` is not cached.
 let helloReply: Promise<unknown> | undefined;

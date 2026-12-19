@@ -65,20 +65,24 @@
 
   let settingsOpen = $state(typeof window !== "undefined" && window.location.hash === "#time-tracking");
   let settingsMounted = $state(typeof window !== "undefined" && window.location.hash === "#time-tracking");
-  let appleButtonModule: Promise<typeof import('$lib/components/AppleButton.svelte')> | undefined = $state();
-  let timeTrackingModule: Promise<typeof import('$lib/components/TimeTrackingSettings.svelte')> | undefined = $state();
+  let appleButtonModule: Promise<typeof import('$lib/components/AppleButton.svelte') | null> | undefined = $state();
+  let timeTrackingModule: Promise<typeof import('$lib/components/TimeTrackingSettings.svelte') | null> | undefined = $state();
   $effect(() => {
     if (!settingsOpen) return;
     settingsMounted = true;
-    appleButtonModule ??= import('$lib/components/AppleButton.svelte').catch((error) => {
-      appleButtonModule = undefined;
-      addError('Could not load Apple Sign-In controls. Reopen Settings to retry.');
-      throw error;
-    });
-    timeTrackingModule ??= import('$lib/components/TimeTrackingSettings.svelte').catch((error) => {
-      timeTrackingModule = undefined;
-      addError('Could not load time tracking settings. Reopen Settings to retry.');
-      throw error;
+    untrack(() => {
+      appleButtonModule ??= import('$lib/components/AppleButton.svelte').catch((error: unknown) => {
+        console.error('Could not load AppleButton', error);
+        appleButtonModule = undefined;
+        addError('Could not load Apple Sign-In controls. Reopen Settings to retry.');
+        return null;
+      });
+      timeTrackingModule ??= import('$lib/components/TimeTrackingSettings.svelte').catch((error: unknown) => {
+        console.error('Could not load TimeTrackingSettings', error);
+        timeTrackingModule = undefined;
+        addError('Could not load time tracking settings. Reopen Settings to retry.');
+        return null;
+      });
     });
   });
 
@@ -1274,8 +1278,10 @@
           {#if $user.providerData.some((provider) => provider.providerId === 'apple.com')}
             <p role="status">Apple connected</p>
           {:else if appleButtonModule}
-            {#await appleButtonModule then { default: AppleButton }}
-              <AppleButton linkTo={$user.uid} />
+            {#await appleButtonModule then mod}
+              {#if mod}
+                <mod.default linkTo={$user.uid} />
+              {/if}
             {/await}
           {/if}
         {/if}
@@ -1470,8 +1476,10 @@
         </div>
 
         {#if userDoc && userId && timeTrackingModule}
-          {#await timeTrackingModule then { default: TimeTrackingSettings }}
-            <TimeTrackingSettings uid={userId} {userDoc} />
+          {#await timeTrackingModule then mod}
+            {#if mod}
+              <mod.default uid={userId} {userDoc} />
+            {/if}
           {/await}
         {/if}
       </div>

@@ -37,6 +37,8 @@
     pagesRead: number;
     timeRead: number;
     sessions: number;
+    tooltip: string;
+    ariaLabel: string;
   }
 
   interface DateRange {
@@ -73,7 +75,7 @@
 
   // Index the day aggregates by their day key
   let activityByDay = $derived.by(() => {
-    const dayMap = new Map<string, Omit<HeatmapDay, 'dayKey'>>();
+    const dayMap = new Map<string, Omit<HeatmapDay, 'dayKey' | 'tooltip' | 'ariaLabel'>>();
 
     days.forEach((entry) => {
       const [year, month, dayOfMonth] = entry.day.split('-').map(Number);
@@ -135,7 +137,7 @@
     return { startDate, endDate };
   }
 
-  function buildWeeks({ startDate, endDate }: DateRange): HeatmapDay[][] {
+  function buildWeeks({ startDate, endDate }: DateRange, tooltipFormat: Intl.DateTimeFormat): HeatmapDay[][] {
     const weeks: HeatmapDay[][] = [];
     let currentDate = new Date(startDate);
 
@@ -144,13 +146,23 @@
       for (let i = 0; i < 7; i++) {
         const dayKey = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}-${String(currentDate.getDate()).padStart(2, '0')}`;
         const activity = activityByDay.get(dayKey);
+        const date = new Date(currentDate);
+        const pagesRead = activity?.pagesRead || 0;
+        const timeRead = activity?.timeRead || 0;
+        const sessions = activity?.sessions || 0;
+        const dateStr = tooltipFormat.format(date);
+        const tooltip = pagesRead === 0
+          ? `${dateStr}\nNo reading activity`
+          : `${dateStr}\n${pagesRead} pages\n${formatTime(timeRead)}\n${sessions} session${sessions !== 1 ? 's' : ''}`;
 
         week.push({
-          date: new Date(currentDate),
+          date,
           dayKey,
-          pagesRead: activity?.pagesRead || 0,
-          timeRead: activity?.timeRead || 0,
-          sessions: activity?.sessions || 0
+          pagesRead,
+          timeRead,
+          sessions,
+          tooltip,
+          ariaLabel: tooltip.replaceAll('\n', ', '),
         });
 
         currentDate.setDate(currentDate.getDate() + 1);
@@ -165,23 +177,28 @@
   // for "All time" — a stack of per-year grids, newest first (the GitHub
   // activity-wall convention; one continuous strip would be thousands of
   // pixels of horizontal scroll).
-  function buildGrid(label: string | null, range: DateRange) {
-    const weeks = buildWeeks(range);
+  function buildGrid(
+    label: string | null,
+    range: DateRange,
+    formats: { tooltip: Intl.DateTimeFormat; monthShort: Intl.DateTimeFormat },
+  ) {
+    const weeks = buildWeeks(range, formats.tooltip);
     const byKey = new Map<string, HeatmapDay>();
     for (const week of weeks) {
       for (const day of week) byKey.set(day.dayKey, day);
     }
-    return { label, weeks, monthLabels: buildMonthLabels(weeks), byKey };
+    return { label, weeks, monthLabels: buildMonthLabels(weeks, formats.monthShort), byKey };
   }
 
   let grids = $derived.by(() => {
+    const formats = dateFormats();
     if (selectedYear === 'all') {
-      return availableYears.map((year) => buildGrid(String(year), yearRange(year)));
+      return availableYears.map((year) => buildGrid(String(year), yearRange(year), formats));
     }
     const range = selectedYear === 'last12months'
       ? last12MonthsRange()
       : yearRange(parseInt(selectedYear));
-    return [buildGrid(null, range)];
+    return [buildGrid(null, range, formats)];
   });
 
   $effect(() => {
@@ -203,17 +220,6 @@
     return '#216e39';
   }
 
-  // Format tooltip
-  function formatTooltip(day: HeatmapDay): string {
-    const dateStr = dateFormats().tooltip.format(day.date);
-
-    if (day.pagesRead === 0) {
-      return `${dateStr}\nNo reading activity`;
-    }
-
-    return `${dateStr}\n${day.pagesRead} pages\n${formatTime(day.timeRead)}\n${day.sessions} session${day.sessions !== 1 ? 's' : ''}`;
-  }
-
   function cellFromEvent(event: Event, byKey: ReadonlyMap<string, HeatmapDay>): { button: HTMLButtonElement; day: HeatmapDay } | null {
     const target = event.target;
     if (!(target instanceof HTMLButtonElement)) return null;
@@ -232,7 +238,7 @@
     }
     if (hoveredDayKey !== cell.day.dayKey) {
       hoveredDayKey = cell.day.dayKey;
-      tooltipContent = formatTooltip(cell.day);
+      tooltipContent = cell.day.tooltip;
     }
     tooltipX = event.clientX;
     tooltipY = event.clientY;
@@ -250,7 +256,7 @@
     }
     if (hoveredDayKey !== cell.day.dayKey) {
       hoveredDayKey = cell.day.dayKey;
-      tooltipContent = formatTooltip(cell.day);
+      tooltipContent = cell.day.tooltip;
     }
     tooltipX = event.clientX;
     tooltipY = event.clientY;
@@ -266,7 +272,7 @@
     const cell = cellFromEvent(event, byKey);
     if (cell === null) return;
     const bounds = cell.button.getBoundingClientRect();
-    tooltipContent = formatTooltip(cell.day);
+    tooltipContent = cell.day.tooltip;
     tooltipX = bounds.right;
     tooltipY = bounds.top;
     tooltipVisible = true;
@@ -301,7 +307,7 @@
   }
 
   // Get month labels for one grid's weeks
-  function buildMonthLabels(weeks: HeatmapDay[][]): MonthLabel[] {
+  function buildMonthLabels(weeks: HeatmapDay[][], monthShortFormat: Intl.DateTimeFormat): MonthLabel[] {
     const labels: MonthLabel[] = [];
     let lastMonth = -1;
 
@@ -326,7 +332,7 @@
           if (labels.length === 0 || (weekIndex - labels[labels.length - 1].weekIndex >= 2)) {
             labels.push({
               weekIndex,
-              month: dateFormats().monthShort.format(firstDay.date)
+              month: monthShortFormat.format(firstDay.date)
             });
           }
         }
@@ -657,7 +663,7 @@
               type="button"
               data-day-key={day.dayKey}
               tabindex={day.dayKey === focusedDayKey ? 0 : -1}
-              aria-label={formatTooltip(day).replaceAll('\n', ', ')}
+              aria-label={day.ariaLabel}
               class="day-cell"
               style="grid-column: {weekIndex + 2}; grid-row: {dayIndex + 2}; background-color: {getColor(day.pagesRead)}">
             </button>

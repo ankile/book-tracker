@@ -117,6 +117,7 @@
     }
     const id = entry?.id ?? null;
     if (seededFor === id) return;
+    request += 1;
     seededFor = id;
     title = entry?.title ?? '';
     pageCount = entry?.pageCount ?? undefined;

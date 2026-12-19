@@ -4,6 +4,7 @@
   // effort map keyed by row that rank changes never invalidate, and the
   // cumulative schedule for the order on screen, which is all a drag
   // recomputes. This route owns the recent-reading and plan listeners.
+  import { untrack } from 'svelte';
   import { user } from '$lib/firebase/auth.ts';
   import { Database, type PlanEntryWrite, type ListenerState } from '$lib/firebase/db.ts';
   import type { Author } from '$lib/interfaces/author.ts';
@@ -30,15 +31,18 @@
   import EstimateModal from '$lib/components/plan/EstimateModal.svelte';
   import { addError } from '$lib/stores/errors.ts';
 
-  let planBookModalModule: Promise<typeof import('$lib/components/plan/PlanBookModal.svelte')> | undefined = $state();
+  let planBookModalModule: Promise<typeof import('$lib/components/plan/PlanBookModal.svelte') | null> | undefined = $state();
   $effect(() => {
     if (addModal || editEntry !== null) {
-      planBookModalModule ??= import('$lib/components/plan/PlanBookModal.svelte').catch((error) => {
-        planBookModalModule = undefined;
-        addModal = false;
-        editEntry = null;
-        addError('Could not load the plan dialog. Please try again.');
-        throw error;
+      untrack(() => {
+        planBookModalModule ??= import('$lib/components/plan/PlanBookModal.svelte').catch((error: unknown) => {
+          console.error('Could not load PlanBookModal', error);
+          planBookModalModule = undefined;
+          addModal = false;
+          editEntry = null;
+          addError('Could not load the plan dialog. Please try again.');
+          return null;
+        });
       });
     }
   });
@@ -337,15 +341,19 @@
 
   {#if (addModal || editEntry !== null) && planBookModalModule}
     {@const editingId = editEntry?.id ?? null}
-    {#await planBookModalModule then { default: PlanBookModal }}
-      <PlanBookModal
-        open={addModal || editEntry !== null}
-        userId={$user.uid}
-        entry={editEntry}
-        plannedEntries={(plan?.value ?? []).filter((entry): entry is PlannedEntry => entry.kind === 'planned')}
-        onsave={editingId === null ? addPlanned : (fields) => updatePlanned(editingId, fields)}
-        onclose={() => { addModal = false; editEntry = null; }}
-      />
+    {#await planBookModalModule then mod}
+      {#if mod}
+        {#key editingId ?? 'new'}
+          <mod.default
+            open={addModal || editEntry !== null}
+            userId={$user.uid}
+            entry={editEntry}
+            plannedEntries={(plan?.value ?? []).filter((entry): entry is PlannedEntry => entry.kind === 'planned')}
+            onsave={editingId === null ? addPlanned : (fields) => updatePlanned(editingId, fields)}
+            onclose={() => { addModal = false; editEntry = null; }}
+          />
+        {/key}
+      {/if}
     {/await}
   {/if}
   <StartReadingModal

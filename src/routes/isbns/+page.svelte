@@ -37,13 +37,14 @@
   // exactly what fixing one of these books needs, so nothing is duplicated
   // here. The live snapshot drops the row as soon as the write applies.
   let editBook = $state<Book | null>(null);
-  let newBookModalModule: Promise<typeof import('$lib/components/NewBookModal.svelte')> | undefined = $state();
+  let newBookModalModule: Promise<typeof import('$lib/components/NewBookModal.svelte') | null> | undefined = $state();
   function openEditBook(book: Book) {
-    newBookModalModule ??= import('$lib/components/NewBookModal.svelte').catch((error) => {
+    newBookModalModule ??= import('$lib/components/NewBookModal.svelte').catch((error: unknown) => {
+      console.error('Could not load NewBookModal', error);
       newBookModalModule = undefined;
       editBook = null;
       addError('Could not load the edit dialog. Please try again.');
-      throw error;
+      return null;
     });
     editBook = book;
   }
@@ -223,11 +224,13 @@
 </div>
 
 {#if editBook !== null && $user && newBookModalModule}
-  {#await newBookModalModule then { default: NewBookModal }}
-    <NewBookModal
-      open={true}
-      userId={$user.uid}
-      book={editBook}
-      onclose={() => (editBook = null)} />
+  {#await newBookModalModule then mod}
+    {#if mod}
+      <mod.default
+        open={true}
+        userId={$user.uid}
+        book={editBook}
+        onclose={() => (editBook = null)} />
+    {/if}
   {/await}
 {/if}

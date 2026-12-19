@@ -10,7 +10,7 @@ import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
 import { confirmedSnapshot, decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
 import type { HelloReply, ShellMessage, ShownTimer } from './protocol.ts';
-import { post, sendHelloOnce, subscribeShellEvents } from './shell.ts';
+import { clearShellEvents, post, sendHelloOnce, subscribeShellEvents } from './shell.ts';
 import type { ShellHandler } from './shell.ts';
 import { claimShows, requestStop } from './stopRequests.ts';
 
@@ -37,6 +37,7 @@ function helloOnce(shell: ShellHandler): Promise<HelloReply> {
 }
 
 export function signedOut(shell: ShellHandler): void {
+  clearShellEvents();
   send(shell, { type: 'signedOut' });
 }
 
@@ -58,13 +59,21 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
       registering = false;
     }
   };
-  void helloOnce(shell).then(({ registeredUid }) => ensureRegistered(registeredUid)).catch(failed);
-
   const onEvent = (event: Event) => {
     if (!(event instanceof CustomEvent)) throw new TypeError('booktracker-native must be a CustomEvent.');
     requestStop(decodeShellEvent(event.detail));
   };
-  const stopEvents = subscribeShellEvents(onEvent);
+  // Subscribe after `helloOnce` resolves so `hello`'s `pendingStop` is filed
+  // before any newer buffered stop events drain (preserving newest-wins order),
+  // and a malformed buffered event routes to `failed` instead of aborting setup.
+  let stopEvents: (() => void) | undefined;
+  void helloOnce(shell)
+    .then(({ registeredUid }) => {
+      if (stopped) return;
+      stopEvents = subscribeShellEvents(onEvent);
+      return ensureRegistered(registeredUid);
+    })
+    .catch(failed);
 
   // undefined until a confirmed snapshot arrives; book is null when it is
   // missing. A claim served from the cache alone is not acted on: it may
@@ -134,7 +143,7 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
 
   return () => {
     stopped = true;
-    stopEvents();
+    stopEvents?.();
     document.removeEventListener('visibilitychange', onVisibility);
     unwatch();
   };

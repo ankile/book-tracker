@@ -20,13 +20,14 @@
   });
   const libraryEmpty = $derived(allBooks !== undefined && allBooks.length === 0);
   let firstBookModal = $state(false);
-  let newBookModalModule: Promise<typeof import('$lib/components/NewBookModal.svelte')> | undefined = $state();
+  let newBookModalModule: Promise<typeof import('$lib/components/NewBookModal.svelte') | null> | undefined = $state();
   function openFirstBookModal() {
-    newBookModalModule ??= import('$lib/components/NewBookModal.svelte').catch((error) => {
+    newBookModalModule ??= import('$lib/components/NewBookModal.svelte').catch((error: unknown) => {
+      console.error('Could not load NewBookModal', error);
       newBookModalModule = undefined;
       firstBookModal = false;
       addError('Could not load the add-book dialog. Please try again.');
-      throw error;
+      return null;
     });
     firstBookModal = true;
   }
@@ -54,8 +55,11 @@
     </div>
   {/if}
   {#if firstBookModal && newBookModalModule}
-    {#await newBookModalModule then { default: NewBookModal }}
-      <NewBookModal open={firstBookModal} onclose={() => (firstBookModal = false)} userId={$user.uid} />
+    {#await newBookModalModule then mod}
+      {#if mod}
+        {@const NewBookModal = mod.default}
+        <NewBookModal open={firstBookModal} onclose={() => (firstBookModal = false)} userId={$user.uid} />
+      {/if}
     {/await}
   {/if}
   <BookList finished={false} userId={$user.uid} />

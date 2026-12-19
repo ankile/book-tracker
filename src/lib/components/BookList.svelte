@@ -36,13 +36,14 @@
   type ModalType = 'addReading' | 'updatePage' | 'editBook';
   let currentBook = $state<Book | null>(null);
   let modal = $state<ModalType | null>(null);
-  let newBookModalModule: Promise<typeof import("$lib/components/NewBookModal.svelte")> | undefined = $state();
-  let readingSessionsModalModule: Promise<typeof import("$lib/components/ReadingSessionsModal.svelte")> | undefined = $state();
-  const loadModal = <T>(current: Promise<T> | undefined, loader: () => Promise<T>, reset: () => void): Promise<T> =>
-    current ?? loader().catch((error) => {
+  let newBookModalModule: Promise<typeof import("$lib/components/NewBookModal.svelte") | null> | undefined = $state();
+  let readingSessionsModalModule: Promise<typeof import("$lib/components/ReadingSessionsModal.svelte") | null> | undefined = $state();
+  const loadModal = <T>(current: Promise<T | null> | undefined, loader: () => Promise<T>, reset: () => void): Promise<T | null> =>
+    current ?? loader().catch((error: unknown) => {
+      console.error('Could not load dialog', error);
       reset();
       addError('Could not load dialog. Please try again.');
-      throw error;
+      return null;
     });
   const setModalBook = (book: Book, modalType: ModalType) => {
     if (modalType === 'editBook') {
@@ -51,7 +52,7 @@
         () => import("$lib/components/NewBookModal.svelte"),
         () => {
           newBookModalModule = undefined;
-          if (modal === 'editBook' && currentBook?.id === book.id) closemodal();
+          if (modal === 'editBook') closemodal();
         },
       );
     }
@@ -109,7 +110,7 @@
       () => import("$lib/components/ReadingSessionsModal.svelte"),
       () => {
         readingSessionsModalModule = undefined;
-        if (sessionsBookId === book.id) closeSessions();
+        closeSessions();
       },
     );
     sessionsBookId = book.id;
@@ -631,21 +632,25 @@
     onupdateCurrentPage={updateCurrentPage}
     oncloseModal={closemodal} />
 {:else if currentBook && modal === 'editBook' && newBookModalModule}
-  {#await newBookModalModule then { default: NewBookModal }}
-    <NewBookModal
-      open={true}
-      {userId}
-      book={currentBook}
-      onclose={closemodal} />
+  {#await newBookModalModule then mod}
+    {#if mod}
+      <mod.default
+        open={true}
+        {userId}
+        book={currentBook}
+        onclose={closemodal} />
+    {/if}
   {/await}
 {/if}
 
 {#if sessionsBook && readingSessionsModalModule}
-  {#await readingSessionsModalModule then { default: ReadingSessionsModal }}
-    <ReadingSessionsModal
-      book={sessionsBook}
-      {userId}
-      onclose={closeSessions} />
+  {#await readingSessionsModalModule then mod}
+    {#if mod}
+      <mod.default
+        book={sessionsBook}
+        {userId}
+        onclose={closeSessions} />
+    {/if}
   {/await}
 {/if}
 
