@@ -44,6 +44,7 @@ import { chunkPlanWrites } from '../utils/readingPlan.ts';
 import { joinPersonName } from '../utils/authors.ts';
 import { MAX_BOOK_AUTHORS } from '../utils/bookForm.ts';
 import { invokeReportedWrite } from '../utils/offlineWrite.ts';
+import { forgetProfileStaleMarks, markProfileStale, profileChangeLanded } from '../utils/profileStale.ts';
 import {
   createReadingSessionWriteStore,
   queueReadingSessionDelete,
@@ -149,6 +150,7 @@ export async function clearLocalData(): Promise<void> {
   for (const key of Object.keys(localStorage)) {
     if (key.startsWith('togglStuckReported:')) localStorage.removeItem(key);
   }
+  forgetProfileStaleMarks();
   try {
     await terminate(db);
     await clearIndexedDbPersistence(db);
@@ -1468,5 +1470,33 @@ Database.startPlannedEntry = reportWriteFailures(
   'startPlannedEntry', ({ userId }) => userId,
   ({ entry }) => `start reading "${entry.title}"`, Database.startPlannedEntry,
 );
+
+// The writes that change the published profile's statistics: sessions,
+// page progress and books. Each leaves the stale mark before it is queued,
+// so a page closed before the acknowledgement still publishes at the next
+// launch, and wakes the publisher once the server has it
+// (utils/profilePublisher.ts). Not an async wrapper: a write that throws
+// before it is queued must still throw synchronously (invokeReportedWrite).
+function refreshesProfile<Args extends unknown[]>(
+  writer: (...args: Args) => string,
+  method: (...args: Args) => Promise<void>,
+): (...args: Args) => Promise<void> {
+  return (...args) => {
+    const uid = writer(...args);
+    markProfileStale(uid);
+    const completion = method(...args);
+    void completion.then(() => profileChangeLanded(uid), () => {});
+    return completion;
+  };
+}
+
+Database.addPageUpdate = refreshesProfile(({ userId }) => userId, Database.addPageUpdate);
+Database.addReading = refreshesProfile(({ userId }) => userId, Database.addReading);
+Database.addBook = refreshesProfile(({ userId }) => userId, Database.addBook);
+Database.updateBook = refreshesProfile(({ userId }) => userId, Database.updateBook);
+Database.deleteBook = refreshesProfile((userId) => userId, Database.deleteBook);
+Database.updateReadingSession = refreshesProfile(({ userId }) => userId, Database.updateReadingSession);
+Database.deleteReadingSession = refreshesProfile(({ userId }) => userId, Database.deleteReadingSession);
+Database.startPlannedEntry = refreshesProfile(({ userId }) => userId, Database.startPlannedEntry);
 
 export { Database, db, listenError };

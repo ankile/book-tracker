@@ -26,7 +26,9 @@ test('/me publishes its profile only from server-confirmed books, sessions, auth
   const effect = me.slice(me.indexOf('Keep the published doc in step'));
   const gate = effect.indexOf('if (!userId || !syncInputsConfirmed) return;');
   assert.ok(gate > 0, 'the sync effect checks the gate');
-  assert.ok(gate < effect.indexOf('void persistProfileWithFeedback();'), 'before it persists');
+  const persist = effect.indexOf('void persistProfileWithFeedback()');
+  assert.ok(persist > 0, 'the sync effect persists');
+  assert.ok(gate < persist, 'only after the gate');
 });
 
 test('/to-read reads only the sessions its budget window can count', () => {
@@ -135,11 +137,11 @@ test('db.ts listens to the windowed sessions through the query the rules test ru
 
 test('/me edits an existing profile with fresh stats or none, and creates only from a confirmed "no profile"', () => {
   const me = source('src/routes/me/+page.svelte');
-  assert.match(me, /return profileEditPayload\(syncInputsConfirmed, \(\) => buildProfilePayload\(books, sessionDays, profileRecords\)\);/);
+  assert.match(me, /return profileEditPayload\(syncInputsConfirmed, \(\) => statisticsOf\(books\)\);/);
   // Only creating a profile (born private) builds stats directly; every
   // write to an existing one goes through editPayload.
-  assert.equal(me.match(/\.\.\.buildProfilePayload\(/g)?.length, 1);
-  assert.match(me, /await Database\.createProfile\(\{[^}]*\.\.\.buildProfilePayload\(books, sessionDays, profileRecords\),\s*\}\);/);
+  assert.equal(me.match(/\.\.\.statisticsOf\(/g)?.length, 1);
+  assert.match(me, /await Database\.createProfile\(\{[^}]*\.\.\.statisticsOf\(books\),\s*\}\);/);
   assert.equal(me.match(/payload: editPayload\(books\),/g)?.length, 3);
   assert.doesNotMatch(me, /\.\.\.editPayload\(/);
   // A "no profile" from the cache is no proof: the create waits for the

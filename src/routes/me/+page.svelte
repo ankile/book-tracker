@@ -18,11 +18,9 @@
   import TimeTrackingSettings from '$lib/components/TimeTrackingSettings.svelte';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
-  import {
-    effectiveBookAuthorIds,
-    readableBookAuthorIds,
-    selectableAuthors,
-  } from '$lib/utils/authors.ts';
+  import { selectableAuthors } from '$lib/utils/authors.ts';
+  import { analyticsBooksOf, momentumOn, publishedRecords, sessionsOfBooks } from '$lib/utils/profilePayload.ts';
+  import { holdProfilePublishing, markProfileStale } from '$lib/utils/profileStale.ts';
   import {
     computeStats,
     computeBooksByYear,
@@ -30,12 +28,13 @@
     buildProfilePayload,
     profileEditPayload,
     profileInputsConfirmed,
-    profilePayloadEqual,
+    profilePayloadKey,
+    profileSyncStep,
+    readingDayEnd,
     USERNAME_PATTERN,
   } from '$lib/utils/stats.ts';
   import {
     buildBookTimelines,
-    computeMomentum,
     computeSuperlatives,
     monthlyAggregates,
   } from '$lib/utils/sessions.ts';
@@ -55,7 +54,6 @@
     ProfileLink,
     ProfileLinkType,
     ProfilePayload,
-    ProfileRecords,
   } from '$lib/interfaces/profile.ts';
   import type { BookUpdate } from '$lib/interfaces/reading.ts';
   import type { UserDocument } from '$lib/firebase/decoders.ts';
@@ -93,23 +91,8 @@
     }
   });
 
-  // Analytics need a total authorIds array. Legacy books derive it only
-  // from their authoritative embedded author records; a lone legacy name
-  // has no stable author identity and therefore contributes no author id.
-  const analyticsBooks = $derived.by(() => {
-    const authorMap = new Map((authorList ?? []).map((author) => [author.id, author]));
-    return (allBooks ?? []).map((book) => {
-      return {
-        ...book,
-        // Aggregate counts retain a raw dangling id instead of undercounting;
-        // named analytics such as the leaderboard omit it because there is no
-        // selectable author row to supply a name.
-        authorIds: authorList === undefined
-          ? effectiveBookAuthorIds(book)
-          : readableBookAuthorIds(book, authorMap),
-      };
-    });
-  });
+  // Books with a total authorIds array (analyticsBooksOf).
+  const analyticsBooks = $derived(analyticsBooksOf(allBooks ?? [], authorList));
 
   // Word Counter estimates for the editions of timed books.
   const wordEstimates = wordEstimatesFor(() => speedEditionIds(analyticsBooks));
@@ -128,40 +111,25 @@
       return unsubscribe;
     }
   });
+  // What the statistics read: a deleted book's sessions are left out at
+  // once, before the server removes them (sessionsOfBooks).
+  const librarySessions = $derived(sessionsOfBooks(allSessions ?? [], allBooks ?? []));
   // aggregateSessionsByDay filters to reading-only itself, so the heatmap
   // and published day totals ignore the page-only 'update' docs the
   // widened listener now carries.
-  const sessionDays = $derived(aggregateSessionsByDay(allSessions ?? []));
+  const sessionDays = $derived(aggregateSessionsByDay(librarySessions));
 
   // Finish dates come from each book's own finishedAt stamp (finishedDateOf
   // in utils/stats.ts), never from its sessions. timelines and months are
   // computed once here and passed to the sections — each is a full pass
   // over ~3.5k session docs.
-  const timelines = $derived(buildBookTimelines(allSessions ?? []));
-  const months = $derived(monthlyAggregates(allSessions ?? []));
+  const timelines = $derived(buildBookTimelines(librarySessions));
+  const months = $derived(monthlyAggregates(librarySessions));
   // Computed once here: the records tiles and the published profile both
   // read them.
-  const momentum = $derived(computeMomentum(allSessions ?? [], new Date()));
-  const superlatives = $derived(computeSuperlatives(allSessions ?? [], analyticsBooks, timelines));
-  const profileRecords = $derived.by((): ProfileRecords | null => {
-    if (!superlatives) return null;
-    return {
-      momentum,
-      superlatives: {
-        biggestDay: superlatives.biggestDay,
-        longestSession: superlatives.longestSession
-          ? { minutes: superlatives.longestSession.minutes }
-          : null,
-        medianSessionMinutes: superlatives.medianSessionMinutes,
-        fastestFinish: superlatives.fastestFinish
-          ? {
-              days: superlatives.fastestFinish.days,
-              pageCount: superlatives.fastestFinish.pageCount,
-            }
-          : null,
-      },
-    };
-  });
+  const momentum = $derived(momentumOn(librarySessions, new Date()));
+  const superlatives = $derived(computeSuperlatives(librarySessions, analyticsBooks, timelines));
+  const profileRecords = $derived(publishedRecords(momentum, superlatives));
 
   // Books whose metadata cannot be filled in without a human: no ISBN, or
   // one that fails its check digit. The /isbns page repairs them.
@@ -192,7 +160,7 @@
   });
 
   // Statistics (shared with the public-profile payload, see utils/stats.ts)
-  const stats = $derived(computeStats(analyticsBooks));
+  const stats = $derived(computeStats(analyticsBooks, readingDayEnd(new Date())));
   const booksByYear = $derived(computeBooksByYear(analyticsBooks));
 
   // Extract username from email
@@ -348,7 +316,7 @@
         // explicit visibility checkbox below.
         await Database.createProfile({
           userId: currentUser.uid, username: chosenSlug, ...names, links: [],
-          isPublic: false, ...buildProfilePayload(books, sessionDays, profileRecords),
+          isPublic: false, ...statisticsOf(books),
         });
       } else if (chosenSlug === myProfile.username) {
         await Database.updateProfile({
@@ -403,11 +371,17 @@
     }
   }
 
+  // The published statistics, dated like the publisher's
+  // (libraryProfilePayload): as of the end of the reading day.
+  function statisticsOf(books: typeof analyticsBooks): ProfilePayload {
+    return buildProfilePayload(books, sessionDays, profileRecords, readingDayEnd(new Date()));
+  }
+
   // The stats an explicit edit of an existing profile writes: fresh from
   // server-confirmed inputs, else none, leaving the server's stats alone
   // (profileEditPayload).
   function editPayload(books: typeof analyticsBooks): ProfilePayload | null {
-    return profileEditPayload(syncInputsConfirmed, () => buildProfilePayload(books, sessionDays, profileRecords));
+    return profileEditPayload(syncInputsConfirmed, () => statisticsOf(books));
   }
 
   // An update of the current profile writing only what an immediate-write
@@ -598,18 +572,35 @@
     profileInputsConfirmed([booksState, sessionsState, authorsState, profileState]),
   );
 
-  // Keep the published doc in step with live stats: whenever this page
-  // recomputes and the public copy differs, overwrite it — but only from
-  // server-confirmed inputs (profileInputsConfirmed), never from a cache
-  // that may be behind the copy already published. The equality check
+  // Keep the published doc in step with live stats: whenever this page's
+  // statistics change and the public copy differs, overwrite it — but only
+  // from server-confirmed inputs (profileInputsConfirmed), never from a
+  // cache that may be behind the copy already published. The equality check
   // excludes updatedAt, so the listener echo of our own write reads as
-  // clean and the effect settles instead of looping.
+  // clean and the effect settles instead of looping; and statistics that
+  // have not changed since they were last in step are not written again,
+  // so two open devices cannot overwrite each other (profileSyncStep).
+  //
+  // On every other page the publisher does this after each change
+  // (utils/profilePublisher.ts); it stands back while this page is open.
+  $effect(() => holdProfilePublishing());
+  let settledPayload: string | null = null;
   $effect(() => {
     if (!userId || !syncInputsConfirmed) return;
     if (!myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined) return;
-    const payload = buildProfilePayload(analyticsBooks, sessionDays, profileRecords);
-    if (profilePayloadEqual(myProfile, payload)) return;
-    void persistProfileWithFeedback();
+    const payload = statisticsOf(analyticsBooks);
+    const step = profileSyncStep(myProfile, payload, settledPayload);
+    settledPayload = step.settled;
+    if (!step.write) return;
+    const key = profilePayloadKey(payload);
+    const uid = userId;
+    void persistProfileWithFeedback().then((saved) => {
+      if (saved) settledPayload = key;
+      // A refused write is not tried again from here: its own echo already
+      // read as in step. The mark hands it to the publisher, which tries
+      // once this page closes, and at the next launch.
+      else markProfileStale(uid);
+    });
   });
 </script>
 
@@ -1457,10 +1448,10 @@
 
     <ReadingHeatmap days={sessionDays} />
     <SuperlativesRow {momentum} {superlatives} />
-    <SpeedSection sessions={allSessions ?? []} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
-    <ClockSection sessions={allSessions ?? []} />
+    <SpeedSection sessions={librarySessions} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
+    <ClockSection sessions={librarySessions} />
     <CadenceSection {months} />
-    <ProgressSection sessions={allSessions ?? []} books={analyticsBooks} {timelines} />
+    <ProgressSection sessions={librarySessions} books={analyticsBooks} {timelines} />
     <AuthorLeaderboardSection books={analyticsBooks} authors={selectableAuthors(authorList ?? [])} />
 
     {#if booksByYear.length > 0}

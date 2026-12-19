@@ -240,7 +240,7 @@ export function repairableBookAuthors(
   });
 }
 
-interface AuthorshipBookView {
+export interface AuthorshipBookView {
   authorIds?: readonly string[];
   author?: string;
   authors?: LegacyEmbeddedAuthor[];

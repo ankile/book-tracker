@@ -50,6 +50,23 @@
     };
   });
 
+  // The published profile follows the library from every page
+  // (utils/profilePublisher.ts).
+  $effect(() => {
+    if (!userId || !emailVerified) return;
+    let cancelled = false;
+    let stopPublishing: (() => void) | undefined;
+    void import('$lib/profile-publish.ts').then(({ startProfilePublishing }) => {
+      if (!cancelled) stopPublishing = startProfilePublishing(userId);
+    }).catch(() => {
+      if (!cancelled) addError('Profile publishing could not load. Reload to retry.');
+    });
+    return () => {
+      cancelled = true;
+      stopPublishing?.();
+    };
+  });
+
   // The iPhone app's Live Activity bridge (docs/ios-live-activity.md);
   // inert outside the app.
   $effect(() => {

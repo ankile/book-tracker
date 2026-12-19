@@ -33,7 +33,8 @@ export interface BooksByYearRow<T extends YearBookView = YearBookView> {
   newAuthors: number;
 }
 
-export function computeStats(allBooks: readonly StatsBookView[]): LibraryStats {
+// `now` dates the one statistic that moves with the calendar, books a year.
+export function computeStats(allBooks: readonly StatsBookView[], now: Date = new Date()): LibraryStats {
   const finishedBooks = allBooks.filter((book) => book.finished);
   const readingBooks = allBooks.filter((book) => !book.finished);
   const totalTimeRead = allBooks.reduce((sum, book) => sum + book.timeRead, 0);
@@ -49,7 +50,6 @@ export function computeStats(allBooks: readonly StatsBookView[]): LibraryStats {
   let booksPerYear: number | string = 0;
   const firstFinished = finishedDates[0];
   if (firstFinished !== undefined) {
-    const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const yearsSinceFirst = Math.max(
       (today.getTime() - firstFinished.getTime()) / (1000 * 60 * 60 * 24 * 365),
@@ -157,6 +157,15 @@ export function shiftedDay(date: Date): Date {
   return shifted;
 }
 
+// When the reading day containing `now` ends. Statistics that depend on
+// the date are computed as of this instant, so every device gets the same
+// numbers all day and today's reading still counts.
+export function readingDayEnd(now: Date): Date {
+  const end = shiftedDay(now);
+  end.setHours(24 + DAY_BOUNDARY_OFFSET_HOURS, 0, 0, 0);
+  return end;
+}
+
 export function aggregateSessionsByDay(
   sessions: readonly BookUpdateView[],
 ): ProfileDay[] {
@@ -186,8 +195,9 @@ export function buildProfilePayload<T extends YearBookView>(
   allBooks: readonly T[],
   sessionDays: readonly ProfileDay[] = [],
   records: ProfileRecords | null = null,
+  now: Date = new Date(),
 ): ProfilePayload {
-  const stats = computeStats(allBooks);
+  const stats = computeStats(allBooks, now);
   const authors = new Set(allBooks.flatMap((book) => [...book.authorIds])).size;
   return {
     days: sessionDays.slice(-PROFILE_MAX_DAYS),
@@ -289,4 +299,26 @@ export function profilePayloadEqual(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function profilePayloadKey(payload: ProfilePayload): string {
+  return JSON.stringify(payload);
+}
+
+// One step of keeping the published profile in step with this device's
+// statistics. `settled` is the key of the statistics this device last saw
+// published, or last wrote.
+//
+// A device writes only statistics that changed since then. If the
+// published copy moves away while this device's statistics stay the same,
+// another device wrote it from a different view (another time zone, an
+// older release, a later day), and writing it back would have the two
+// overwrite each other for as long as both are open.
+export function profileSyncStep(
+  published: unknown,
+  payload: ProfilePayload,
+  settled: string | null,
+): { write: boolean; settled: string | null } {
+  if (profilePayloadEqual(published, payload)) return { write: false, settled: profilePayloadKey(payload) };
+  return { write: profilePayloadKey(payload) !== settled, settled };
 }
