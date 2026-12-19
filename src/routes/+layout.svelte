@@ -1,5 +1,5 @@
 <script lang="ts">
-  import 'bootstrap/dist/css/bootstrap.min.css';
+  import '$lib/styles/base.css';
   import '$lib/launch-timing.ts';
   import { onMount } from 'svelte';
   import { browser } from '$app/environment';

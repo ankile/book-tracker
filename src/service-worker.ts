@@ -6,7 +6,15 @@ const CACHE_PREFIX = 'book-tracker-';
 const CACHE = `${CACHE_PREFIX}${version}`;
 const APP_SHELL = '/';
 const IMMUTABLE_PREFIX = '/_app/immutable/';
-const PRECACHE_ASSETS = [...new Set([...build, ...files, APP_SHELL])];
+const EXCLUDED_STATIC_PREFIXES = ['/social/'];
+const EXCLUDED_STATIC_FILES = new Set(['/robots.txt', '/.DS_Store']);
+const precacheFiles = files.filter(
+  (path) => !EXCLUDED_STATIC_FILES.has(path)
+    && !path.endsWith('/.DS_Store')
+    && !EXCLUDED_STATIC_PREFIXES.some((prefix) => path.startsWith(prefix)),
+);
+const PRECACHE_ASSETS = [...new Set([...build, ...precacheFiles, APP_SHELL])];
+const PRECACHE_SET = new Set(PRECACHE_ASSETS);
 // Sent by src/lib/app-update.ts when the page is about to load the new
 // version anyway (a navigation after `updated` turned true).
 const SKIP_WAITING = 'book-tracker:skip-waiting';
@@ -55,19 +63,26 @@ async function precache(): Promise<void> {
   );
   const shell = await cache.match(APP_SHELL);
   if (shell === undefined) throw new Error('App shell missing from the precache after addAll.');
-  const missing = shellAssetPaths(await shell.text()).filter((path) => !PRECACHE_ASSETS.includes(path));
+  const missing = shellAssetPaths(await shell.text()).filter((path) => !PRECACHE_SET.has(path));
   // A shell from a different deployment than this worker's build list (a
   // release landing mid-install). Failing the install keeps the previous
   // worker and its consistent cache; the browser retries on its next update
   // check.
   if (SHELL_FIRST && missing.length > 0) {
+    cachePromise = undefined;
     await caches.delete(CACHE);
     throw new Error(`App shell references assets this worker did not precache: ${missing.join(', ')}`);
   }
 }
 
+let cachePromise: Promise<Cache> | undefined;
+function openCache(): Promise<Cache> {
+  cachePromise ??= caches.open(CACHE);
+  return cachePromise;
+}
+
 async function cachedShell(): Promise<Response | undefined> {
-  return (await caches.open(CACHE)).match(APP_SHELL);
+  return (await openCache()).match(APP_SHELL);
 }
 
 serviceWorker.addEventListener('install', (event) => {
@@ -128,7 +143,7 @@ serviceWorker.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (PRECACHE_ASSETS.includes(url.pathname)) {
-    event.respondWith(caches.match(request).then((cached) => cached ?? fetch(request)));
+  if (PRECACHE_SET.has(url.pathname)) {
+    event.respondWith(openCache().then((cache) => cache.match(request)).then((cached) => cached ?? fetch(request)));
   }
 });

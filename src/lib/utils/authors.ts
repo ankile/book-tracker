@@ -149,19 +149,20 @@ export function bookAuthorReferenceCounts(
 // needs to open even when a referenced author is missing or has a broken
 // redirect. Such references become visibly marked, removable chips and are
 // reported separately so the caller can prevent them from being saved.
-export function editableBookAuthorChips(
+function editableBookAuthorChipsFromMap(
   book: AuthorshipBookView,
-  authors: readonly Author[],
+  authorMap: ReadonlyMap<string, Author>,
+  authors?: readonly Author[],
 ): EditableAuthorChips {
-  const authorMap = new Map(authors.map((author) => [author.id, author]));
   const addedIds = new Set<string>();
   if (book.author !== undefined || book.authors !== undefined) {
     if (!Array.isArray(book.authors) || book.authors.length === 0) {
+      const authorList = authors ?? [...authorMap.values()];
       const chips: AuthorChip[] = [];
       const unresolved: UnresolvedAuthorReference[] = [];
       for (const name of splitAuthors(book.author ?? '')) {
         const normalized = normalizeAuthorName(name);
-        const existing = matchingAuthor(normalized, authors);
+        const existing = matchingAuthor(normalized, authorList);
         if (existing === undefined) {
           chips.push(newPersonChip(normalized));
           continue;
@@ -214,6 +215,14 @@ export function editableBookAuthorChips(
   return { chips, unresolved };
 }
 
+export function editableBookAuthorChips(
+  book: AuthorshipBookView,
+  authors: readonly Author[],
+): EditableAuthorChips {
+  const authorMap = new Map(authors.map((author) => [author.id, author]));
+  return editableBookAuthorChipsFromMap(book, authorMap, authors);
+}
+
 // A row containing corrupt authorship must retain its Edit/Fix control so the
 // tolerant modal above is reachable. Other consumers keep using bookAuthors,
 // whose strict join continues to expose corruption immediately.
@@ -228,7 +237,7 @@ export function repairableBookAuthors(
     return splitAuthors(book.author ?? '').map((name) => ({ name }));
   }
   if (authorMap === null) return bookAuthors(book, null);
-  const result = editableBookAuthorChips(book, [...authorMap.values()]);
+  const result = editableBookAuthorChipsFromMap(book, authorMap);
   return result.chips.map((chip) => {
     if (chip.id === null) return { name: chip.name };
     if ('unresolved' in chip) {

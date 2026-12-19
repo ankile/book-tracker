@@ -25,9 +25,23 @@
   import { wordEstimatesFor } from '$lib/firebase/wordEstimates.svelte.ts';
   import PlanSummary from '$lib/components/plan/PlanSummary.svelte';
   import PlanQueue from '$lib/components/plan/PlanQueue.svelte';
-  import PlanBookModal, { type PlannedEntryFields } from '$lib/components/plan/PlanBookModal.svelte';
+  import type { PlannedEntryFields } from '$lib/components/plan/PlanBookModal.svelte';
   import StartReadingModal from '$lib/components/plan/StartReadingModal.svelte';
   import EstimateModal from '$lib/components/plan/EstimateModal.svelte';
+  import { addError } from '$lib/stores/errors.ts';
+
+  let planBookModalModule: Promise<typeof import('$lib/components/plan/PlanBookModal.svelte')> | undefined = $state();
+  $effect(() => {
+    if (addModal || editEntry !== null) {
+      planBookModalModule ??= import('$lib/components/plan/PlanBookModal.svelte').catch((error) => {
+        planBookModalModule = undefined;
+        addModal = false;
+        editEntry = null;
+        addError('Could not load the plan dialog. Please try again.');
+        throw error;
+      });
+    }
+  });
 
   // Refreshed auth objects for the same account must not restart the
   // page-owned listeners.
@@ -321,14 +335,18 @@
     {/if}
   </div>
 
-  <PlanBookModal
-    open={addModal || editEntry !== null}
-    userId={$user.uid}
-    entry={editEntry}
-    plannedEntries={(plan?.value ?? []).filter((entry): entry is PlannedEntry => entry.kind === 'planned')}
-    onsave={editEntry === null ? addPlanned : updatePlanned}
-    onclose={() => { addModal = false; editEntry = null; }}
-  />
+  {#if (addModal || editEntry !== null) && planBookModalModule}
+    {#await planBookModalModule then { default: PlanBookModal }}
+      <PlanBookModal
+        open={addModal || editEntry !== null}
+        userId={$user.uid}
+        entry={editEntry}
+        plannedEntries={(plan?.value ?? []).filter((entry): entry is PlannedEntry => entry.kind === 'planned')}
+        onsave={editEntry === null ? addPlanned : updatePlanned}
+        onclose={() => { addModal = false; editEntry = null; }}
+      />
+    {/await}
+  {/if}
   <StartReadingModal
     userId={$user.uid}
     entry={startEntry}

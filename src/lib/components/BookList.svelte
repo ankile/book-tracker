@@ -13,8 +13,7 @@
   import { plus, edit, play, stop } from "svelte-awesome/icons";
   import AddReadingModal from "$lib/components/AddReadingModal.svelte";
   import UpdateCurrentModal from "$lib/components/UpdateCurrentModal.svelte";
-  import NewBookModal from "$lib/components/NewBookModal.svelte";
-  import ReadingSessionsModal from "$lib/components/ReadingSessionsModal.svelte";
+  import { addError } from "../stores/errors.ts";
   import { Database } from "../firebase/db.ts";
   import { formatTime } from "../utils/format.ts";
   import { finishedDateOf } from "../utils/finished.ts";
@@ -37,7 +36,22 @@
   type ModalType = 'addReading' | 'updatePage' | 'editBook';
   let currentBook = $state<Book | null>(null);
   let modal = $state<ModalType | null>(null);
+  let newBookModalModule: Promise<typeof import("$lib/components/NewBookModal.svelte")> | undefined = $state();
+  let readingSessionsModalModule: Promise<typeof import("$lib/components/ReadingSessionsModal.svelte")> | undefined = $state();
+  const loadModal = <T>(current: Promise<T> | undefined, loader: () => Promise<T>, reset: () => void): Promise<T> =>
+    current ?? loader().catch((error) => {
+      reset();
+      addError('Could not load dialog. Please try again.');
+      throw error;
+    });
   const setModalBook = (book: Book, modalType: ModalType) => {
+    if (modalType === 'editBook') {
+      newBookModalModule = loadModal(
+        newBookModalModule,
+        () => import("$lib/components/NewBookModal.svelte"),
+        () => { newBookModalModule = undefined; closemodal(); },
+      );
+    }
     currentBook = book;
     modal = modalType;
   };
@@ -86,7 +100,14 @@
       ? null
       : books.find((candidate) => candidate.id === sessionsBookId) ?? null,
   );
-  const showSessions = (book: Book) => (sessionsBookId = book.id);
+  const showSessions = (book: Book) => {
+    readingSessionsModalModule = loadModal(
+      readingSessionsModalModule,
+      () => import("$lib/components/ReadingSessionsModal.svelte"),
+      () => { readingSessionsModalModule = undefined; closeSessions(); },
+    );
+    sessionsBookId = book.id;
+  };
   const closeSessions = () => (sessionsBookId = null);
 
   // Books reference authors by id; resolve them against the shared author
@@ -226,7 +247,8 @@
       try {
         markTimerPending();
         const onlineStop = navigator.onLine;
-        const {delivery} = await submitTimerOperation(pendingOperation(userId,intent,onlineStop && timer.remote !== null ? "accept" : "batch",timer,null,book.activeTimerClock));
+        const method = onlineStop && timer.remote !== null ? "accept" : "batch";
+        const {delivery} = await submitTimerOperation(pendingOperation(userId,intent,method,timer,null,book.activeTimerClock));
         // The form opens at once on this device's interval. A remote stop
         // replaces it with the confirmed interval, or closes the form if
         // the stop needs review.
@@ -244,7 +266,7 @@
         setModalBook(book,"addReading");
         if (!onlineStop || timer.connection.provider === "none") return;
         try {
-          const interval = await waitForTimerStop(userId,intent.operationId,stopWait.signal,delivery);
+          const interval = await waitForTimerStop(userId,intent.operationId,stopWait.signal,delivery,method === "accept");
           if (interval !== null && showing()) { prefillMinutes = minutes(interval); estimatedTime = false; }
         } catch (error) { if (showing()) closemodal(); throw error; }
       } catch (error) { alert(errorMessage(error)); } finally { busy = false; }
@@ -602,19 +624,23 @@
     book={currentBook}
     onupdateCurrentPage={updateCurrentPage}
     oncloseModal={closemodal} />
-{:else if currentBook && modal === 'editBook'}
-  <NewBookModal
-    open={true}
-    {userId}
-    book={currentBook}
-    onclose={closemodal} />
+{:else if currentBook && modal === 'editBook' && newBookModalModule}
+  {#await newBookModalModule then { default: NewBookModal }}
+    <NewBookModal
+      open={true}
+      {userId}
+      book={currentBook}
+      onclose={closemodal} />
+  {/await}
 {/if}
 
-{#if sessionsBook}
-  <ReadingSessionsModal
-    book={sessionsBook}
-    {userId}
-    onclose={closeSessions} />
+{#if sessionsBook && readingSessionsModalModule}
+  {#await readingSessionsModalModule then { default: ReadingSessionsModal }}
+    <ReadingSessionsModal
+      book={sessionsBook}
+      {userId}
+      onclose={closeSessions} />
+  {/await}
 {/if}
 
 {#snippet timerControl(book: Book, scale: number)}

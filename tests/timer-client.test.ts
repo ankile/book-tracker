@@ -52,7 +52,7 @@ const mocks = await import(fixture);
 const { state, reset, userStore, booksStore } = mocks;
 const { startTimerV2 } = await import('../src/lib/firebase/timerStart.ts');
 const { warmTimerCallables, forgetTimerContext, CONTEXT_FRESH_MS, WARMUP_WAIT_MS } = await import('../src/lib/firebase/timerWarmup.ts');
-const { reconcileTimerOutbox, pendingOperation, legacyAcknowledgeable, RECEIPT_TIMEOUT_MS, START_REPLAY_MS, REFUSAL_RECENT_MS } = await import('../src/lib/firebase/timeTracking.ts');
+const { reconcileTimerOutbox, pendingOperation, legacyAcknowledgeable, submitTimerOperation, waitForTimerStop, RECEIPT_TIMEOUT_MS, START_REPLAY_MS, REFUSAL_RECENT_MS } = await import('../src/lib/firebase/timeTracking.ts');
 const { clockProbe, rememberClockSample, knownClockOffset, forgetClockOffset, installId, serverNow, CLOCK_JUMP_MS } = await import('../src/lib/firebase/timerClock.ts');
 const { startTimerRecovery, recoveryNeeded } = await import('../src/lib/timer-recovery.ts');
 // This install's id for the whole suite: a timer a test starts here is
@@ -1093,4 +1093,71 @@ test('the stop form, the running display, the review and the recovered reading u
   assert.match(settings, /correctedStop\(\s*row\.intent,\s*clock\.clockOffset,\s*clock\.startClockOffset,\s*\)/);
   assert.match(settings, /correctedStop\(row\.intent, clockOffset, startClockOffset\)/);
   assert.match(settings, /recoverReading\(\s*row,\s*null,\s*deviceOffset\(row\.startClock, knownClockOffset\(\), installId\(\)\),\s*row\.startClock\?\.startClockOffset \?\? null,\s*\)/);
+});
+
+test('inline delivery on accept skips both server ack and receipt reads for starts and refusals', async () => {
+  state.handlers.set('context', () => contextAnswer(null));
+  state.handlers.set('acknowledge', () => ({ accepted: true }));
+  let attempt = 0;
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    attempt += 1;
+    return attempt === 1
+      ? {
+          accepted: true,
+          operationId: intent.operationId,
+          delivery: { status: 'terminal', response: runningChanged(entry('work', 'Deep work'))(intent.operationId) },
+        }
+      : {
+          accepted: true,
+          operationId: intent.operationId,
+          delivery: { status: 'synced', response: started(intent.operationId) },
+        };
+  });
+  const { prompts, done } = start(threeggle, [true]);
+  await done;
+  assert.deepEqual(prompts, ['Deep work']);
+  assert.equal(accepts().length, 2);
+  assert.equal(state.outbox.size, 0, 'outbox rows cleared from the callable confirmation');
+  assert.deepEqual(state.reads, [], 'no getDocFromServer reads for timerOperations or timeTrackingResults');
+});
+
+test('inline delivery on online stop resolves interval or surfaces review without Firestore listeners', async () => {
+  const stop = savedIntent('stop', Date.now() - 120_000);
+  const expectedInterval = {
+    start: '2026-12-19T10:00:00.000Z',
+    end: '2026-12-19T10:15:00.000Z',
+  };
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    return {
+      accepted: true,
+      operationId: intent.operationId,
+      delivery: { status: 'synced', interval: expectedInterval },
+    };
+  });
+  const { delivery } = await submitTimerOperation(pendingOperation('reader', stop, 'accept'));
+  const interval = await waitForTimerStop('reader', stop.operationId, new AbortController().signal, delivery, true);
+  assert.deepEqual(interval, expectedInterval);
+  assert.equal(state.outbox.size, 0);
+  assert.deepEqual(state.reads, []);
+
+  // Terminal inline delivery rejects with the review error without opening listeners.
+  const failedStop = savedIntent('stop', Date.now() - 120_000);
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    return {
+      accepted: true,
+      operationId: intent.operationId,
+      delivery: { status: 'terminal' },
+    };
+  });
+  const { delivery: failedDelivery } = await submitTimerOperation(pendingOperation('reader', failedStop, 'accept'));
+  await assert.rejects(
+    waitForTimerStop('reader', failedStop.operationId, new AbortController().signal, failedDelivery, true),
+    /remote stop needs review/,
+  );
 });

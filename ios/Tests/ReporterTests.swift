@@ -49,13 +49,17 @@ final class StubProtocol: URLProtocol {
 
 final class MemoryStore: SecretStore {
     var items: [String: String] = [:]
-    func read(_ account: String) -> String? { items[account] }
+    var reads = 0
+    func read(_ account: String) -> String? {
+        reads += 1
+        return items[account]
+    }
     func write(_ account: String, _ value: String) { items[account] = value }
     func delete(_ account: String) { items[account] = nil }
 }
 
 struct NoBackgroundTask: BackgroundTaskRunner {
-    func begin(_ name: String) -> () -> Void { {} }
+    func begin(_ name: String, onExpire: @escaping @MainActor () -> Void) -> () -> Void { {} }
 }
 
 @MainActor
@@ -298,5 +302,31 @@ final class ReporterTests: XCTestCase {
         XCTAssertEqual(StubProtocol.bodies.map { $0["unregister"] as? Bool }, [nil, true])
         XCTAssertEqual(reporter.queue, [])
         XCTAssertEqual(identity.retired, [])
+    }
+
+    func testDeviceIdentityCachesKeychainReadsInMemory() {
+        identity.register(uid: "u1", secret: "s1")
+        _ = identity.deviceId
+        _ = identity.retired
+        let readsAfterWarm = store.reads
+        for _ in 0..<5 {
+            XCTAssertEqual(identity.registration, Registration(uid: "u1", secret: "s1"))
+            _ = identity.deviceId
+            XCTAssertEqual(identity.retired, [])
+        }
+        XCTAssertEqual(store.reads, readsAfterWarm, "repeated accesses use the in-memory cache")
+    }
+
+    func testCoalescesSupersedingIdleTokenAndActivityUpdates() async {
+        identity.register(uid: "u1", secret: "s1")
+        StubProtocol.outcomes = [.offline, .offline, .offline, .offline]
+        await reporter.report(ReportChange(pushToStartToken: "aa")).value
+        await reporter.report(ReportChange(pushToStartToken: "bb")).value
+        await reporter.report(ReportChange(activities: [ReportedActivity(timerId: "t1", updateToken: nil)])).value
+        await reporter.report(ReportChange(activities: [ReportedActivity(timerId: "t1", updateToken: "0a")])).value
+        XCTAssertEqual(reporter.queue, [
+            QueuedReport(uid: "u1", change: ReportChange(pushToStartToken: "bb")),
+            QueuedReport(uid: "u1", change: ReportChange(activities: [ReportedActivity(timerId: "t1", updateToken: "0a")])),
+        ])
     }
 }

@@ -14,23 +14,30 @@ struct StopRequest: Codable, Equatable {
 final class StopInbox {
     static let shared = StopInbox(defaults: .standard)
 
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
+
     private let defaults: UserDefaults
     private let key = "pendingStop"
+    private var storedPending: StopRequest?
 
     /// Set by the web shell: delivers the request to a page that is already loaded.
     var onStop: ((StopRequest) -> Void)?
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
+        self.storedPending = defaults.data(forKey: key).map {
+            try! Self.decoder.decode(StopRequest.self, from: $0)
+        }
     }
 
     private(set) var pending: StopRequest? {
-        get {
-            defaults.data(forKey: key).map { try! JSONDecoder().decode(StopRequest.self, from: $0) }
-        }
+        get { storedPending }
         set {
+            guard newValue != storedPending else { return }
+            storedPending = newValue
             if let newValue {
-                defaults.set(try! JSONEncoder().encode(newValue), forKey: key)
+                defaults.set(try! Self.encoder.encode(newValue), forKey: key)
             } else {
                 defaults.removeObject(forKey: key)
             }

@@ -9,8 +9,10 @@ export function formatTime(minutes: number): string {
   ).padStart(2, "0")}`;
 }
 
+const MONTH_YEAR_FORMAT = new Intl.DateTimeFormat("en-US", { month: "short", year: "numeric" });
+
 export function formatMonthYear(date: Date): string {
-  return date.toLocaleDateString("en-US", { month: "short", year: "numeric" });
+  return MONTH_YEAR_FORMAT.format(date);
 }
 
 // "Aug 2018 – Aug 2026 · 8.0 yrs" for the stat-card subtexts. Sub-year

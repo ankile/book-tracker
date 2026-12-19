@@ -391,6 +391,12 @@ export async function acceptTimerIntent(
   });
 }
 
+export type InlineDelivery = {
+  status: QueueV2["status"];
+  response?: TimeTrackingWriteResponse;
+  interval?: TimerInterval;
+};
+
 // The accept callable's path: accept, then deliver the claimed row inline.
 // The credential read only names the submitted revision; acceptance verifies
 // that revision is the active connection before the token is used.
@@ -402,7 +408,7 @@ export async function acceptAndDeliver(
   intent: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
   clock: RequestClock,
-): Promise<void> {
+): Promise<InlineDelivery | null> {
   const timing = phaseTimer("timetracking.accept_timing");
   const [claimed, token] = await Promise.all([
     timing.span(
@@ -412,14 +418,17 @@ export async function acceptAndDeliver(
     timing.span("credential", timerCredential(uid, intent.connection)),
   ]);
   timing.mark("accept");
-  if (intent.connection.provider !== "none")
-    await processTimerQueue(
-      uid,
-      intent.operationId,
-      claimed === null ? undefined : { ...claimed, token },
-    );
+  const delivery =
+    intent.connection.provider !== "none"
+      ? await processTimerQueue(
+          uid,
+          intent.operationId,
+          claimed === null ? undefined : { ...claimed, token },
+        )
+      : null;
   timing.mark("deliver");
   timing.log({ operationId: intent.operationId, action: intent.action });
+  return delivery;
 }
 
 type Outcome = {
@@ -828,7 +837,7 @@ export async function processTimerQueue(
   uid: string,
   operationId: string,
   inline?: ClaimedRow & { token: string | null },
-): Promise<void> {
+): Promise<InlineDelivery | null> {
   const p = paths(uid),
     ref = p.queues.doc(operationId),
     timing = phaseTimer("timetracking.queue_timing");
@@ -867,7 +876,7 @@ export async function processTimerQueue(
   timing.mark("claim");
   if (delivery === null) {
     timing.log({ operationId, status: "skipped" });
-    return;
+    return null;
   }
   const { item, clock } = delivery;
   const token = inline
@@ -913,7 +922,7 @@ export async function processTimerQueue(
       timing.mark("persist");
       if (!allowed) {
         timing.log({ operationId, status: "lease_lost" });
-        return;
+        return null;
       }
       try {
         outcome = await send(token, item, prepared, inline !== undefined);
@@ -1037,6 +1046,12 @@ export async function processTimerQueue(
     );
     await logIssue({ ...timerFailureIssue(failed), uid });
   }
+  if (!recorded) return null;
+  return {
+    status: outcome.status,
+    ...(outcome.response ? { response: outcome.response } : {}),
+    ...(outcome.interval ? { interval: outcome.interval } : {}),
+  };
 }
 
 export function projectedQueueFailure(item: QueueV2): {

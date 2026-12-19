@@ -237,11 +237,12 @@ exports.accept = callable.https.onCall(async (data: unknown, context) => {
       version: text(running.version, 256),
     };
   }
-  await acceptAndDeliver(uid, intent, expectedRunning, clock);
+  const delivery = await acceptAndDeliver(uid, intent, expectedRunning, clock);
   return {
     accepted: true,
     operationId: intent.operationId,
     ...clockReply(receivedAt),
+    ...(delivery === null ? {} : { delivery }),
   };
 });
 exports.retry = callable.https.onCall(async (data: unknown, context) => {

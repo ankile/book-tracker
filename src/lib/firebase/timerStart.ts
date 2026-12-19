@@ -5,6 +5,7 @@ import {
   newTimerIntent,
   pendingOperation,
   refusedStart,
+  refusedStartFromResponse,
   startsInFlight,
   submitTimerOperation,
 } from "./timeTracking.ts";
@@ -74,11 +75,15 @@ export async function startTimerV2(input: {
     startsInFlight.add(intent.operationId);
     let handled = false;
     try {
-      // A pending or rejected delivery has no receipt to read yet. A refusal
-      // that lands later, and a receipt that cannot be read now, are surfaced
-      // by the recovery pass.
-      if ((await delivery) !== "accepted") return;
-      const refused = await refusedStart(uid, intent.operationId);
+      // A pending or rejected delivery has no receipt to read yet. When the
+      // accept callable returned the inline delivery outcome, use it without
+      // a second server read; otherwise fall back to reading the receipt doc.
+      const delivered = await delivery;
+      if (delivered.state !== "accepted") return;
+      const refused =
+        delivered.outcome !== undefined
+          ? refusedStartFromResponse(delivered.outcome.response)
+          : await refusedStart(uid, intent.operationId);
       if (refused === null || refused === "unknown") return;
       // Nothing started remotely and the receipt says so, so there is no
       // remote outcome to check: settle the refused row instead of leaving it

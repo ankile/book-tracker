@@ -316,12 +316,18 @@ test('install refuses a shell that references chunks outside its own precache', 
 });
 
 test('install revalidates the shell and static files but reuses HTTP-cached hashed chunks', async () => {
-  const worker = await startWorker('revalidate', releaseA);
+  const worker = await startWorker('revalidate', {
+    ...releaseA,
+    files: ['/manifest.json', '/robots.txt', '/.DS_Store', '/social/profile-card.jpg'],
+  });
   await worker.install();
   const modes = Object.fromEntries(worker.fetches.map((request) => [new URL(request.url).pathname, request.cache ?? 'default']));
   assert.equal(modes['/'], 'no-cache');
   assert.equal(modes['/manifest.json'], 'no-cache');
   assert.equal(modes['/_app/immutable/chunks/a.js'], 'default');
+  assert.equal(modes['/robots.txt'], undefined);
+  assert.equal(modes['/.DS_Store'], undefined);
+  assert.equal(modes['/social/profile-card.jpg'], undefined);
 });
 
 test('activation keeps only its own release; a waiting worker takes over only when the page asks', async () => {

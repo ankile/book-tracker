@@ -15,6 +15,9 @@ final class LiveActivityController {
     private var order: [String] = []
     private var ending = Set<String>()
     private var pushToStartToken: String?
+    /// Last reported updateToken per observed activity id (`nil` hex stored as `.some(nil)`).
+    private var lastReportedToken: [String: String?] = [:]
+    private var tokenTasks: [String: Task<Void, Never>] = [:]
 
     /// `report` receives every change the backend should hear about.
     init(system: any ReadingActivitySystem, report: @escaping (ReportChange) -> Void) {
@@ -144,17 +147,19 @@ final class LiveActivityController {
     }
 
     private func observe(_ activity: ReadingActivity) {
-        guard !order.contains(activity.id) else { return }
+        guard activity.activityState.isShowing, !order.contains(activity.id) else { return }
         order.append(activity.id)
         let timerId = activity.attributes.timerId
         reportShown(activity, token: activity.pushToken)
-        Task {
+        tokenTasks[activity.id] = Task {
             for await token in activity.pushTokenUpdates {
                 reportShown(activity, token: token)
             }
         }
         Task {
             for await state in activity.activityStateUpdates where !state.isShowing {
+                tokenTasks.removeValue(forKey: activity.id)?.cancel()
+                lastReportedToken.removeValue(forKey: activity.id)
                 ending.remove(activity.id)
                 order.removeAll { $0 == activity.id }
                 if !live().contains(where: { $0.attributes.timerId == timerId }) {
@@ -167,8 +172,11 @@ final class LiveActivityController {
 
     private func reportShown(_ activity: ReadingActivity, token: Data?) {
         guard isKept(activity) else { return }
+        let hex = token?.hex
+        if let previous = lastReportedToken[activity.id], previous == hex { return }
+        lastReportedToken[activity.id] = hex
         report(ReportChange(activities: [
-            ReportedActivity(timerId: activity.attributes.timerId, updateToken: token?.hex),
+            ReportedActivity(timerId: activity.attributes.timerId, updateToken: hex),
         ]))
     }
 }

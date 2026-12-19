@@ -57,15 +57,20 @@
   });
   let authorMap = $derived(authorList === undefined ? null : new Map(authorList.map((a) => [a.id, a])));
 
+  let searchIndex = $derived(new Map(allBooks.map((book) => {
+    const authors = repairableBookAuthors(book, authorMap);
+    const authorText = authors ? joinAuthors(authors.map((a) => a.name)).toLowerCase() : '';
+    return [book.id, { title: (book.title || '').toLowerCase(), authorText }];
+  })));
+
   // Filter books by search term (title or author)
   let searchedBooks = $derived.by(() => {
     if (!searchTerm.trim()) return allBooks;
     const term = searchTerm.toLowerCase();
-    return allBooks.filter(book => {
-      const title = (book.title || '').toLowerCase();
-      const authors = repairableBookAuthors(book, authorMap);
-      const authorText = authors ? joinAuthors(authors.map((a) => a.name)).toLowerCase() : '';
-      return title.includes(term) || authorText.includes(term);
+    return allBooks.filter((book) => {
+      const entry = searchIndex.get(book.id);
+      if (entry === undefined) return false;
+      return entry.title.includes(term) || entry.authorText.includes(term);
     });
   });
 

@@ -19,3 +19,11 @@ export function nativeShell(): ShellHandler | null {
 export function post(shell: ShellHandler, message: ShellMessage): Promise<unknown> {
   return shell.postMessage({ v: 1, ...message });
 }
+
+// Sent once per page load so the pre-Auth launch preflight and the signed-in
+// bridge share the same `hello` round-trip.
+let helloReply: Promise<unknown> | undefined;
+export function sendHelloOnce(shell: ShellHandler): Promise<unknown> {
+  helloReply ??= post(shell, { type: 'hello' });
+  return helloReply;
+}

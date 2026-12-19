@@ -14,8 +14,6 @@
   import StatCard from '$lib/components/StatCard.svelte';
   import StatGrid from '$lib/components/StatGrid.svelte';
   import { Database, type BookSharingSettings, type ListenerState } from '$lib/firebase/db.ts';
-  import AppleButton from '$lib/components/AppleButton.svelte';
-  import TimeTrackingSettings from '$lib/components/TimeTrackingSettings.svelte';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
   import { selectableAuthors } from '$lib/utils/authors.ts';
@@ -63,6 +61,15 @@
     // the local Firestore mirror is dropped), so no goto here.
     await signOut();
   }
+
+  let settingsOpen = $state(typeof window !== "undefined" && window.location.hash === "#time-tracking");
+  let appleButtonModule: Promise<typeof import('$lib/components/AppleButton.svelte')> | undefined = $state();
+  let timeTrackingModule: Promise<typeof import('$lib/components/TimeTrackingSettings.svelte')> | undefined = $state();
+  $effect(() => {
+    if (!settingsOpen) return;
+    appleButtonModule ??= import('$lib/components/AppleButton.svelte');
+    timeTrackingModule ??= import('$lib/components/TimeTrackingSettings.svelte');
+  });
 
   // Refreshed auth objects for the same account must not restart page-owned
   // queries, especially the full reading history.
@@ -1248,14 +1255,17 @@
       {/if}
     </div>
 
-    <details class="settings" open={typeof window !== "undefined" && window.location.hash === "#time-tracking"}>
+    <details class="settings" bind:open={settingsOpen}>
       <summary>Settings</summary>
+      {#if settingsOpen}
       <div class="settings-body">
         {#if $user}
           {#if $user.providerData.some((provider) => provider.providerId === 'apple.com')}
             <p role="status">Apple connected</p>
-          {:else}
-            <AppleButton linkTo={$user.uid} />
+          {:else if appleButtonModule}
+            {#await appleButtonModule then { default: AppleButton }}
+              <AppleButton linkTo={$user.uid} />
+            {/await}
           {/if}
         {/if}
         <div class="toggl-card share-card">
@@ -1448,8 +1458,13 @@
           {#if sharingError}<p class="error" role="alert">{sharingError}</p>{/if}
         </div>
 
-        {#if userDoc && userId}<TimeTrackingSettings uid={userId} {userDoc} />{/if}
+        {#if userDoc && userId && timeTrackingModule}
+          {#await timeTrackingModule then { default: TimeTrackingSettings }}
+            <TimeTrackingSettings uid={userId} {userDoc} />
+          {/await}
+        {/if}
       </div>
+      {/if}
     </details>
 
     <StatGrid>

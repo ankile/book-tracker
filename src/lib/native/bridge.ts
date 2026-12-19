@@ -10,7 +10,7 @@ import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
 import { confirmedSnapshot, decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
 import type { HelloReply, ShellMessage, ShownTimer } from './protocol.ts';
-import { post } from './shell.ts';
+import { post, sendHelloOnce } from './shell.ts';
 import type { ShellHandler } from './shell.ts';
 import { claimShows, requestStop } from './stopRequests.ts';
 
@@ -25,7 +25,7 @@ function send(shell: ShellHandler, message: ShellMessage): void {
 // Once per page load. Its pending stop is filed once, whoever signs in.
 let hello: Promise<HelloReply> | undefined;
 function helloOnce(shell: ShellHandler): Promise<HelloReply> {
-  hello ??= post(shell, { type: 'hello' }).then((reply) => {
+  hello ??= sendHelloOnce(shell).then((reply) => {
     const decoded = decodeHelloReply(reply);
     if (decoded.pendingStop !== null) requestStop(decoded.pendingStop);
     return decoded;

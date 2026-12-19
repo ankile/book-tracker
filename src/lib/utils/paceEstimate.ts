@@ -55,10 +55,17 @@ function timed(book: PaceBook): boolean {
   return book.pagesRead > 0 && book.timeRead > 0;
 }
 
-// Editions whose Word Counter estimates these paces can use: the books being
-// paced, and every timed book that could lend a pace in words.
+// Editions whose Word Counter estimates these paces can use: untimed targets
+// that can borrow a word-based pace, and every timed book that could lend one.
+// When no untimed target has a linked edition and page count, the words tier
+// is never consulted and no edition needs to be read.
 export function paceEditionIds(targets: readonly PaceBook[], library: readonly PaceBook[]): string[] {
-  const ids = [...targets, ...library.filter(timed)].map((book) => book.editionId);
+  const untimedMeasured = targets.filter(
+    (book) => !timed(book) && book.editionId !== undefined && book.editionId !== null
+      && book.pageCount !== undefined && book.pageCount !== null,
+  );
+  if (untimedMeasured.length === 0) return [];
+  const ids = [...untimedMeasured, ...library.filter(timed)].map((book) => book.editionId);
   return [...new Set(ids.flatMap((id) => (id === undefined || id === null ? [] : [id])))].sort();
 }
 

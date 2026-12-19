@@ -34,7 +34,6 @@ import { derived, type Readable, type Unsubscriber } from 'svelte/store';
 import { FirebaseError } from 'firebase/app';
 import { app } from './index.ts';
 import { auth } from './auth.ts';
-import { reportIssue } from './functions.ts';
 import { issueReportPayload, type IssueInput } from '../utils/issueReport.ts';
 import { addError } from '../stores/errors.ts';
 import { cachedReadable } from '../stores/cached-readable.ts';
@@ -97,7 +96,6 @@ import {
   decodeUser,
   type UserDocument,
 } from './decoders.ts';
-import { ensureCatalogAuthors } from './functions.ts';
 import { snapshotDecoder, wholeSnapshotDecoder } from './snapshotDecode.ts';
 import { ListenerStates, type ListenerState } from './listenerState.ts';
 export type { ListenerState } from './listenerState.ts';
@@ -293,7 +291,11 @@ function cachedStore<T>(
 export function logIssue(input: IssueInput): void {
   const payload = issueReportPayload(auth.currentUser !== null, input);
   if (payload === null) return;
-  reportIssue(payload).catch((error) => console.error('logIssue failed', error));
+  void import('./functions.ts')
+    .then(({ reportIssue }) => {
+      void reportIssue(payload).catch((error) => console.error('logIssue failed', error));
+    })
+    .catch((error) => console.error('logIssue load failed', error));
 }
 
 // Decoder failures are schema violations, not missing records. Keep them
@@ -492,6 +494,7 @@ class Database {
     }
     const newChips = chips.filter((chip) => chip.id === null);
     if (newChips.length === 0) return chips;
+    const { ensureCatalogAuthors } = await import('./functions.ts');
     const response = await ensureCatalogAuthors({
       authors: newChips.map((chip) => ({
         canonicalName: chip.kind === 'person' ? joinPersonName(chip) : chip.name.trim().replace(/\s+/g, ' '),
@@ -686,7 +689,10 @@ class Database {
     }
     const serverReads = wordEstimateServerReads;
     const now = Date.now();
-    const reads = editionIds.map((editionId) => {
+    const WORD_ESTIMATE_CONCURRENCY = 10;
+    const results = new Array<EditionWordEstimate | null>(editionIds.length);
+    let nextIndex = 0;
+    const readOne = (editionId: string): Promise<EditionWordEstimate | null> => {
       let read = wordEstimateReads.get(editionId);
       if (read === undefined) {
         const ref = doc(db, 'editions', editionId);
@@ -706,8 +712,15 @@ class Database {
         wordEstimateReads.set(editionId, read);
       }
       return read;
+    };
+    const workers = Array.from({ length: Math.min(WORD_ESTIMATE_CONCURRENCY, editionIds.length) }, async () => {
+      while (nextIndex < editionIds.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await readOne(editionIds[index]!);
+      }
     });
-    const results = await Promise.all(reads);
+    await Promise.all(workers);
     const stamps = serverReads.takeChanges(Date.now());
     if (stamps !== null) localStorage.setItem(WORD_ESTIMATE_SERVER_READS_KEY, stamps);
     const estimates = new Map<string, EditionWordEstimate>();
