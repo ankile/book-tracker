@@ -1266,7 +1266,7 @@ test("the kill switch refuses a Threeggle start unless it is on, writing nothing
 
 test("acceptAndDeliver propagates coldStart identically to accept_timing and queue_timing", async (t) => {
   useThreeggle(t);
-  for (const coldStart of [true, false]) {
+  for (const coldStart of [false, true]) {
     const start: TimerIntent = {...intent("start"), connection: threeggleConnection};
     installStore(t, {
       ...baseDocs(),

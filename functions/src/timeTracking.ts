@@ -268,6 +268,7 @@ exports.retry = callable.https.onCall(async (data: unknown, context) => {
   return { accepted: true };
 });
 exports.replace = callable.https.onCall(async (data: unknown, context) => {
+  const coldStart = takeColdStart();
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (d.reviewed !== true)
@@ -282,7 +283,7 @@ exports.replace = callable.https.onCall(async (data: unknown, context) => {
     intent,
     d.correctedProjectId === undefined ? undefined : text(d.correctedProjectId),
   );
-  await processTimerQueue(uid, intent.operationId);
+  await processTimerQueue(uid, intent.operationId, undefined, coldStart);
   return { accepted: true };
 });
 exports.clear = callable.https.onCall(async (data: unknown, context) => {

@@ -4,8 +4,8 @@ import {
   inspectResult,
   newTimerIntent,
   pendingOperation,
-  refusedStart,
-  refusedStartFromResponse,
+  readStartReceipt,
+  startReceiptFromResponse,
   startsInFlight,
   submitTimerOperation,
 } from "./timeTracking.ts";
@@ -86,28 +86,34 @@ export async function startTimerV2(input: {
         return;
       }
       const { outcome } = delivered;
-      const refused =
-        outcome !== undefined
-          ? refusedStartFromResponse(outcome.response)
-          : await refusedStart(uid, intent.operationId);
+      let receipt;
+      if (outcome !== undefined) {
+        const parsed = startReceiptFromResponse(outcome.response);
+        receipt =
+          parsed.kind === "started" && outcome.status !== "synced"
+            ? { kind: "unknown" as const }
+            : parsed;
+      } else {
+        receipt = await readStartReceipt(uid, intent.operationId);
+      }
       recordPerf("timer-start", performance.now() - started, {
         inline: outcome !== undefined,
-        outcome: refused === null ? "started" : refused === "unknown" ? "unknown" : "refused",
+        outcome: receipt.kind === "missing" ? "unknown" : receipt.kind,
       });
-      if (refused === null || refused === "unknown") return;
+      if (receipt.kind !== "refused") return;
       // Nothing started remotely and the receipt says so, so there is no
       // remote outcome to check: settle the refused row instead of leaving it
       // in the recovery list.
       await timerAcknowledge({ operationId: intent.operationId, remoteChecked: true });
       handled = true;
-      if (refused.current === null) {
+      if (receipt.current === null) {
         if (expected === null)
           throw new Error("Threeggle refused a start that matched its idle state.");
         expected = null;
         continue;
       }
-      if (!input.confirmSwitch(refused.current.description)) return;
-      expected = { key: refused.current.key, version: refused.current.version };
+      if (!input.confirmSwitch(receipt.current.description)) return;
+      expected = { key: receipt.current.key, version: receipt.current.version };
     } finally {
       if (!handled) startsInFlight.delete(intent.operationId);
     }

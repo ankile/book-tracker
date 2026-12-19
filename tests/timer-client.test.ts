@@ -1249,4 +1249,35 @@ test('inline delivery is ignored when operationId is unconfirmed, and slow onlin
     ),
   );
   assert.deepEqual(latestEvent()?.detail, { source: 'inline', outcome: 'rejected' });
+
+  // Verify timer-start only records 'started' on confirmed success.
+  t.mock.timers.reset();
+  state.handlers.set('context', (data: unknown) => (data as { warmup?: true }).warmup ? { warm: true } : contextAnswer(null));
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    return { accepted: true, operationId: intent.operationId, delivery: { status: 'paused' } };
+  });
+  await start(threeggle, []).done;
+  assert.deepEqual(latestEvent()?.detail, { inline: true, outcome: 'unknown' });
+
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    return { accepted: true, operationId: intent.operationId };
+  });
+  await start(threeggle, []).done;
+  assert.deepEqual(latestEvent()?.detail, { inline: false, outcome: 'unknown' });
+
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    return {
+      accepted: true,
+      operationId: intent.operationId,
+      delivery: { status: 'synced', response: started(intent.operationId) },
+    };
+  });
+  await start(threeggle, []).done;
+  assert.deepEqual(latestEvent()?.detail, { inline: true, outcome: 'started' });
 });
