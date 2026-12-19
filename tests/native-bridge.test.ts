@@ -313,7 +313,7 @@ async function loadBridge(shell: { postMessage(message: unknown): Promise<unknow
   mocks.resetBridgeMockState();
   const shellMod = await import(`../src/lib/native/shell.ts${tag}`);
   const bridgeMod = await import(`../src/lib/native/bridge.ts${tag}`);
-  return { mocks, shellMod, bridgeMod, bridgeWindow };
+  return { mocks, shellMod, bridgeMod, bridgeWindow, bridgeDocument };
 }
 
 const flushMicrotasks = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -448,4 +448,68 @@ test("signedOut clears buffered stops and suppresses pre-sign-out pendingStop wi
 
   assert.equal(helloCount, 1, "hello is still sent only once per page load");
   assert.deepEqual(mocks.bridgeMockState.stopRequests, [], "no pre-sign-out pendingStop or buffered event leaked");
+});
+
+test("bridge retries registration on the next identical snapshot after a concurrent startup registration fails", async (t) => {
+  const deviceId = randomUUID();
+  let registeredUid: string | null = null;
+  let rejectFirstRegister!: (error: Error) => void;
+  const firstRegisterPending = new Promise<{ data: { secret: string } }>((_resolve, reject) => {
+    rejectFirstRegister = reject;
+  });
+  let registerCalls = 0;
+  const shell = {
+    postMessage: async (message: unknown) => {
+      const msg = message as { type?: string; uid?: string };
+      if (msg.type === "hello") {
+        return { deviceId, registeredUid, environment: "production", pendingStop: null };
+      }
+      if (msg.type === "register") {
+        registeredUid = msg.uid ?? null;
+        return {};
+      }
+      if (msg.type === "timer") {
+        return { registeredUid };
+      }
+      return {};
+    },
+  };
+  const { mocks, bridgeMod } = await loadBridge(shell);
+  mocks.bridgeMockState.registerHandler = (id: string) => {
+    registerCalls += 1;
+    if (registerCalls === 1) return firstRegisterPending;
+    return Promise.resolve({ data: { secret: `secret-${id}` } });
+  };
+  const stop = bridgeMod.startBridge(shell, "reader-1");
+  t.after(() => stop());
+  await flushMicrotasks();
+  assert.equal(registerCalls, 1, "hello started initial registration");
+
+  const fireIdleClaim = () => {
+    const claimListener = mocks.bridgeMockState.listeners.find((l) => l.path === "users/reader-1/timerLifecycle/current");
+    assert.ok(claimListener);
+    claimListener.onNext({
+      exists: () => false,
+      id: "current",
+      ref: { path: claimListener.path },
+      metadata: { fromCache: false, hasPendingWrites: false },
+      data: () => undefined,
+    });
+  };
+
+  // Timer publishes while initial registration is still in flight; reply says unregistered.
+  fireIdleClaim();
+  await flushMicrotasks();
+  assert.equal(registerCalls, 1, "in-flight registration skips concurrent duplicate");
+
+  // Initial registration now fails/times out.
+  rejectFirstRegister(new Error("deadline-exceeded"));
+  await flushMicrotasks();
+  assert.equal(registeredUid, null);
+
+  // Next identical snapshot must NOT be suppressed by deduplication; it must retry registration.
+  fireIdleClaim();
+  await flushMicrotasks();
+  assert.equal(registerCalls, 2, "identical snapshot retried failed registration");
+  assert.equal(registeredUid, "reader-1", "device recovered registration");
 });

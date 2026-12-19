@@ -51,3 +51,41 @@ test('cachedReadable shares one source listener between subscribers', () => {
   unsubscribeSecond();
   assert.equal(stops, 1);
 });
+
+test('cachedReadable with graceMs keeps a healthy listener warm across quick remounts and stops after expiry', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let starts = 0;
+  let stops = 0;
+  let healthy = true;
+  const store = cachedReadable<string[]>([], () => {
+    starts += 1;
+    return () => {
+      stops += 1;
+    };
+  }, { graceMs: 1000, shouldKeepWarm: () => healthy });
+
+  const unsub1 = store.subscribe(() => {});
+  assert.equal(starts, 1);
+  unsub1();
+  assert.equal(stops, 0, 'held warm during grace window');
+
+  // Re-subscribing inside grace window reuses the live listener.
+  t.mock.timers.tick(500);
+  const unsub2 = store.subscribe(() => {});
+  assert.equal(starts, 1);
+  assert.equal(stops, 0);
+  unsub2();
+
+  // After full grace window expires, the listener stops cleanly.
+  t.mock.timers.tick(999);
+  assert.equal(stops, 0);
+  t.mock.timers.tick(1);
+  assert.equal(stops, 1);
+
+  // When unhealthy, unsubscribing tears down immediately without holding warm.
+  const unsub3 = store.subscribe(() => {});
+  assert.equal(starts, 2);
+  healthy = false;
+  unsub3();
+  assert.equal(stops, 2, 'failed listener stops immediately on unsubscribe');
+});

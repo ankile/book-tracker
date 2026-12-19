@@ -997,15 +997,26 @@ export async function setWordEstimate(
   return {stored: true, measuredAt: measuredAt.toDate().toISOString()};
 }
 
+const dayPartFormatters = new Map<string, Intl.DateTimeFormat>();
+function dayPartFormatter(timeZone: string): Intl.DateTimeFormat {
+  const key = timeZone.toLowerCase();
+  let formatter = dayPartFormatters.get(key);
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hourCycle: "h23",
+    });
+    dayPartFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
 function dayParts(at: Timestamp, timeZone: string): {key: string; epochDay: number} {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(at.toDate());
+  const parts = dayPartFormatter(timeZone).formatToParts(at.toDate());
   const value = (type: Intl.DateTimeFormatPartTypes): number => {
     const part = parts.find((candidate) => candidate.type === type)?.value;
     if (part === undefined) throw new Error(`Missing ${type} for ${timeZone}.`);
@@ -1341,29 +1352,57 @@ async function workReaders(resolved: ResolvedWork, cursor: string | null): Promi
   // Consent is re-checked live (the projection is a candidate index, never
   // the authority); identity is the public profile the account owns, if
   // any, and otherwise anonymous.
-  const consentPairs = await Promise.all(
-    [...owners].map(async (uid) => {
-      const [user, setting, owner] = await Promise.all([
-        db.collection("users").doc(uid).get(),
-        db.doc(`users/${uid}/settings/bookSharing`).get(),
-        db.collection("profileOwners").doc(uid).get(),
-      ]);
+  const ownerIds = [...owners];
+  const consent: Array<{
+    uid: string;
+    readerKey: string;
+    username: string | null;
+    displayName: string | null;
+    timeZone: string;
+  }> = [];
+  if (ownerIds.length > 0) {
+    const ownerSnapshots = await db.getAll(
+      ...ownerIds.flatMap((uid) => [
+        db.collection("users").doc(uid),
+        db.doc(`users/${uid}/settings/bookSharing`),
+        db.collection("profileOwners").doc(uid),
+      ]),
+    );
+    const consentedOwners: Array<{uid: string; timeZone: string; username: string | null}> = [];
+    const profileUsernames = new Set<string>();
+    for (let index = 0; index < ownerIds.length; index += 1) {
+      const uid = ownerIds[index];
+      const user = ownerSnapshots[index * 3];
+      const setting = ownerSnapshots[index * 3 + 1];
+      const owner = ownerSnapshots[index * 3 + 2];
       const consented = sharingConsent(user, setting);
-      if (consented === null) return null;
-      const username = owner.get("username");
-      const identity = typeof username === "string" ?
-        readerIdentity(await db.collection("profiles").doc(username).get(), uid, username) :
-        null;
-      return {
+      if (consented === null) continue;
+      const rawUsername = owner.get("username");
+      const username = typeof rawUsername === "string" ? rawUsername : null;
+      if (username !== null) profileUsernames.add(username);
+      consentedOwners.push({uid, timeZone: consented.timeZone, username});
+    }
+    const usernames = [...profileUsernames];
+    const profileSnapshots = usernames.length === 0
+      ? []
+      : await db.getAll(...usernames.map((username) => db.collection("profiles").doc(username)));
+    const profilesByUsername = new Map(
+      usernames.map((username, index) => [username, profileSnapshots[index]] as const),
+    );
+    for (const {uid, timeZone, username} of consentedOwners) {
+      const profileSnap = username === null ? undefined : profilesByUsername.get(username);
+      const identity = username !== null && profileSnap !== undefined
+        ? readerIdentity(profileSnap, uid, username)
+        : null;
+      consent.push({
         uid,
         readerKey: identity?.username ?? `reader-${sharedWorkOwnerId(resolved.id, uid).slice(0, 16)}`,
         username: identity?.username ?? null,
         displayName: identity?.displayName ?? null,
-        timeZone: consented.timeZone,
-      };
-    }),
-  );
-  const consent = consentPairs.filter((entry) => entry !== null);
+        timeZone,
+      });
+    }
+  }
   // Word Counter estimates on this work's editions, aliases included: a
   // book in a frozen account may still stand on one.
   const wordEstimates = new Map(editionSnapshot.docs.flatMap((snapshot) => {
@@ -1397,12 +1436,15 @@ async function workReaders(resolved: ResolvedWork, cursor: string | null): Promi
     });
   }));
   const books = bookGroups.flat();
-  const summarized = await summarizeReaderBooks(
-    books,
-    resolved.id,
-    incomplete,
-    omittedAttempts,
-  );
+  const [summarized, work] = await Promise.all([
+    summarizeReaderBooks(
+      books,
+      resolved.id,
+      incomplete,
+      omittedAttempts,
+    ),
+    workSummary(resolved),
+  ]);
   // Merged aliases are not editions a reader can stand on.
   const editions = editionSnapshot.docs
     .map((snapshot) => ({id: snapshot.id, edition: storedEdition(snapshot)}))
@@ -1410,7 +1452,7 @@ async function workReaders(resolved: ResolvedWork, cursor: string | null): Promi
     .map(({id, edition}) => editionSummary(id, edition, resolved.id));
   return {
     response: {
-      work: await workSummary(resolved),
+      work,
       editions,
       attempts: summarized.attempts,
       incomplete: summarized.incomplete,

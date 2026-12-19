@@ -30,13 +30,13 @@ import {
   type QueryDocumentSnapshot,
   type QuerySnapshot,
 } from 'firebase/firestore';
-import { derived, type Readable, type Unsubscriber } from 'svelte/store';
+import { derived, get, type Readable, type Unsubscriber } from 'svelte/store';
 import { FirebaseError } from 'firebase/app';
 import { app } from './index.ts';
 import { auth } from './auth.ts';
 import { issueReportPayload, type IssueInput } from '../utils/issueReport.ts';
 import { addError } from '../stores/errors.ts';
-import { cachedReadable } from '../stores/cached-readable.ts';
+import { cachedReadable, type CachedReadableOptions } from '../stores/cached-readable.ts';
 import { finishedAtPatch, isFinished } from '../utils/finished.ts';
 import { isReadingActivity, readOrderMillis } from '../utils/lastRead.ts';
 import { chunkPlanWrites } from '../utils/readingPlan.ts';
@@ -97,7 +97,7 @@ import {
   type UserDocument,
 } from './decoders.ts';
 import { snapshotDecoder, wholeSnapshotDecoder } from './snapshotDecode.ts';
-import { ListenerStates, type ListenerState } from './listenerState.ts';
+import { LISTENER_FAILED, ListenerStates, type ListenerState } from './listenerState.ts';
 export type { ListenerState } from './listenerState.ts';
 import { recentReadingQuery } from './recentReadingQuery.ts';
 import {
@@ -236,12 +236,17 @@ const zoneLedger = readingZoneLedger((uid, { since, timeZone }) => {
   void Database.recordReadingZone({ userId: uid, since, timeZone }).then(undefined, () => {});
 });
 const CATALOG_AUTHORS_KEY = 'catalog';
+const HISTORY_LISTENER_GRACE_MS = 30_000;
+const MAX_BOOK_UPDATE_STORES = 10;
+const storedDecoder = <T>(decode: (id: string, data: DocumentData, path: string) => T) =>
+  snapshotDecoder((docSnap: QueryDocumentSnapshot<DocumentData>) =>
+    decodeStored(() => decode(docSnap.id, docSnap.data(), docSnap.ref.path)),
+  );
+
 const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Author[] | undefined>(
   undefined,
   (set) => {
-    const decode = snapshotDecoder((authorDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
-      () => decodeCatalogAuthor(authorDoc.id, authorDoc.data(), authorDoc.ref.path),
-    ));
+    const decode = storedDecoder(decodeCatalogAuthor);
     // Metadata changes are delivered so /me can tell when the catalog is
     // server-confirmed; such a snapshot updates only the state.
     const stop = diagnosticSnapshot('authors', query(collection(db, 'catalogAuthors')), (snapshot) => {
@@ -256,6 +261,10 @@ const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Autho
     };
   },
 );
+const catalogAuthorMapStore: Readable<ReadonlyMap<string, Author> | null> = derived(
+  catalogAuthorsStore,
+  (authors) => (authors === undefined ? null : new Map(authors.map((a) => [a.id, a]))),
+);
 
 type StoreStart<T> = (set: (value: T) => void) => Unsubscriber;
 
@@ -264,12 +273,13 @@ function cachedStore<T>(
   key: string,
   initialValue: T,
   start: StoreStart<T>,
+  options?: CachedReadableOptions,
 ): Readable<T> {
-  if (!cache.has(key)) {
-    cache.set(key, cachedReadable(initialValue, start));
+  let store = cache.get(key);
+  if (store === undefined) {
+    store = cachedReadable(initialValue, start, options);
+    cache.set(key, store);
   }
-  const store = cache.get(key);
-  if (!store) throw new Error(`cachedStore failed to initialize ${key}`);
   return store;
 }
 
@@ -535,17 +545,17 @@ class Database {
   // Returns a Svelte store that listens to book updates
   static getBooks(userId: string, finished: boolean): Readable<Book[]> {
     const key = `${userId}:${finished}`;
-    if (!booksStores.has(key)) {
-      booksStores.set(key, derived(this.getAllBooks(userId), (books) => (
+    let store = booksStores.get(key);
+    if (store === undefined) {
+      store = derived(this.getAllBooks(userId), (books) => (
         // Newest reading activity first (utils/lastRead.ts); never
         // updatedAt, which moves on every metadata edit.
         (books ?? [])
           .filter((book) => book.finished === finished)
           .toSorted((a, b) => readOrderMillis(b) - readOrderMillis(a))
-      )));
+      ));
+      booksStores.set(key, store);
     }
-    const store = booksStores.get(key);
-    if (!store) throw new Error(`books store ${key} was not initialized`);
     return store;
   }
 
@@ -565,9 +575,7 @@ class Database {
   static getAllBooks(userId: string): Readable<Book[] | undefined> {
     return cachedStore(allBooksStores, userId, undefined, (set) => {
       const q = query(collection(db, 'users', userId, 'books'));
-      const decode = snapshotDecoder((bookDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
-        () => decodeBook(bookDoc.id, bookDoc.data(), bookDoc.ref.path),
-      ));
+      const decode = storedDecoder(decodeBook);
 
       const stop = diagnosticSnapshot('books', q, (snapshot) => {
         const books = allBooksStates.recordDecode(userId, snapshot.metadata, () => decode(snapshot));
@@ -595,6 +603,10 @@ class Database {
   // "not yet loaded" from an empty collection.
   static getAuthors(): Readable<Author[] | undefined> {
     return catalogAuthorsStore;
+  }
+
+  static getAuthorMap(): Readable<ReadonlyMap<string, Author> | null> {
+    return catalogAuthorMapStore;
   }
 
   static getAuthorsState(): Readable<ListenerState> {
@@ -1086,30 +1098,24 @@ class Database {
   }
 
   static getBookUpdates(userId: string, bookId: string): Readable<BookUpdate[]> {
-    return cachedStore(bookUpdatesStores, `${userId}:${bookId}`, [], (set) => {
-      const q = query(
-        collection(db, 'users', userId, 'books', bookId, 'updates')
-      );
-
-      return diagnosticSnapshot('book-updates', q, (snapshot) => {
-        const updates = snapshot.docs.map((updateDoc) =>
-          decodeStored(
-            () => decodeBookUpdate(
-              updateDoc.id,
-              updateDoc.data(),
-              updateDoc.ref.path,
-            ),
-          )
-        );
-        // Sort by createdAt descending on the client side
-        updates.sort((a, b) => {
-          const aTime = a.createdAt?.toMillis?.() || 0;
-          const bTime = b.createdAt?.toMillis?.() || 0;
-          return bTime - aTime || b.id.localeCompare(a.id);
-        });
-        set(updates);
+    const key = `${userId}:${bookId}`;
+    const store = cachedStore(bookUpdatesStores, key, [], (set) => {
+      const decode = storedDecoder(decodeBookUpdate);
+      return diagnosticSnapshot('book-updates', query(collection(db, 'users', userId, 'books', bookId, 'updates')), (snapshot) => {
+        const decoded = decode(snapshot);
+        if (decoded === null) return;
+        set([...decoded].sort((a, b) =>
+          (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0) || b.id.localeCompare(a.id),
+        ));
       }, listenError('load reading sessions'));
     });
+    bookUpdatesStores.delete(key);
+    bookUpdatesStores.set(key, store);
+    if (bookUpdatesStores.size > MAX_BOOK_UPDATE_STORES) {
+      const oldest = bookUpdatesStores.keys().next().value;
+      if (oldest !== undefined) bookUpdatesStores.delete(oldest);
+    }
+    return store;
   }
 
   // Get all update docs across all books for a user using collectionGroup:
@@ -1128,9 +1134,7 @@ class Database {
         where('type', 'in', ['reading', 'update'])
       );
 
-      const decode = snapshotDecoder((sessionDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
-        () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
-      ));
+      const decode = storedDecoder(decodeBookUpdate);
 
       // Metadata changes are delivered too: a pending session's server
       // acknowledgement changes no document, but the state reports it. Such
@@ -1143,6 +1147,9 @@ class Database {
         stop();
         historyStates.stop(userId);
       };
+    }, {
+      graceMs: HISTORY_LISTENER_GRACE_MS,
+      shouldKeepWarm: () => get(historyStates.read(userId)) !== LISTENER_FAILED,
     });
   }
 
@@ -1158,11 +1165,15 @@ class Database {
   // ignores. The query is recentReadingQuery's.
   static getRecentReadingSessions(userId: string, since: Date): Readable<BookUpdate[] | undefined> {
     const key = `${userId}:${since.getTime()}`;
+    if (!recentReadingStores.has(key)) {
+      const prefix = `${userId}:`;
+      for (const existingKey of recentReadingStores.keys()) {
+        if (existingKey.startsWith(prefix)) recentReadingStores.delete(existingKey);
+      }
+    }
     return cachedStore(recentReadingStores, key, undefined, (set) => {
       const q = recentReadingQuery(collectionGroup(db, 'updates'), doc(db, 'users', userId), since);
-      const decode = snapshotDecoder((sessionDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
-        () => decodeBookUpdate(sessionDoc.id, sessionDoc.data(), sessionDoc.ref.path),
-      ));
+      const decode = storedDecoder(decodeBookUpdate);
       const stop = diagnosticSnapshot('recent-history', q, (snapshot) => {
         const sessions = recentReadingStates.recordDecode(key, snapshot.metadata, () => decode(snapshot));
         if (sessions !== null) set(sessions);
@@ -1184,18 +1195,17 @@ class Database {
   // nothing computed is stored.
 
   static getReadingPlan(userId: string): Readable<PlanSnapshot<PlanEntry[]> | undefined> {
-    return cachedStore(readingPlanStores, userId, undefined, (set) => (
-      diagnosticSnapshot('plan', query(collection(db, 'users', userId, 'readingPlanEntries')), (snapshot) => {
-        const entries = snapshot.docs.map((entryDoc) => decodeStored(
-          () => decodePlanEntry(entryDoc.id, entryDoc.data(), entryDoc.ref.path),
-        ));
-        set({
-          value: entries,
-          fromCache: snapshot.metadata.fromCache,
-          hasPendingWrites: snapshot.metadata.hasPendingWrites,
-        });
-      }, listenError('load your reading plan'), { includeMetadataChanges: true })
-    ));
+    return cachedStore(readingPlanStores, userId, undefined, (set) => {
+      const decode = storedDecoder(decodePlanEntry);
+      let last: PlanSnapshot<PlanEntry[]> | undefined;
+      return diagnosticSnapshot('plan', query(collection(db, 'users', userId, 'readingPlanEntries')), (snapshot) => {
+        const decoded = decode(snapshot);
+        const { fromCache, hasPendingWrites } = snapshot.metadata;
+        if (decoded === null && last?.fromCache === fromCache && last.hasPendingWrites === hasPendingWrites) return;
+        last = { value: decoded ?? last?.value ?? [], fromCache, hasPendingWrites };
+        set(last);
+      }, listenError('load your reading plan'), { includeMetadataChanges: true });
+    });
   }
 
   static getReadingPlanSettings(userId: string): Readable<ReadingPlanSettings | null | undefined> {

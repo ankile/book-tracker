@@ -19,6 +19,7 @@ export const bridgeMockState = {
   clearedStops: 0,
   claimViews: [] as (string | null | undefined)[],
   registrations: [] as string[],
+  registerHandler: undefined as ((deviceId: string) => Promise<{ data: { secret: string } }>) | undefined,
   listeners: [] as SnapshotListener[],
 };
 
@@ -28,6 +29,7 @@ export function resetBridgeMockState(): void {
   bridgeMockState.clearedStops = 0;
   bridgeMockState.claimViews.length = 0;
   bridgeMockState.registrations.length = 0;
+  bridgeMockState.registerHandler = undefined;
   bridgeMockState.listeners.length = 0;
 }
 
@@ -57,6 +59,9 @@ export async function registerLiveActivityDevice(
   data: { deviceId: string },
 ): Promise<{ data: { secret: string } }> {
   bridgeMockState.registrations.push(data.deviceId);
+  if (bridgeMockState.registerHandler !== undefined) {
+    return bridgeMockState.registerHandler(data.deviceId);
+  }
   return { data: { secret: `secret-${data.deviceId}` } };
 }
 

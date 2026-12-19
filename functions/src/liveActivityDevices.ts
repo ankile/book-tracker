@@ -126,7 +126,8 @@ export async function applyReport(report: LiveActivityReport, deps: LiveActivity
   // An activity is kept unless the claim says its timer is over. One the
   // claim has not seen yet is kept too: the phone shows its own start
   // before that write lands, and ending it here would kill a running timer.
-  const claim = await currentClaim(report.uid);
+  // Skip the claim read when no activities are reported (token registration or ended-only).
+  const claim = report.activities.length === 0 ? undefined : await currentClaim(report.uid);
   const late = report.activities.filter((activity) => timerEnded(claim, activity.timerId));
   const kept = report.activities.filter((activity) => !late.includes(activity));
   const fields: Record<string, unknown> = {
@@ -176,14 +177,19 @@ async function dropPushToStartToken(ref: DocumentReference, token: string): Prom
 }
 
 async function startTimer(uid: string, timerId: string, deps: LiveActivityDeps): Promise<void> {
+  // Web-only accounts have no registered iOS devices; skip the 6 s wait.
+  const anyDevice = await devicesRef(uid).limit(1).get();
+  if (anyDevice.empty) return;
   await deps.wait(START_PUSH_DELAY_MS);
   const claimSnapshot = await claimRef(uid).get();
   if (shownTimerId(claimSnapshot.data()) !== timerId) return;
   const claim = decodeClaimV2(claimSnapshot.data());
   if (claim.state !== "active") throw new Error("A shown timer must be an active claim.");
-  const book = decodeBookForActivity(
-    (await db.doc(`users/${uid}/books/${claim.bookId}`).get()).data(),
-  );
+  const [bookSnapshot, devices] = await Promise.all([
+    db.doc(`users/${uid}/books/${claim.bookId}`).get(),
+    devicesRef(uid).get(),
+  ]);
+  const book = decodeBookForActivity(bookSnapshot.data());
   const attributes = {
     timerId,
     bookId: claim.bookId,
@@ -192,7 +198,6 @@ async function startTimer(uid: string, timerId: string, deps: LiveActivityDeps):
     pageCount: book.pageCount,
     startedAtMs: Date.parse(claim.timer.start),
   };
-  const devices = await devicesRef(uid).get();
   await Promise.all(devices.docs.map(async (snapshot: DocumentSnapshot) => {
     const device = decodeDeviceRecord(snapshot.data());
     const token = device.pushToStartToken;

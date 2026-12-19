@@ -71,21 +71,48 @@ import { addError } from "../stores/errors.ts";
 export function isTimerV2(timer: unknown): timer is TimerV2 {
   return wireRecord(timer) && timer.version === 2;
 }
+let cachedControls: TimerControls | undefined;
+const controlsWatchers = new Set<{
+  next: (controls: TimerControls) => void;
+  failed: (error: Error) => void;
+}>();
+let stopControls: Unsubscribe | undefined;
+
 export function watchTimerControls(
   next: (controls: TimerControls) => void,
   failed: (error: Error) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    doc(db, "configuration", "timeTracking"),
-    { includeMetadataChanges: true },
-    (snap) => {
-      // An empty cache is not a server decision that Threeggle is off.
-      // Wait for confirmation, or use a real configuration cached earlier.
-      if (!snap.exists() && snap.metadata.fromCache) return;
-      next(decodeTimerControls(snap.data()));
-    },
-    failed,
-  );
+  const watcher = { next, failed };
+  controlsWatchers.add(watcher);
+  if (cachedControls !== undefined) next(cachedControls);
+  if (stopControls === undefined) {
+    const stop = onSnapshot(
+      doc(db, "configuration", "timeTracking"),
+      { includeMetadataChanges: true },
+      (snap) => {
+        // An empty cache is not a server decision that Threeggle is off.
+        // Wait for confirmation, or use a real configuration cached earlier.
+        if (!snap.exists() && snap.metadata.fromCache) return;
+        const decoded = decodeTimerControls(snap.data());
+        if (cachedControls?.threeggleEnabled === decoded.threeggleEnabled) return;
+        cachedControls = decoded;
+        for (const entry of [...controlsWatchers]) entry.next(decoded);
+      },
+      (error) => {
+        stopControls = undefined;
+        for (const entry of [...controlsWatchers]) entry.failed(error);
+      },
+    );
+    if (controlsWatchers.size === 0) stop();
+    else stopControls = stop;
+  }
+  return () => {
+    controlsWatchers.delete(watcher);
+    if (controlsWatchers.size === 0) {
+      stopControls?.();
+      stopControls = undefined;
+    }
+  };
 }
 export function inspectResult(value: unknown): {
   context: TimeTrackingContext;

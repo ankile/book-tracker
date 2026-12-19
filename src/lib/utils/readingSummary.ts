@@ -1,5 +1,5 @@
 import type { Book } from '../interfaces/book.ts';
-import { paceFor, type PaceBook, type WordEstimates } from './paceEstimate.ts';
+import { indexedPace, paceIndex, type PaceBook, type PaceIndex, type WordEstimates } from './paceEstimate.ts';
 
 type SummaryBook = Pick<Book, 'currentPage' | 'pageCount' | 'pagesRead' | 'timeRead'> & PaceBook;
 
@@ -13,6 +13,7 @@ export function readingSummary(
   estimates?: WordEstimates,
 ) {
   let pages = 0, progress = 0, minutesRead = 0, minutesLeft = 0, unknownBooks = 0, borrowedBooks = 0;
+  let index: PaceIndex | undefined;
   for (const book of books) {
     const read = Math.min(book.pageCount, Math.max(0, book.currentPage));
     pages += book.pageCount;
@@ -20,7 +21,8 @@ export function readingSummary(
     minutesRead += book.timeRead;
     const remaining = book.pageCount - read;
     if (remaining > 0) {
-      const pace = paceFor(book, library, estimates);
+      index ??= paceIndex(library, estimates);
+      const pace = indexedPace(book, index);
       if (pace === null) unknownBooks++;
       else {
         minutesLeft += remaining * pace.minutesPerPage;

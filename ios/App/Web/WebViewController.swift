@@ -22,10 +22,17 @@ final class WebViewController: UIViewController {
     private var webView: WKWebView!
     /// Held here: WKWebView keeps its UI delegate weakly.
     private var pageUI: PageUIDelegate!
+    private let appleSignIn = AppleSignIn()
     private let retryView = RetryView()
     /// The current page has said `hello`, so it listens for stop events.
     private var pageListening = false
     private var hasLoadedPage = false
+    private var needsReloadAfterTermination = false
+    private var recentTerminationDates: [Date] = []
+    private var lifecycleObservers: [NSObjectProtocol] = []
+
+    private static let terminationWindowSeconds: TimeInterval = 15
+    private static let maxTerminationsPerWindow = 3
 
     init(mode: Mode) {
         self.mode = mode
@@ -33,6 +40,17 @@ final class WebViewController: UIViewController {
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    deinit {
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let webView {
+            let controller = webView.configuration.userContentController
+            controller.removeScriptMessageHandler(forName: "bookTracker", contentWorld: .page)
+            controller.removeScriptMessageHandler(forName: "bookTrackerApple", contentWorld: .page)
+        }
+    }
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -53,7 +71,7 @@ final class WebViewController: UIViewController {
         configuration.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "bookTracker")
 
         configuration.userContentController.addScriptMessageHandler(
-            AppleSignIn(), contentWorld: .page, name: "bookTrackerApple")
+            appleSignIn, contentWorld: .page, name: "bookTrackerApple")
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         pageUI = PageUIDelegate(host: self) { [weak self] request in
@@ -68,7 +86,8 @@ final class WebViewController: UIViewController {
         webView.allowsBackForwardNavigationGestures = true
         // The site sets viewport-fit=cover and pads itself with env(safe-area-inset-*).
         webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.isOpaque = false
+        // Keep the web view opaque so CoreAnimation avoids full-screen alpha
+        // blending every frame; underPageBackgroundColor still colors overscroll.
         webView.backgroundColor = .theme
         webView.scrollView.backgroundColor = .theme
         webView.underPageBackgroundColor = .theme
@@ -99,6 +118,18 @@ final class WebViewController: UIViewController {
         services.inbox.onStop = { [weak self] request in
             self?.deliverStop(request)
         }
+        lifecycleObservers = [
+            UIApplication.willEnterForegroundNotification,
+            UIApplication.didBecomeActiveNotification,
+        ].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.needsReloadAfterTermination else { return }
+                    self.needsReloadAfterTermination = false
+                    self.reloadAfterTermination()
+                }
+            }
+        }
     }
 
     override func viewDidLoad() {
@@ -106,8 +137,12 @@ final class WebViewController: UIViewController {
         load()
     }
 
-    private func load() {
+    private func load(resetTerminationHistory: Bool = true) {
         retryView.isHidden = true
+        needsReloadAfterTermination = false
+        if resetTerminationHistory {
+            recentTerminationDates.removeAll()
+        }
         switch mode {
         case .site:
             webView.load(URLRequest(url: AppOrigin.url))
@@ -208,7 +243,31 @@ extension WebViewController: WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         pageListening = false
-        webView.reload()
+        hasLoadedPage = false
+        appleSignIn.cancel()
+        if UIApplication.shared.applicationState == .background {
+            needsReloadAfterTermination = true
+            return
+        }
+        reloadAfterTermination()
+    }
+
+    private func reloadAfterTermination() {
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-Self.terminationWindowSeconds)
+        recentTerminationDates.removeAll { $0 < cutoff }
+        recentTerminationDates.append(now)
+        if recentTerminationDates.count > Self.maxTerminationsPerWindow {
+            log.error("web content process terminated repeatedly; waiting for user retry")
+            retryView.isHidden = false
+            return
+        }
+        // WebKit clears `webView.url` after the termination callback returns,
+        // so use `reload()` directly to restore the current back-forward item,
+        // falling back to a fresh load only when WebKit has nothing to reload.
+        if webView.reload() == nil {
+            load(resetTerminationHistory: false)
+        }
     }
 }
 

@@ -26,6 +26,9 @@ enum JavaScriptDialog {
         return alert
     }
 
+    private static let maxTransitionRetries = 100
+    private static let transitionRetryDelay: TimeInterval = 0.05
+
     /// Shows the dialog over whatever `base` is presenting. Before the page's
     /// view is in a window (it stays in one while the app is in the
     /// background) nothing can be shown: the dialog is answered false at
@@ -36,6 +39,23 @@ enum JavaScriptDialog {
         message: String,
         cancellable: Bool,
         over base: UIViewController,
+        answer: @escaping (Bool) -> Void
+    ) {
+        var answered = false
+        let answerOnce: (Bool) -> Void = { value in
+            guard !answered else { return }
+            answered = true
+            answer(value)
+        }
+        present(message: message, cancellable: cancellable, over: base, retriesRemaining: maxTransitionRetries, answer: answerOnce)
+    }
+
+    @MainActor
+    private static func present(
+        message: String,
+        cancellable: Bool,
+        over base: UIViewController,
+        retriesRemaining: Int,
         answer: @escaping (Bool) -> Void
     ) {
         guard base.viewIfLoaded?.window != nil else {
@@ -51,9 +71,24 @@ enum JavaScriptDialog {
         // controller being dismissed, out of sight, and the dialog would
         // never be answered. Try again once that transition is over.
         if let transition = top.transitionCoordinator {
-            let retry = { present(message: message, cancellable: cancellable, over: base, answer: answer) }
+            guard retriesRemaining > 0 else {
+                answer(false)
+                return
+            }
+            var retried = false
+            let retry = {
+                guard !retried else { return }
+                retried = true
+                present(
+                    message: message,
+                    cancellable: cancellable,
+                    over: base,
+                    retriesRemaining: retriesRemaining - 1,
+                    answer: answer
+                )
+            }
             if !transition.animate(alongsideTransition: nil, completion: { _ in retry() }) {
-                DispatchQueue.main.async { retry() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + transitionRetryDelay) { retry() }
             }
             return
         }

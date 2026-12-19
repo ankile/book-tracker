@@ -1,7 +1,8 @@
 import {Buffer} from "node:buffer";
 import {readFileSync} from "node:fs";
 import {join} from "node:path";
-import {gzipSync} from "node:zlib";
+import {promisify} from "node:util";
+import {gzip as gzipCallback} from "node:zlib";
 import {clearTimeout, setTimeout} from "node:timers";
 import {logger} from "firebase-functions";
 import {onRequest} from "firebase-functions/v2/https";
@@ -212,9 +213,11 @@ export function acceptsGzip(acceptEncoding: string | undefined): boolean {
   return wildcard !== null && wildcard > 0;
 }
 
-function withGzip(response: PublicWebResponse): PublicWebResponse {
+const gzipAsync = promisify(gzipCallback);
+
+async function withGzip(response: PublicWebResponse): Promise<PublicWebResponse> {
   if (Buffer.byteLength(response.body) < GZIP_MIN_BYTES) return response;
-  return {...response, gzipped: gzipSync(response.body)};
+  return {...response, gzipped: await gzipAsync(response.body)};
 }
 
 export interface EncodedResponse {

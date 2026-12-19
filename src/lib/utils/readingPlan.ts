@@ -8,7 +8,7 @@
 // stats.ts), minutes per page comes from paceFor's lifetime evidence or a
 // manual override. Full precision throughout; callers round for display.
 import type { BookUpdateView } from '../interfaces/reading.ts';
-import { paceFor, type Pace, type PaceBook, type PaceSource, type WordEstimates } from './paceEstimate.ts';
+import { indexedPace, paceIndex, type Pace, type PaceBook, type PaceIndex, type PaceSource, type WordEstimates } from './paceEstimate.ts';
 import { dayKeyOf, shiftedDay } from './stats.ts';
 
 export const PLAN_WINDOW_DAYS = 14;
@@ -117,13 +117,12 @@ export interface PlanEffort {
   remainingMinutes: number | null;
 }
 
-export function entryEffort(
+export function entryEffortFromIndex(
   book: EffortBook,
-  library: readonly PaceBook[],
-  estimates: WordEstimates,
+  index: PaceIndex,
 ): PlanEffort {
   const remainingPages = book.pageCount === null ? null : Math.max(0, book.pageCount - book.currentPage);
-  const automaticPace = paceFor(book, library, estimates);
+  const automaticPace = indexedPace(book, index);
   const manual = book.manualMinutesPerPage !== null && book.manualMinutesPerPage > 0;
   const minutesPerPage = manual ? book.manualMinutesPerPage : automaticPace?.minutesPerPage ?? null;
   const source: EffortSource | null = manual ? 'manual' : automaticPace?.source ?? null;
@@ -136,6 +135,14 @@ export function entryEffort(
       ? null
       : remainingPages * minutesPerPage,
   };
+}
+
+export function entryEffort(
+  book: EffortBook,
+  library: readonly PaceBook[],
+  estimates: WordEstimates,
+): PlanEffort {
+  return entryEffortFromIndex(book, paceIndex(library, estimates));
 }
 
 // ---------------------------------------------------------------------------

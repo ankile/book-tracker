@@ -8,8 +8,8 @@ import type { Book } from '../interfaces/book.ts';
 import type { PlanEntry, PlannedEntry } from '../interfaces/readingPlan.ts';
 import { bookAuthors, formatAuthors } from './authors.ts';
 import { formatReadingTime } from './format.ts';
-import { bookWordsPerPage, paceEditionIds, type PaceBook, type WordEstimates } from './paceEstimate.ts';
-import { entryEffort, orderQueue, type PlanEffort, type QueueRow } from './readingPlan.ts';
+import { bookWordsPerPage, paceEditionIds, paceIndex, type PaceBook, type PaceIndex, type WordEstimates } from './paceEstimate.ts';
+import { entryEffortFromIndex, orderQueue, type PlanEffort, type QueueRow } from './readingPlan.ts';
 
 export interface PlanRowView {
   id: string;
@@ -150,6 +150,7 @@ export function updateEffortMap(
 ): { map: Map<string, EffortCacheEntry>; computed: number } {
   const libraryKey = librarySignature(library, estimates);
   const map = new Map<string, EffortCacheEntry>();
+  let index: PaceIndex | undefined;
   let computed = 0;
   for (const row of rows) {
     const signature = effortSignature(row, libraryKey, estimates);
@@ -159,14 +160,15 @@ export function updateEffortMap(
       continue;
     }
     computed += 1;
+    index ??= paceIndex(library, estimates);
     map.set(row.id, {
       signature,
-      effort: entryEffort({
+      effort: entryEffortFromIndex({
         ...paceBookFor(row),
         pageCount: row.pageCount,
         currentPage: row.currentPage,
         manualMinutesPerPage: row.manualMinutesPerPage,
-      }, library, estimates),
+      }, index),
     });
   }
   return { map, computed };

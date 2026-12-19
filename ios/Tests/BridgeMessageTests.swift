@@ -53,6 +53,21 @@ final class BridgeMessageTests: XCTestCase {
             "timer": ["timerId": "t1", "bookId": "b1", "title": "Dune",
                       "currentPage": 1.5, "pageCount": 2, "startedAtMs": 3] as [String: Any],
         ]), "fractional page")
+        XCTAssertThrowsError(try BridgeMessage.decode(["v": true, "type": "hello"]), "boolean version")
+        XCTAssertThrowsError(try BridgeMessage.decode([
+            "v": 1, "type": "timer", "uid": "u1",
+            "timer": ["timerId": "t1", "bookId": "b1", "title": "Dune",
+                      "currentPage": true, "pageCount": 2, "startedAtMs": 3] as [String: Any],
+        ]), "boolean page")
+        XCTAssertThrowsError(try BridgeMessage.decode([
+            "v": 1, "type": "timer", "uid": "u1",
+            "timer": "not-an-object",
+        ]), "non-object timer")
+        XCTAssertThrowsError(try BridgeMessage.decode([
+            "v": 1, "type": "timer", "uid": "u1",
+            "timer": ["timerId": "t1", "bookId": "b1", "title": "Dune",
+                      "currentPage": 1, "pageCount": 2, "startedAtMs": NSNumber(value: UInt64.max)] as [String: Any],
+        ]), "uint64 overflow")
     }
 
     func testOnlyTheAppOriginMayUseTheBridge() {
