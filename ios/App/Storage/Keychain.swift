@@ -47,12 +47,21 @@ struct Keychain: SecretStore {
     }
 
     func write(_ account: String, _ value: String) {
-        delete(account)
+        let data = Data(value.utf8)
+        let updateStatus = SecItemUpdate(
+            query(account) as CFDictionary,
+            [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ] as CFDictionary
+        )
+        if updateStatus == errSecSuccess { return }
+        precondition(updateStatus == errSecItemNotFound, "Keychain update \(account) failed: \(updateStatus)")
         var q = query(account)
-        q[kSecValueData as String] = Data(value.utf8)
+        q[kSecValueData as String] = data
         q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(q as CFDictionary, nil)
-        precondition(status == errSecSuccess, "Keychain write \(account) failed: \(status)")
+        let addStatus = SecItemAdd(q as CFDictionary, nil)
+        precondition(addStatus == errSecSuccess, "Keychain write \(account) failed: \(addStatus)")
     }
 
     func delete(_ account: String) {
@@ -68,9 +77,17 @@ struct Registration: Codable, Equatable {
 }
 
 /// The device id, and the secret the signed-in page minted for this device.
+/// Values are cached in memory after first read because only the main app
+/// process touches this Keychain; every write keeps the cache and store in sync.
 @MainActor
 final class DeviceIdentity {
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
+
     private let store: SecretStore
+    private var cachedDeviceId: String?
+    private var cachedRegistration: Registration??
+    private var cachedRetired: [Registration]?
 
     init(store: SecretStore) {
         self.store = store
@@ -78,25 +95,39 @@ final class DeviceIdentity {
 
     /// A UUID generated once and kept in the Keychain.
     var deviceId: String {
-        if let id = store.read("deviceId") { return id }
+        if let cachedDeviceId { return cachedDeviceId }
+        if let id = store.read("deviceId") {
+            cachedDeviceId = id
+            return id
+        }
         let id = UUID().uuidString.lowercased()
         store.write("deviceId", id)
+        cachedDeviceId = id
         return id
     }
 
     var registration: Registration? {
-        guard let uid = store.read("registeredUid") else { return nil }
-        return Registration(uid: uid, secret: store.read("secret")!)
+        if let cachedRegistration { return cachedRegistration }
+        let loaded: Registration?
+        if let uid = store.read("registeredUid") {
+            loaded = Registration(uid: uid, secret: store.read("secret")!)
+        } else {
+            loaded = nil
+        }
+        cachedRegistration = .some(loaded)
+        return loaded
     }
 
     func register(uid: String, secret: String) {
         store.write("secret", secret)
         store.write("registeredUid", uid)
+        cachedRegistration = .some(Registration(uid: uid, secret: secret))
     }
 
     func dropRegistration() {
         store.delete("registeredUid")
         store.delete("secret")
+        cachedRegistration = .some(nil)
     }
 
     /// Sign-outs the backend has not been told about, oldest first, each with
@@ -104,13 +135,19 @@ final class DeviceIdentity {
     /// survives the app being terminated before it is delivered.
     private(set) var retired: [Registration] {
         get {
-            store.read("retired").map { try! JSONDecoder().decode([Registration].self, from: Data($0.utf8)) } ?? []
+            if let cachedRetired { return cachedRetired }
+            let loaded = store.read("retired").map {
+                try! Self.decoder.decode([Registration].self, from: Data($0.utf8))
+            } ?? []
+            cachedRetired = loaded
+            return loaded
         }
         set {
+            cachedRetired = newValue
             if newValue.isEmpty {
                 store.delete("retired")
             } else {
-                store.write("retired", String(decoding: try! JSONEncoder().encode(newValue), as: UTF8.self))
+                store.write("retired", String(decoding: try! Self.encoder.encode(newValue), as: UTF8.self))
             }
         }
     }

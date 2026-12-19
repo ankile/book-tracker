@@ -1,7 +1,7 @@
 <script lang="ts">
   import { user } from '$lib/firebase/auth.ts';
   import { Database } from '$lib/firebase/db.ts';
-  import NewBookModal from '$lib/components/NewBookModal.svelte';
+  import { addError } from '$lib/stores/errors.ts';
   import { repairableBookAuthors, formatAuthors } from '$lib/utils/authors.ts';
   import { groupByStatus } from '$lib/utils/metadataHealth.ts';
   import type { Author } from '$lib/interfaces/author.ts';
@@ -37,6 +37,17 @@
   // exactly what fixing one of these books needs, so nothing is duplicated
   // here. The live snapshot drops the row as soon as the write applies.
   let editBook = $state<Book | null>(null);
+  let newBookModalModule: Promise<typeof import('$lib/components/NewBookModal.svelte') | null> | undefined = $state();
+  function openEditBook(book: Book) {
+    newBookModalModule ??= import('$lib/components/NewBookModal.svelte').catch((error: unknown) => {
+      console.error('Could not load NewBookModal', error);
+      newBookModalModule = undefined;
+      editBook = null;
+      addError('Could not load the edit dialog. Please try again.');
+      return null;
+    });
+    editBook = book;
+  }
 
   function authorNames(book: Book): string {
     const resolved = repairableBookAuthors(book, authorMap);
@@ -201,7 +212,7 @@
                 <td class="author-cell">{authorNames(book)}</td>
                 <td class:empty={!book.isbn} class="isbn-cell">{book.isbn || 'none'}</td>
                 <td class="actions-cell">
-                  <button type="button" class="row-action" onclick={() => (editBook = book)}>Fix</button>
+                  <button type="button" class="row-action" onclick={() => openEditBook(book)}>Fix</button>
                 </td>
               </tr>
             {/each}
@@ -212,10 +223,14 @@
   {/if}
 </div>
 
-{#if editBook !== null && $user}
-  <NewBookModal
-    open={true}
-    userId={$user.uid}
-    book={editBook}
-    onclose={() => (editBook = null)} />
+{#if editBook !== null && $user && newBookModalModule}
+  {#await newBookModalModule then mod}
+    {#if mod}
+      <mod.default
+        open={true}
+        userId={$user.uid}
+        book={editBook}
+        onclose={() => (editBook = null)} />
+    {/if}
+  {/await}
 {/if}

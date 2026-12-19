@@ -114,6 +114,15 @@ test('pace editions are the paced books\' and every timed book\'s', () => {
   ), ['target-edition', 'timed-edition']);
 });
 
+test('pace editions short-circuit to empty when no untimed target can use word estimates', () => {
+  const donors = [measured('timed', 'timed-edition', 300, 10, 10)];
+  // Every target already has its own pace: no edition reads needed.
+  assert.deepEqual(paceEditionIds([measured('reading', 'reading-edition', 300, 20, 30)], donors), []);
+  // Untimed target without an editionId or without a pageCount cannot use word estimates.
+  assert.deepEqual(paceEditionIds([book('unlinked', [], true, 0, 0)], donors), []);
+  assert.deepEqual(paceEditionIds([{ ...book('no-pages', [], true, 0, 0), editionId: 'ed-1', pageCount: null }], donors), []);
+});
+
 // The pace rules as first written: every untimed book filters the whole
 // library again. The per-snapshot index must give the same answer for every
 // book, including a row whose library copy (another snapshot of the same

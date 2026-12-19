@@ -4,6 +4,7 @@
   // effort map keyed by row that rank changes never invalidate, and the
   // cumulative schedule for the order on screen, which is all a drag
   // recomputes. This route owns the recent-reading and plan listeners.
+  import { untrack } from 'svelte';
   import { user } from '$lib/firebase/auth.ts';
   import { Database, type PlanEntryWrite, type ListenerState } from '$lib/firebase/db.ts';
   import type { Author } from '$lib/interfaces/author.ts';
@@ -25,9 +26,26 @@
   import { wordEstimatesFor } from '$lib/firebase/wordEstimates.svelte.ts';
   import PlanSummary from '$lib/components/plan/PlanSummary.svelte';
   import PlanQueue from '$lib/components/plan/PlanQueue.svelte';
-  import PlanBookModal, { type PlannedEntryFields } from '$lib/components/plan/PlanBookModal.svelte';
+  import type { PlannedEntryFields } from '$lib/components/plan/PlanBookModal.svelte';
   import StartReadingModal from '$lib/components/plan/StartReadingModal.svelte';
   import EstimateModal from '$lib/components/plan/EstimateModal.svelte';
+  import { addError } from '$lib/stores/errors.ts';
+
+  let planBookModalModule: Promise<typeof import('$lib/components/plan/PlanBookModal.svelte') | null> | undefined = $state();
+  $effect(() => {
+    if (addModal || editEntry !== null) {
+      untrack(() => {
+        planBookModalModule ??= import('$lib/components/plan/PlanBookModal.svelte').catch((error: unknown) => {
+          console.error('Could not load PlanBookModal', error);
+          planBookModalModule = undefined;
+          addModal = false;
+          editEntry = null;
+          addError('Could not load the plan dialog. Please try again.');
+          return null;
+        });
+      });
+    }
+  });
 
   // Refreshed auth objects for the same account must not restart the
   // page-owned listeners.
@@ -201,9 +219,9 @@
     return Database.addPlannedEntry({ userId, rank: highest + RANK_STEP, positionWrites: toWrites(positionWrites), ...fields });
   }
 
-  function updatePlanned(fields: PlannedEntryFields): Promise<void> {
-    if (!userId || editEntry === null) throw new Error('No planned book is being edited.');
-    return Database.updatePlannedEntry({ userId, entryId: editEntry.id, ...fields });
+  function updatePlanned(entryId: string, fields: PlannedEntryFields): Promise<void> {
+    if (!userId) throw new Error('Sign in to plan books.');
+    return Database.updatePlannedEntry({ userId, entryId, ...fields });
   }
 
   function remove(row: PlanRowView) {
@@ -286,7 +304,7 @@
   <div class="page">
     <div class="heading">
       <h1>To read</h1>
-      <button type="button" class="add" onclick={() => (addModal = true)}>+ Add to plan</button>
+      <button type="button" class="add" onclick={() => { editEntry = null; addModal = true; }}>+ Add to plan</button>
     </div>
     {#if loading}
       <p class="loading" role="status">Loading your plan…</p>
@@ -313,7 +331,7 @@
           onpreview={(order) => (previewOrder = order)}
           onmove={move}
           onstart={(row) => (startEntry = row.entry?.kind === 'planned' ? row.entry : null)}
-          onedit={(row) => (editEntry = row.entry?.kind === 'planned' ? row.entry : null)}
+          onedit={(row) => { addModal = false; editEntry = row.entry?.kind === 'planned' ? row.entry : null; }}
           onremove={remove}
           onestimate={(row) => (estimateRow = row)}
         />
@@ -321,14 +339,23 @@
     {/if}
   </div>
 
-  <PlanBookModal
-    open={addModal || editEntry !== null}
-    userId={$user.uid}
-    entry={editEntry}
-    plannedEntries={(plan?.value ?? []).filter((entry): entry is PlannedEntry => entry.kind === 'planned')}
-    onsave={editEntry === null ? addPlanned : updatePlanned}
-    onclose={() => { addModal = false; editEntry = null; }}
-  />
+  {#if (addModal || editEntry !== null) && planBookModalModule}
+    {@const editingId = editEntry?.id ?? null}
+    {#await planBookModalModule then mod}
+      {#if mod}
+        {#key editingId ?? 'new'}
+          <mod.default
+            open={addModal || editEntry !== null}
+            userId={$user.uid}
+            entry={editEntry}
+            plannedEntries={(plan?.value ?? []).filter((entry): entry is PlannedEntry => entry.kind === 'planned')}
+            onsave={editingId === null ? addPlanned : (fields) => updatePlanned(editingId, fields)}
+            onclose={() => { addModal = false; editEntry = null; }}
+          />
+        {/key}
+      {/if}
+    {/await}
+  {/if}
   <StartReadingModal
     userId={$user.uid}
     entry={startEntry}

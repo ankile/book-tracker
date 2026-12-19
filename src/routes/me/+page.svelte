@@ -14,8 +14,7 @@
   import StatCard from '$lib/components/StatCard.svelte';
   import StatGrid from '$lib/components/StatGrid.svelte';
   import { Database, type BookSharingSettings, type ListenerState } from '$lib/firebase/db.ts';
-  import AppleButton from '$lib/components/AppleButton.svelte';
-  import TimeTrackingSettings from '$lib/components/TimeTrackingSettings.svelte';
+  import { addError } from '$lib/stores/errors.ts';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
   import { selectableAuthors } from '$lib/utils/authors.ts';
@@ -63,6 +62,29 @@
     // the local Firestore mirror is dropped), so no goto here.
     await signOut();
   }
+
+  let settingsOpen = $state(typeof window !== "undefined" && window.location.hash === "#time-tracking");
+  let settingsMounted = $state(typeof window !== "undefined" && window.location.hash === "#time-tracking");
+  let appleButtonModule: Promise<typeof import('$lib/components/AppleButton.svelte') | null> | undefined = $state();
+  let timeTrackingModule: Promise<typeof import('$lib/components/TimeTrackingSettings.svelte') | null> | undefined = $state();
+  $effect(() => {
+    if (!settingsOpen) return;
+    settingsMounted = true;
+    untrack(() => {
+      appleButtonModule ??= import('$lib/components/AppleButton.svelte').catch((error: unknown) => {
+        console.error('Could not load AppleButton', error);
+        appleButtonModule = undefined;
+        addError('Could not load Apple Sign-In controls. Reopen Settings to retry.');
+        return null;
+      });
+      timeTrackingModule ??= import('$lib/components/TimeTrackingSettings.svelte').catch((error: unknown) => {
+        console.error('Could not load TimeTrackingSettings', error);
+        timeTrackingModule = undefined;
+        addError('Could not load time tracking settings. Reopen Settings to retry.');
+        return null;
+      });
+    });
+  });
 
   // Refreshed auth objects for the same account must not restart page-owned
   // queries, especially the full reading history.
@@ -1248,14 +1270,19 @@
       {/if}
     </div>
 
-    <details class="settings" open={typeof window !== "undefined" && window.location.hash === "#time-tracking"}>
+    <details class="settings" bind:open={settingsOpen}>
       <summary>Settings</summary>
+      {#if settingsMounted}
       <div class="settings-body">
         {#if $user}
           {#if $user.providerData.some((provider) => provider.providerId === 'apple.com')}
             <p role="status">Apple connected</p>
-          {:else}
-            <AppleButton linkTo={$user.uid} />
+          {:else if appleButtonModule}
+            {#await appleButtonModule then mod}
+              {#if mod}
+                <mod.default linkTo={$user.uid} />
+              {/if}
+            {/await}
           {/if}
         {/if}
         <div class="toggl-card share-card">
@@ -1448,8 +1475,15 @@
           {#if sharingError}<p class="error" role="alert">{sharingError}</p>{/if}
         </div>
 
-        {#if userDoc && userId}<TimeTrackingSettings uid={userId} {userDoc} />{/if}
+        {#if userDoc && userId && timeTrackingModule}
+          {#await timeTrackingModule then mod}
+            {#if mod}
+              <mod.default uid={userId} {userDoc} />
+            {/if}
+          {/await}
+        {/if}
       </div>
+      {/if}
     </details>
 
     <StatGrid>

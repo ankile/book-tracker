@@ -16,6 +16,13 @@ export function startAppPrefetch(userId: string): Unsubscriber {
   ];
   const unsubscribers = stores.map((store) => store.subscribe(() => {}));
   void Promise.all(PRIVATE_ROUTES.map((route) => preloadCode(route)));
+  // Warm the lazily imported add/edit book modal after first paint so
+  // offline edits work without pulling catalog/lookup code into launch.
+  if (typeof document !== 'undefined') {
+    void import('$lib/components/NewBookModal.svelte').catch((error: unknown) => {
+      console.error('Prefetch NewBookModal failed', error);
+    });
+  }
 
   return () => {
     for (const unsubscribe of unsubscribers) unsubscribe();

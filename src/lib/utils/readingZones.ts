@@ -50,10 +50,14 @@ export function zoneAt(zones: readonly ReadingZone[], at: number): string | null
 }
 
 const formats = new Map<string, Intl.DateTimeFormat>();
+const UTC_DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CACHED_DAYS_PER_ZONE = 4096;
+// Per-zone UTC day -> constant UTC offset in ms across [day*DAY, (day+1)*DAY),
+// or null when the zone's offset changes within that UTC day (DST transition).
+// Independent of the device's own TZ.
+const dayOffsets = new Map<string, Map<number, number | null>>();
 
-// The zone's calendar and clock at an instant: [year, month (1-12), day,
-// hour, minute, second].
-function fieldsIn(at: number, timeZone: string): [number, number, number, number, number, number] {
+function formatFor(timeZone: string): Intl.DateTimeFormat {
   let format = formats.get(timeZone);
   if (format === undefined) {
     format = new Intl.DateTimeFormat('en-US', {
@@ -70,14 +74,80 @@ function fieldsIn(at: number, timeZone: string): [number, number, number, number
     });
     formats.set(timeZone, format);
   }
-  const fields = new Map<string, number>();
-  for (const part of format.formatToParts(at)) fields.set(part.type, Number(part.value));
-  const field = (type: string): number => {
-    const value = fields.get(type);
-    if (value === undefined || !Number.isInteger(value)) throw new Error(`No ${type} for ${timeZone}.`);
-    return value;
-  };
-  return [field('year'), field('month'), field('day'), field('hour'), field('minute'), field('second')];
+  return format;
+}
+
+// The zone's calendar and clock at an instant via Intl: [year, month (1-12),
+// day, hour, minute, second].
+function rawFieldsIn(at: number, timeZone: string): [number, number, number, number, number, number] {
+  const format = formatFor(timeZone);
+  let year = Number.NaN;
+  let month = Number.NaN;
+  let day = Number.NaN;
+  let hour = Number.NaN;
+  let minute = Number.NaN;
+  let second = Number.NaN;
+  for (const part of format.formatToParts(at)) {
+    switch (part.type) {
+      case 'year': year = Number(part.value); break;
+      case 'month': month = Number(part.value); break;
+      case 'day': day = Number(part.value); break;
+      case 'hour': hour = Number(part.value); break;
+      case 'minute': minute = Number(part.value); break;
+      case 'second': second = Number(part.value); break;
+    }
+  }
+  if (
+    !Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)
+    || !Number.isInteger(hour) || !Number.isInteger(minute) || !Number.isInteger(second)
+  ) {
+    throw new Error(`Incomplete date parts for ${timeZone}.`);
+  }
+  return [year, month, day, hour, minute, second];
+}
+
+function rawOffsetAt(at: number, timeZone: string): number {
+  const [year, month, day, hour, minute, second] = rawFieldsIn(at, timeZone);
+  return Date.UTC(year, month - 1, day, hour, minute, second) - Math.floor(at / 1000) * 1000;
+}
+
+// Constant UTC offset in ms for the UTC day containing `at`, or null if the
+// zone changes offset during that UTC day (or `at` is non-finite).
+function constantDayOffset(at: number, timeZone: string): number | null {
+  if (!Number.isFinite(at)) return null;
+  const utcDay = Math.floor(at / UTC_DAY_MS);
+  let cache = dayOffsets.get(timeZone);
+  if (cache === undefined) {
+    cache = new Map();
+    dayOffsets.set(timeZone, cache);
+  }
+  const cached = cache.get(utcDay);
+  if (cached !== undefined) return cached;
+  const start = utcDay * UTC_DAY_MS;
+  const startOffset = rawOffsetAt(start, timeZone);
+  const endOffset = rawOffsetAt(start + UTC_DAY_MS, timeZone);
+  const value = startOffset === endOffset ? startOffset : null;
+  if (cache.size >= MAX_CACHED_DAYS_PER_ZONE) cache.clear();
+  cache.set(utcDay, value);
+  return value;
+}
+
+// The zone's calendar and clock at an instant: [year, month (1-12), day,
+// hour, minute, second].
+function fieldsIn(at: number, timeZone: string): [number, number, number, number, number, number] {
+  const offset = constantDayOffset(at, timeZone);
+  if (offset !== null) {
+    const shifted = new Date(at + offset);
+    return [
+      shifted.getUTCFullYear(),
+      shifted.getUTCMonth() + 1,
+      shifted.getUTCDate(),
+      shifted.getUTCHours(),
+      shifted.getUTCMinutes(),
+      shifted.getUTCSeconds(),
+    ];
+  }
+  return rawFieldsIn(at, timeZone);
 }
 
 // The zone's clock at an instant, as a Date whose own fields (getFullYear
@@ -87,8 +157,25 @@ function fieldsIn(at: number, timeZone: string): [number, number, number, number
 // fields mean anything.
 export function wallClock(at: Date, timeZone: string | null): Date {
   if (timeZone === null) return at;
-  const [year, month, day, hour, minute, second] = fieldsIn(at.getTime(), timeZone);
-  const milliseconds = ((at.getTime() % 1000) + 1000) % 1000;
+  const epochMs = at.getTime();
+  const offset = constantDayOffset(epochMs, timeZone);
+  if (offset !== null && epochMs >= 0 && -at.getTimezoneOffset() * 60_000 === offset) {
+    return new Date(epochMs);
+  }
+  const [year, month, day, hour, minute, second] = offset !== null
+    ? (() => {
+        const shifted = new Date(epochMs + offset);
+        return [
+          shifted.getUTCFullYear(),
+          shifted.getUTCMonth() + 1,
+          shifted.getUTCDate(),
+          shifted.getUTCHours(),
+          shifted.getUTCMinutes(),
+          shifted.getUTCSeconds(),
+        ] as const;
+      })()
+    : rawFieldsIn(epochMs, timeZone);
+  const milliseconds = ((epochMs % 1000) + 1000) % 1000;
   const wall = new Date(year, month - 1, day, hour, minute, second, milliseconds);
   if (wall.getHours() === hour && wall.getMinutes() === minute) return wall;
   // This device's own clock skips that time: the hour it loses in spring,
@@ -103,8 +190,7 @@ export function wallClock(at: Date, timeZone: string | null): Date {
 
 // The zone's offset from UTC at an instant, in milliseconds.
 function offsetAt(at: number, timeZone: string): number {
-  const [year, month, day, hour, minute, second] = fieldsIn(at, timeZone);
-  return Date.UTC(year, month - 1, day, hour, minute, second) - Math.floor(at / 1000) * 1000;
+  return constantDayOffset(at, timeZone) ?? rawOffsetAt(at, timeZone);
 }
 
 const HALF_DAY = 12 * 60 * 60 * 1000;
@@ -158,8 +244,8 @@ export function inReadingZone(at: Date, zones: readonly ReadingZone[]): Date {
 
 function stamp(at: TimestampLike, zones: readonly ReadingZone[]): TimestampLike {
   if (zones.length === 0) return at;
-  const wall = inReadingZone(at.toDate(), zones);
-  return { toDate: () => new Date(wall) };
+  const time = inReadingZone(at.toDate(), zones).getTime();
+  return { toDate: () => new Date(time) };
 }
 
 // Mapped, not Omit: a union of session kinds stays a union.

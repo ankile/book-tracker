@@ -40,15 +40,25 @@ export function analyticsBooksOf<T extends AuthorshipBookView>(
   }));
 }
 
+const sessionsByBookIds = new WeakMap<readonly BookUpdateView[], { idKey: string; result: readonly BookUpdateView[] }>();
+
 // A deleted book's sessions are removed a moment later, by the server
 // (the deletebookupdates trigger). The statistics leave them out at once,
 // so what is published does not depend on a pass outliving that trigger.
+// Memoized on (sessions ref, sorted book IDs) so editing a book's pages or
+// timer returns the same array reference and does not re-run downstream
+// session analytics.
 export function sessionsOfBooks<S extends BookUpdateView>(
   sessions: readonly S[],
   books: readonly { id: string }[],
-): S[] {
+): readonly S[] {
+  const idKey = books.map((book) => book.id).sort().join('\0');
+  const cached = sessionsByBookIds.get(sessions);
+  if (cached !== undefined && cached.idKey === idKey) return cached.result as readonly S[];
   const ids = new Set(books.map((book) => book.id));
-  return sessions.filter((session) => ids.has(session.book.id));
+  const result: readonly S[] = Object.freeze(sessions.filter((session) => ids.has(session.book.id)));
+  sessionsByBookIds.set(sessions, { idKey, result });
+  return result;
 }
 
 // What of the records is published: no titles and no dates of sessions.

@@ -34,6 +34,7 @@ final class AppServices {
     /// Nil until the services have started.
     private(set) static var shared: AppServices?
     private static let pathMonitor = NWPathMonitor()
+    private static let pathQueue = DispatchQueue(label: "com.ankile.booktracker.network", qos: .utility)
     private static let keychain = Keychain(service: "com.ankile.booktracker")
 
     let identity: DeviceIdentity
@@ -57,9 +58,12 @@ final class AppServices {
     static func start() {
         precondition(shared == nil)
         let identity = DeviceIdentity(store: keychain)
+        let reportConfiguration = URLSessionConfiguration.ephemeral
+        reportConfiguration.timeoutIntervalForRequest = 10
+        reportConfiguration.timeoutIntervalForResource = 15
         let reporter = Reporter(
             endpoint: AppOrigin.reportEndpoint,
-            session: .shared,
+            session: URLSession(configuration: reportConfiguration),
             identity: identity,
             environment: BuildEnvironment.name,
             defaults: .standard,
@@ -72,18 +76,21 @@ final class AppServices {
             guard path.status == .satisfied else { return }
             Task { @MainActor in await reporter.flush() }
         }
-        pathMonitor.start(queue: .main)
+        pathMonitor.start(queue: pathQueue)
         Task { await reporter.flush() }
     }
 }
 
 struct UIApplicationBackgroundTask: BackgroundTaskRunner {
     @MainActor
-    func begin(_ name: String) -> () -> Void {
+    func begin(_ name: String, onExpire: @escaping @MainActor () -> Void) -> () -> Void {
         var id = UIBackgroundTaskIdentifier.invalid
         id = UIApplication.shared.beginBackgroundTask(withName: name) {
-            UIApplication.shared.endBackgroundTask(id)
-            id = .invalid
+            Task { @MainActor in onExpire() }
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+                id = .invalid
+            }
         }
         return {
             guard id != .invalid else { return }

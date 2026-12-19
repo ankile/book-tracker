@@ -316,12 +316,18 @@ test('install refuses a shell that references chunks outside its own precache', 
 });
 
 test('install revalidates the shell and static files but reuses HTTP-cached hashed chunks', async () => {
-  const worker = await startWorker('revalidate', releaseA);
+  const worker = await startWorker('revalidate', {
+    ...releaseA,
+    files: ['/manifest.json', '/robots.txt', '/.DS_Store', '/social/profile-card.jpg'],
+  });
   await worker.install();
   const modes = Object.fromEntries(worker.fetches.map((request) => [new URL(request.url).pathname, request.cache ?? 'default']));
   assert.equal(modes['/'], 'no-cache');
   assert.equal(modes['/manifest.json'], 'no-cache');
   assert.equal(modes['/_app/immutable/chunks/a.js'], 'default');
+  assert.equal(modes['/robots.txt'], undefined);
+  assert.equal(modes['/.DS_Store'], undefined);
+  assert.equal(modes['/social/profile-card.jpg'], undefined);
 });
 
 test('activation keeps only its own release; a waiting worker takes over only when the page asks', async () => {
@@ -336,4 +342,34 @@ test('activation keeps only its own release; a waiting worker takes over only wh
   assert.equal(worker.skippedWaiting(), 1);
   await worker.activate();
   assert.deepEqual([...worker.caches.keys()].sort(), ['book-tracker-next-release', 'unrelated-cache']);
+});
+
+test('a transient caches.open failure falls back to the network and is not permanently cached', async () => {
+  const worker = await startWorker('cache-open-retry', releaseA);
+  await worker.install();
+  await worker.activate();
+  const realOpen = globalThis.caches.open;
+  let failOnce = true;
+  globalThis.caches.open = async (key: string) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('storage busy');
+    }
+    return realOpen.call(globalThis.caches, key);
+  };
+  try {
+    // First asset request hits the transient open error and falls back to network.
+    worker.fetches.length = 0;
+    const first = await worker.request('/_app/immutable/chunks/a.js', 'cors');
+    assert.equal(await first?.text(), 'network /_app/immutable/chunks/a.js');
+    assert.equal(worker.fetches.length, 1);
+
+    // Next request retries caches.open() and serves from the precache without network.
+    worker.fetches.length = 0;
+    const second = await worker.request('/_app/immutable/chunks/a.js', 'cors');
+    assert.equal(await second?.text(), 'network /_app/immutable/chunks/a.js');
+    assert.equal(worker.fetches.length, 0);
+  } finally {
+    globalThis.caches.open = realOpen;
+  }
 });

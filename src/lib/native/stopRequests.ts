@@ -19,6 +19,10 @@ export function claimShows(timerId: string | null | undefined): void {
   shown.set(timerId);
 }
 
+export function clearStopRequest(): void {
+  pending.set(null);
+}
+
 export function requestStop(request: StopRequest): void {
   // The stop flow must not be reloaded away by a new release.
   holdLaunchRelease();

@@ -10,9 +10,9 @@ import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
 import { confirmedSnapshot, decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
 import type { HelloReply, ShellMessage, ShownTimer } from './protocol.ts';
-import { post } from './shell.ts';
+import { clearShellEvents, post, sendHelloOnce, subscribeShellEvents } from './shell.ts';
 import type { ShellHandler } from './shell.ts';
-import { claimShows, requestStop } from './stopRequests.ts';
+import { claimShows, clearStopRequest, requestStop } from './stopRequests.ts';
 
 function failed(error: unknown): void {
   addError(`The iPhone app bridge failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -22,18 +22,30 @@ function send(shell: ShellHandler, message: ShellMessage): void {
   void post(shell, message).catch(failed);
 }
 
-// Once per page load. Its pending stop is filed once, whoever signs in.
+// Once per page load. Its pending stop is filed once, unless sign-out cleared it.
 let hello: Promise<HelloReply> | undefined;
+let helloPendingStopCleared = false;
 function helloOnce(shell: ShellHandler): Promise<HelloReply> {
-  hello ??= post(shell, { type: 'hello' }).then((reply) => {
-    const decoded = decodeHelloReply(reply);
-    if (decoded.pendingStop !== null) requestStop(decoded.pendingStop);
-    return decoded;
-  });
+  if (hello === undefined) {
+    const request = sendHelloOnce(shell).then((reply) => {
+      const decoded = decodeHelloReply(reply);
+      if (!helloPendingStopCleared && decoded.pendingStop !== null) {
+        requestStop(decoded.pendingStop);
+      }
+      return decoded;
+    }).catch((error: unknown) => {
+      if (hello === request) hello = undefined;
+      throw error;
+    });
+    hello = request;
+  }
   return hello;
 }
 
 export function signedOut(shell: ShellHandler): void {
+  helloPendingStopCleared = true;
+  clearShellEvents();
+  clearStopRequest();
   send(shell, { type: 'signedOut' });
 }
 
@@ -55,13 +67,32 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
       registering = false;
     }
   };
-  void helloOnce(shell).then(({ registeredUid }) => ensureRegistered(registeredUid)).catch(failed);
-
   const onEvent = (event: Event) => {
-    if (!(event instanceof CustomEvent)) throw new TypeError('booktracker-native must be a CustomEvent.');
-    requestStop(decodeShellEvent(event.detail));
+    try {
+      if (!(event instanceof CustomEvent)) throw new TypeError('booktracker-native must be a CustomEvent.');
+      requestStop(decodeShellEvent(event.detail));
+    } catch (error) {
+      failed(error);
+    }
   };
-  window.addEventListener('booktracker-native', onEvent);
+  // Subscribe after the initial `helloOnce` attempt settles so a resolved
+  // `hello`'s `pendingStop` is filed before newer buffered stops drain, while
+  // a failed handshake still attaches the listener for later stops.
+  let stopEvents: (() => void) | undefined;
+  const subscribeEvents = () => {
+    if (stopped || stopEvents !== undefined) return;
+    stopEvents = subscribeShellEvents(onEvent);
+  };
+  void helloOnce(shell)
+    .then(({ registeredUid }) => {
+      if (stopped) return;
+      subscribeEvents();
+      return ensureRegistered(registeredUid);
+    })
+    .catch((error: unknown) => {
+      failed(error);
+      subscribeEvents();
+    });
 
   // undefined until a confirmed snapshot arrives; book is null when it is
   // missing. A claim served from the cache alone is not acted on: it may
@@ -131,7 +162,7 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
 
   return () => {
     stopped = true;
-    window.removeEventListener('booktracker-native', onEvent);
+    stopEvents?.();
     document.removeEventListener('visibilitychange', onVisibility);
     unwatch();
   };

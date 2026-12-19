@@ -19,7 +19,7 @@ test('the main page offers the first book only once the whole library has loaded
 });
 
 test('the first-book button opens the same add-book modal as /me', () => {
-  assert.match(pageSource, /import NewBookModal from '\$lib\/components\/NewBookModal\.svelte';/);
-  assert.match(pageSource, /onclick=\{\(\) => \(firstBookModal = true\)\}/);
+  assert.match(pageSource, /import\('\$lib\/components\/NewBookModal\.svelte'\)/);
+  assert.match(pageSource, /onclick=\{openFirstBookModal\}/);
   assert.match(pageSource, /<NewBookModal open=\{firstBookModal\} onclose=\{\(\) => \(firstBookModal = false\)\} userId=\{\$user\.uid\} \/>/);
 });

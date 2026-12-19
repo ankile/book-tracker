@@ -9,8 +9,16 @@ export function formatTime(minutes: number): string {
   ).padStart(2, "0")}`;
 }
 
+let cachedMonthYearTz: string | undefined;
+let monthYearFormat: Intl.DateTimeFormat | undefined;
+
 export function formatMonthYear(date: Date): string {
-  return date.toLocaleDateString("en-US", { month: "short", year: "numeric" });
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (tz !== cachedMonthYearTz || monthYearFormat === undefined) {
+    cachedMonthYearTz = tz;
+    monthYearFormat = new Intl.DateTimeFormat("en-US", { month: "short", year: "numeric" });
+  }
+  return monthYearFormat.format(date);
 }
 
 // "Aug 2018 – Aug 2026 · 8.0 yrs" for the stat-card subtexts. Sub-year

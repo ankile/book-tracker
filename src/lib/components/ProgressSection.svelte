@@ -21,7 +21,7 @@
   let {
     sessions = [], books = [], timelines = new Map(), calendar = timelines,
   }: {
-    sessions?: BookUpdateView[];
+    sessions?: readonly BookUpdateView[];
     books?: (DustyBookView & ProjectionBookView)[];
     timelines?: Map<string, BookTimeline>;
     calendar?: Map<string, BookTimeline>;

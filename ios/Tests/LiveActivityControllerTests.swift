@@ -26,6 +26,11 @@ final class LiveActivityControllerTests: XCTestCase {
         first.receiveToken(Data([0x0a]))
         await settle()
         XCTAssertEqual(reports.last, shown("t1", "0a"))
+        // ActivityKit re-emits the current token on cold launch and duplicate
+        // yields must not re-report.
+        first.receiveToken(Data([0x0a]))
+        await settle()
+        XCTAssertEqual(reports.count, 3)
 
         system.pushStart("t3")
         await settle()

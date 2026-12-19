@@ -49,6 +49,12 @@ const config: Config = {
 		prerender: {
 			handleHttpError: 'warn'
 		},
+		// Register the service worker only inside AppShell (signed-in app routes)
+		// so anonymous /profiles/<username> visitors never install or download
+		// the private app's precache.
+		serviceWorker: {
+			register: false
+		},
 		// SEC-007. Hash mode: SvelteKit puts this policy in a <meta> tag on the
 		// prerendered pages (index.html, the SPA fallback, and via
 		// sync-profile-shell.ts every function-rendered profile page) with the

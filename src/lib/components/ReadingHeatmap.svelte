@@ -1,3 +1,31 @@
+<script module lang="ts">
+  let cachedTz: string | undefined;
+  let tooltipDateFormat: Intl.DateTimeFormat | undefined;
+  let monthShortFormat: Intl.DateTimeFormat | undefined;
+
+  function dateFormats(): { tooltip: Intl.DateTimeFormat; monthShort: Intl.DateTimeFormat } {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz !== cachedTz || tooltipDateFormat === undefined || monthShortFormat === undefined) {
+      cachedTz = tz;
+      tooltipDateFormat = new Intl.DateTimeFormat('en-US', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+      monthShortFormat = new Intl.DateTimeFormat('en-US', { month: 'short' });
+    }
+    return { tooltip: tooltipDateFormat, monthShort: monthShortFormat };
+  }
+
+  const DAY_OFFSETS = new Map<string, number>([
+    ['ArrowUp', -1],
+    ['ArrowDown', 1],
+    ['ArrowLeft', -7],
+    ['ArrowRight', 7],
+  ]);
+</script>
+
 <script lang="ts">
   import { formatTime } from '../utils/format.ts';
   import { DAY_BOUNDARY_OFFSET_HOURS } from '../utils/stats.ts';
@@ -9,6 +37,8 @@
     pagesRead: number;
     timeRead: number;
     sessions: number;
+    tooltip: string;
+    ariaLabel: string;
   }
 
   interface DateRange {
@@ -37,6 +67,7 @@
   let tooltipContent = $state('');
   let tooltipX = $state(0);
   let tooltipY = $state(0);
+  let hoveredDayKey: string | null = null;
   let focusedDayKey = $state<string | null>(null);
 
   // Year selection for heatmap view
@@ -44,7 +75,7 @@
 
   // Index the day aggregates by their day key
   let activityByDay = $derived.by(() => {
-    const dayMap = new Map<string, Omit<HeatmapDay, 'dayKey'>>();
+    const dayMap = new Map<string, Omit<HeatmapDay, 'dayKey' | 'tooltip' | 'ariaLabel'>>();
 
     days.forEach((entry) => {
       const [year, month, dayOfMonth] = entry.day.split('-').map(Number);
@@ -106,7 +137,7 @@
     return { startDate, endDate };
   }
 
-  function buildWeeks({ startDate, endDate }: DateRange): HeatmapDay[][] {
+  function buildWeeks({ startDate, endDate }: DateRange, tooltipFormat: Intl.DateTimeFormat): HeatmapDay[][] {
     const weeks: HeatmapDay[][] = [];
     let currentDate = new Date(startDate);
 
@@ -115,13 +146,23 @@
       for (let i = 0; i < 7; i++) {
         const dayKey = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}-${String(currentDate.getDate()).padStart(2, '0')}`;
         const activity = activityByDay.get(dayKey);
+        const date = new Date(currentDate);
+        const pagesRead = activity?.pagesRead || 0;
+        const timeRead = activity?.timeRead || 0;
+        const sessions = activity?.sessions || 0;
+        const dateStr = tooltipFormat.format(date);
+        const tooltip = pagesRead === 0
+          ? `${dateStr}\nNo reading activity`
+          : `${dateStr}\n${pagesRead} pages\n${formatTime(timeRead)}\n${sessions} session${sessions !== 1 ? 's' : ''}`;
 
         week.push({
-          date: new Date(currentDate),
+          date,
           dayKey,
-          pagesRead: activity?.pagesRead || 0,
-          timeRead: activity?.timeRead || 0,
-          sessions: activity?.sessions || 0
+          pagesRead,
+          timeRead,
+          sessions,
+          tooltip,
+          ariaLabel: tooltip.replaceAll('\n', ', '),
         });
 
         currentDate.setDate(currentDate.getDate() + 1);
@@ -136,17 +177,28 @@
   // for "All time" — a stack of per-year grids, newest first (the GitHub
   // activity-wall convention; one continuous strip would be thousands of
   // pixels of horizontal scroll).
+  function buildGrid(
+    label: string | null,
+    range: DateRange,
+    formats: { tooltip: Intl.DateTimeFormat; monthShort: Intl.DateTimeFormat },
+  ) {
+    const weeks = buildWeeks(range, formats.tooltip);
+    const byKey = new Map<string, HeatmapDay>();
+    for (const week of weeks) {
+      for (const day of week) byKey.set(day.dayKey, day);
+    }
+    return { label, weeks, monthLabels: buildMonthLabels(weeks, formats.monthShort), byKey };
+  }
+
   let grids = $derived.by(() => {
+    const formats = dateFormats();
     if (selectedYear === 'all') {
-      return availableYears.map((year) => ({
-        label: String(year),
-        weeks: buildWeeks(yearRange(year))
-      }));
+      return availableYears.map((year) => buildGrid(String(year), yearRange(year), formats));
     }
     const range = selectedYear === 'last12months'
       ? last12MonthsRange()
       : yearRange(parseInt(selectedYear));
-    return [{ label: null, weeks: buildWeeks(range) }];
+    return [buildGrid(null, range, formats)];
   });
 
   $effect(() => {
@@ -168,68 +220,83 @@
     return '#216e39';
   }
 
-  // Format tooltip
-  function formatTooltip(day: HeatmapDay): string {
-    const dateStr = day.date.toLocaleDateString('en-US', {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric'
-    });
-
-    if (day.pagesRead === 0) {
-      return `${dateStr}\nNo reading activity`;
-    }
-
-    return `${dateStr}\n${day.pagesRead} pages\n${formatTime(day.timeRead)}\n${day.sessions} session${day.sessions !== 1 ? 's' : ''}`;
+  function cellFromEvent(event: Event, byKey: ReadonlyMap<string, HeatmapDay>): { button: HTMLButtonElement; day: HeatmapDay } | null {
+    const target = event.target;
+    if (!(target instanceof HTMLButtonElement)) return null;
+    const dayKey = target.dataset.dayKey;
+    if (dayKey === undefined) return null;
+    const day = byKey.get(dayKey);
+    return day === undefined ? null : { button: target, day };
   }
 
-  function showTooltip(event: MouseEvent, day: HeatmapDay): void {
-    tooltipContent = formatTooltip(day);
-    updateTooltipPosition(event);
+  function handleGridMouseOver(event: MouseEvent, byKey: ReadonlyMap<string, HeatmapDay>): void {
+    const cell = cellFromEvent(event, byKey);
+    if (cell === null) {
+      hoveredDayKey = null;
+      tooltipVisible = false;
+      return;
+    }
+    if (hoveredDayKey !== cell.day.dayKey) {
+      hoveredDayKey = cell.day.dayKey;
+      tooltipContent = cell.day.tooltip;
+    }
+    tooltipX = event.clientX;
+    tooltipY = event.clientY;
     tooltipVisible = true;
   }
 
-  function showKeyboardTooltip(event: FocusEvent, day: HeatmapDay): void {
-    if (!(event.currentTarget instanceof HTMLButtonElement)) throw new Error('Heatmap focus target must be a button.');
-    const bounds = event.currentTarget.getBoundingClientRect();
-    tooltipContent = formatTooltip(day);
+  function handleGridMouseMove(event: MouseEvent, byKey: ReadonlyMap<string, HeatmapDay>): void {
+    const cell = cellFromEvent(event, byKey);
+    if (cell === null) {
+      if (hoveredDayKey !== null) {
+        hoveredDayKey = null;
+        tooltipVisible = false;
+      }
+      return;
+    }
+    if (hoveredDayKey !== cell.day.dayKey) {
+      hoveredDayKey = cell.day.dayKey;
+      tooltipContent = cell.day.tooltip;
+    }
+    tooltipX = event.clientX;
+    tooltipY = event.clientY;
+    tooltipVisible = true;
+  }
+
+  function handleGridMouseLeave(): void {
+    hoveredDayKey = null;
+    tooltipVisible = false;
+  }
+
+  function handleGridFocusIn(event: FocusEvent, byKey: ReadonlyMap<string, HeatmapDay>): void {
+    const cell = cellFromEvent(event, byKey);
+    if (cell === null) return;
+    const bounds = cell.button.getBoundingClientRect();
+    tooltipContent = cell.day.tooltip;
     tooltipX = bounds.right;
     tooltipY = bounds.top;
     tooltipVisible = true;
   }
 
-  function updateTooltipPosition(event: MouseEvent): void {
-    tooltipX = event.clientX;
-    tooltipY = event.clientY;
-  }
-
-  function hideTooltip() {
+  function handleGridFocusOut(): void {
+    hoveredDayKey = null;
     tooltipVisible = false;
   }
 
-  function handleDayKeydown(event: KeyboardEvent, day: HeatmapDay): void {
-    const dayOffsets = new Map([
-      ['ArrowUp', -1],
-      ['ArrowDown', 1],
-      ['ArrowLeft', -7],
-      ['ArrowRight', 7],
-    ]);
-    const offset = dayOffsets.get(event.key);
-
-    if (offset === undefined) {
-      return;
-    }
+  function handleGridKeydown(event: KeyboardEvent, byKey: ReadonlyMap<string, HeatmapDay>): void {
+    const offset = DAY_OFFSETS.get(event.key);
+    if (offset === undefined) return;
+    const cell = cellFromEvent(event, byKey);
+    if (cell === null) return;
 
     event.preventDefault();
-    const targetDate = new Date(day.date);
+    const targetDate = new Date(cell.day.date);
     targetDate.setDate(targetDate.getDate() + offset);
     const targetDayKey = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}-${String(targetDate.getDate()).padStart(2, '0')}`;
     // Scoped to the current grid: the all-time view's whole-week padding
     // duplicates boundary days across adjacent year grids, and a document-
     // wide query would teleport focus to the first (newest) match.
-    if (!(event.currentTarget instanceof HTMLButtonElement)) throw new Error('Heatmap key target must be a button.');
-    const heatmap = event.currentTarget.closest('.heatmap');
+    const heatmap = cell.button.closest('.heatmap');
     if (heatmap === null) throw new Error('Heatmap day is outside a heatmap grid.');
     const target = heatmap.querySelector(`[data-day-key="${targetDayKey}"]`);
 
@@ -240,7 +307,7 @@
   }
 
   // Get month labels for one grid's weeks
-  function buildMonthLabels(weeks: HeatmapDay[][]): MonthLabel[] {
+  function buildMonthLabels(weeks: HeatmapDay[][], monthShortFormat: Intl.DateTimeFormat): MonthLabel[] {
     const labels: MonthLabel[] = [];
     let lastMonth = -1;
 
@@ -265,7 +332,7 @@
           if (labels.length === 0 || (weekIndex - labels[labels.length - 1].weekIndex >= 2)) {
             labels.push({
               weekIndex,
-              month: firstDay.date.toLocaleDateString('en-US', { month: 'short' })
+              month: monthShortFormat.format(firstDay.date)
             });
           }
         }
@@ -419,6 +486,11 @@
     padding-bottom: 1rem;
   }
 
+  .heatmap-wrapper.stacked {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 150px;
+  }
+
   .year-label {
     font-size: 1.1rem;
     font-weight: 600;
@@ -557,7 +629,7 @@
   </div>
 
   {#each grids as grid (grid.label ?? 'single')}
-    <div class="heatmap-wrapper">
+    <div class="heatmap-wrapper" class:stacked={selectedYear === 'all'}>
       {#if grid.label}
         <h3 class="year-label">{grid.label}</h3>
       {/if}
@@ -566,12 +638,20 @@
            take their height from the track via aspect-ratio). Month labels
            are grid items on row 1 placed by week index — no pixel math to
            fall out of step with the scaling cells. -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <!-- svelte-ignore a11y_mouse_events_have_key_events -->
       <div
         class="heatmap"
         style="grid-template-columns: auto repeat({grid.weeks.length}, 1fr);"
         role="group"
-        aria-label="Daily reading activity{grid.label ? ` in ${grid.label}` : ''}">
-        {#each buildMonthLabels(grid.weeks) as label}
+        aria-label="Daily reading activity{grid.label ? ` in ${grid.label}` : ''}"
+        onmouseover={(e) => handleGridMouseOver(e, grid.byKey)}
+        onmousemove={(e) => handleGridMouseMove(e, grid.byKey)}
+        onmouseleave={handleGridMouseLeave}
+        onfocusin={(e) => handleGridFocusIn(e, grid.byKey)}
+        onfocusout={handleGridFocusOut}
+        onkeydown={(e) => handleGridKeydown(e, grid.byKey)}>
+        {#each grid.monthLabels as label}
           <span class="month-label" style="grid-column: {label.weekIndex + 2};">{label.month}</span>
         {/each}
         <span class="day-label" style="grid-row: 2;">Mon</span>
@@ -583,15 +663,9 @@
               type="button"
               data-day-key={day.dayKey}
               tabindex={day.dayKey === focusedDayKey ? 0 : -1}
-              aria-label={formatTooltip(day).replaceAll('\n', ', ')}
+              aria-label={day.ariaLabel}
               class="day-cell"
-              style="grid-column: {weekIndex + 2}; grid-row: {dayIndex + 2}; background-color: {getColor(day.pagesRead)}"
-              onmouseenter={(e) => showTooltip(e, day)}
-              onmousemove={updateTooltipPosition}
-              onmouseleave={hideTooltip}
-              onfocus={(e) => showKeyboardTooltip(e, day)}
-              onblur={hideTooltip}
-              onkeydown={(e) => handleDayKeydown(e, day)}>
+              style="grid-column: {weekIndex + 2}; grid-row: {dayIndex + 2}; background-color: {getColor(day.pagesRead)}">
             </button>
           {/each}
         {/each}
@@ -613,7 +687,7 @@
 </div>
 
 {#if tooltipVisible}
-  <div style="position: fixed; left: {tooltipX}px; top: {tooltipY}px; background: rgba(0, 0, 0, 0.9); color: white; padding: 0.5rem 0.75rem; border-radius: 4px; font-size: 0.75rem; white-space: pre-line; pointer-events: none; z-index: 9999; transform: translate(10px, 10px); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);">
+  <div style="position: fixed; left: 0; top: 0; background: rgba(0, 0, 0, 0.9); color: white; padding: 0.5rem 0.75rem; border-radius: 4px; font-size: 0.75rem; white-space: pre-line; pointer-events: none; z-index: 9999; transform: translate3d({tooltipX + 10}px, {tooltipY + 10}px, 0); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);">
     {tooltipContent}
   </div>
 {/if}

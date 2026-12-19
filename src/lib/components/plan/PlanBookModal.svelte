@@ -95,6 +95,13 @@
   let write = $state({ accepted: false });
   let request = 0;
 
+  // Invalidate any in-flight save or catalog lookup when this modal unmounts
+  // so a destroyed dialog can never save stale edits.
+  $effect(() => () => {
+    request += 1;
+    catalog.reset();
+  });
+
   // Seed once per opened entry; a reopen for a different entry reseeds.
   let seededFor: string | null | undefined;
   $effect(() => {
@@ -110,6 +117,7 @@
     }
     const id = entry?.id ?? null;
     if (seededFor === id) return;
+    request += 1;
     seededFor = id;
     title = entry?.title ?? '';
     pageCount = entry?.pageCount ?? undefined;

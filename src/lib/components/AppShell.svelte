@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { user, hasPersistedSession } from '$lib/firebase/auth.ts';
   import Navbar from '$lib/components/Navbar.svelte';
   import Footer from '$lib/components/Footer.svelte';
@@ -20,6 +21,13 @@
   // one without gets the splash (Auth answers from local state there).
   const resumingSession = hasPersistedSession();
   markLaunch('shell', { resuming: resumingSession });
+  onMount(() => {
+    if ('serviceWorker' in navigator) {
+      void navigator.serviceWorker.register('/service-worker.js', {
+        type: import.meta.env.DEV ? 'module' : 'classic',
+      }).catch((error: unknown) => console.error('Service worker registration failed', error));
+    }
+  });
   // Firestore loads alongside Auth's restore rather than after it, and the
   // launch probe is attached before the first books snapshot can arrive.
   let launchProbe = resumingSession ? import('$lib/firebase/launchProbe.ts') : undefined;
@@ -92,8 +100,20 @@
       const idleId = window.requestIdleCallback(start, { timeout: 1500 });
       cancelStart = () => window.cancelIdleCallback(idleId);
     } else {
-      const timeoutId = window.setTimeout(start, 0);
-      cancelStart = () => window.clearTimeout(timeoutId);
+      // Safari / iOS WKWebView lacks requestIdleCallback; wait until after
+      // initial paint instead of competing with first render at t=0.
+      let innerFrame: number | undefined;
+      let timeoutId: number | undefined;
+      const outerFrame = window.requestAnimationFrame(() => {
+        innerFrame = window.requestAnimationFrame(() => {
+          timeoutId = window.setTimeout(start, 400);
+        });
+      });
+      cancelStart = () => {
+        window.cancelAnimationFrame(outerFrame);
+        if (innerFrame !== undefined) window.cancelAnimationFrame(innerFrame);
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+      };
     }
 
     return () => {
