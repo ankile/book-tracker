@@ -204,6 +204,7 @@ exports.syncsharingsettingprojection = syncsharingsettingprojection;
 exports.syncsharingaccountprojection = syncsharingaccountprojection;
 
 exports.admin = require("./admin");
+exports.auth = require("./appleAuth");
 exports.booksapi = require("./booksapi");
 exports.catalog = require("./catalogEndpoints");
 exports.telemetry = require("./telemetry");

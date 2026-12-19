@@ -72,6 +72,12 @@ deterministic SVG generator.
   while the app is visible and again when it returns to the foreground.
 - Managed identity establishes the signed-in user. Data permissions enforce
   owner scope and validate writes.
+- Apple sign-in reaches managed identity two ways. On the web the browser
+  hands identity the sign-in Apple issued to the site. Apple issues the iPhone
+  app's sign-in to the app instead, which identity does not accept from a web
+  page, so a backend service verifies it and attaches the same Apple sign-in
+  to the account. An account connected in the app signs in on the web, and the
+  other way round.
 - Backend services perform operations that require server-side authorization,
   protected configuration, or access to external integrations.
 - A shared catalog connects author, Work, and Edition identity while personal
@@ -92,6 +98,7 @@ deterministic SVG generator.
 | Private navigation | The interface redirects signed-out users and resumes the requested page after sign-in. Navigation is not the data-security boundary. |
 | Browser data access | Authenticated data permissions restrict private reads and writes to the owner and validate data-changing operations. |
 | Backend requests | The service handling a request performs authorization and input validation before privileged work. |
+| App sign-in exchange | The service accepts only a sign-in Apple signed for the app, recently, and bound to a value the requesting page holds. It connects Apple only to the caller's own signed-in account, never takes over an account that shares an email address, and runs as an identity that can do nothing else. |
 | Published profiles | Publication state and a bounded output projection decide what a visitor can receive. Private and missing profiles do not reveal private content. |
 | Restricted overview | A server-side authorization check protects operational summaries. Hiding navigation alone is insufficient. |
 | Catalog console reads | Data permissions grant the operator's identity read access to shared catalog data and catalog links; every other identity keeps owner-only access. |

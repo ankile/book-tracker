@@ -8,20 +8,20 @@
     "output": "32a5866c3e7bc39b3fbb51e70abec481f4b071a57e1c3dc5c1e277205bef5695"
   },
   "app-architecture.svg": {
-    "inputs": "60ad9741a6855bf39434c6b10caf4ef39348330a042362ea4b946759b29e018d",
-    "output": "1f165556687535e82c47e5d9368332a682789c9dfddad490cd7b0737ba3000cf"
+    "inputs": "2615351b2fdfc5c33c23a3fb6eb10c3a5aad4ccd99df6b5eed5d5df02b87d4dc",
+    "output": "852dfd012cced909057b88bc6ab5de7e1874bd4c074716857598e1a8511eb2f8"
   },
   "app-architecture.png": {
-    "inputs": "60ad9741a6855bf39434c6b10caf4ef39348330a042362ea4b946759b29e018d",
-    "output": "f12df9a684f67f5b325a49d98d540a63315a84e10a71f98fe2f5353a9ceb9475"
+    "inputs": "2615351b2fdfc5c33c23a3fb6eb10c3a5aad4ccd99df6b5eed5d5df02b87d4dc",
+    "output": "afa825a7425dfec29391f2594480264228309d5066e7dad07f93af3600a02816"
   },
   "backend-runtime.svg": {
-    "inputs": "68ab0847a13766431ae071e0cfbd9f992b50771100c1401680f8c927d3ed4bd3",
-    "output": "3acd929976a874a7da3e629a020a8a89930b00fab9d05474b229d3a7fbdb4bab"
+    "inputs": "1f671b46c3bf393972493afc866d701c3f861e58fe0e4930e04d02790d6cbc8e",
+    "output": "d6b8ce60b996911272e31682167169914584b74104e99fd6fd8174f53272ee03"
   },
   "backend-runtime.png": {
-    "inputs": "68ab0847a13766431ae071e0cfbd9f992b50771100c1401680f8c927d3ed4bd3",
-    "output": "46c2a998f8bb4a42486fc59772efc83a16b6553436d7a03f8b9ecd92f2eb8fdf"
+    "inputs": "1f671b46c3bf393972493afc866d701c3f861e58fe0e4930e04d02790d6cbc8e",
+    "output": "97f61b8d271f919a0bca597b67a0581feefa98c8d4825c1db65a3ab6395a6233"
   },
   "site-functionality.svg": {
     "inputs": "798397443b1817e15864379459b35b3957c87c9f1de44d298cbc578a930c206b",

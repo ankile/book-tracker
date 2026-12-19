@@ -3,7 +3,7 @@ title: Book Tracker application architecture
 ---
 flowchart TB
   accTitle: Book Tracker application architecture and trust boundaries
-  accDescr: A managed delivery layer serves the web app and published profile pages. The installed app opens application pages from its cached shell and picks up a new release on the next navigation. Signed-in pages load identity and data access; an anonymous profile visit loads neither. The browser uses managed identity and owner-scoped data permissions. Backend services handle privileged operations and external integrations. Background jobs process lifecycle events and deferred work.
+  accDescr: A managed delivery layer serves the web app and published profile pages. The installed app opens application pages from its cached shell and picks up a new release on the next navigation. Signed-in pages load identity and data access; an anonymous profile visit loads neither. The browser uses managed identity and owner-scoped data permissions. Backend services handle privileged operations and external integrations, and one of them verifies the Apple sign-in the iPhone app obtains before identity accepts it. Background jobs process lifecycle events and deferred work.
 
   classDef person fill:#f7f8f8,stroke:#8b9691,color:#263331,stroke-width:2px;
   classDef client fill:#e8f2f1,stroke:#35686a,color:#173f41,stroke-width:2px;
@@ -42,6 +42,7 @@ flowchart TB
   browser -->|"owner reads and writes"| permissions
   permissions -->|"allow or reject"| appdata
   browser -->|"authenticated requests"| apis
+  apis -->|"verified sign-in from the iPhone app"| identity
 
   publicrenderer -->|"published projection only"| appdata
   apis -->|"privileged application access"| appdata

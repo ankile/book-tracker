@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { appleAvailable, authorizeApple, prepareApple } from '$lib/firebase/apple.ts';
+  import { appleAvailable, authorizeApple, describeAppleFailure, prepareApple } from '$lib/firebase/apple.ts';
   import { finishApple } from '$lib/firebase/auth.ts';
 
   let { linkTo, pending = $bindable(false) }: { linkTo?: string; pending?: boolean } = $props();
@@ -21,14 +21,8 @@
       const token = await authorizeApple();
       if (token) await finishApple(token, target);
     } catch (cause) {
-      const code = (cause as { code?: string })?.code;
-      if (code === 'auth/credential-already-in-use') {
-        error = 'This Apple Account is already connected to another reader.';
-      } else if (code === 'auth/account-exists-with-different-credential' || code === 'auth/email-already-in-use') {
-        error = 'Log in with your password, then connect Apple in My site → Settings.';
-      } else {
-        error = 'Could not use Apple. Allow pop-ups and try again.';
-      }
+      console.error('Apple sign-in failed', cause);
+      error = describeAppleFailure(cause);
     } finally {
       pending = false;
     }
