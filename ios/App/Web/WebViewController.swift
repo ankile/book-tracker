@@ -27,6 +27,7 @@ final class WebViewController: UIViewController {
     /// The current page has said `hello`, so it listens for stop events.
     private var pageListening = false
     private var hasLoadedPage = false
+    private var hasEverLoadedPage = false
     private var loadStartedAt: ContinuousClock.Instant?
     private var needsReloadAfterTermination = false
     private var recentTerminationDates: [Date] = []
@@ -224,8 +225,9 @@ extension WebViewController: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        let firstLoad = !hasLoadedPage
+        let firstLoad = !hasEverLoadedPage
         hasLoadedPage = true
+        hasEverLoadedPage = true
         if let started = loadStartedAt {
             loadStartedAt = nil
             let elapsedMs = Int((started.duration(to: .now) / .milliseconds(1)).rounded())
@@ -240,10 +242,14 @@ extension WebViewController: WKNavigationDelegate {
         #endif
     }
 
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        loadStartedAt = nil
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        loadStartedAt = nil
         log.error("load failed: \(error.localizedDescription)")
         if (error as NSError).code == NSURLErrorCancelled { return }
-        loadStartedAt = nil
         // Offline with nothing in the service worker cache.
         if !hasLoadedPage {
             retryView.isHidden = false

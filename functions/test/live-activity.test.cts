@@ -2,11 +2,15 @@ require("./setup.cts");
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const {test}: typeof import("node:test") = require("node:test");
 const {generateKeyPairSync, verify}: typeof import("node:crypto") = require("node:crypto");
-const {Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
+const {getFirestore, Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
+const {logger}: typeof import("firebase-functions") = require("firebase-functions");
 const {readFileSync}: typeof import("node:fs") = require("node:fs");
 const {join}: typeof import("node:path") = require("node:path");
+// lib/functions/src/index.js calls initializeApp before any module opens Firestore.
+require("../lib/functions/src");
 const protocol: typeof import("../src/liveActivityProtocol") = require("../lib/functions/src/liveActivityProtocol");
 const apns: typeof import("../src/liveActivityApns") = require("../lib/functions/src/liveActivityApns");
+const devicesModule: typeof import("../src/liveActivityDevices") = require("../lib/functions/src/liveActivityDevices");
 
 const TIMER = "11111111-1111-4111-8111-111111111111";
 const OPERATION = "22222222-2222-4222-8222-222222222222";
@@ -287,4 +291,99 @@ test("stored device records and books decode strictly", () => {
   assert.throws(() => protocol.decodeBookForActivity({title: "T", currentPage: -1, pageCount: 10}));
   assert.throws(() => protocol.decodeBookForActivity({title: "", currentPage: 0, pageCount: 10}));
   assert.throws(() => protocol.decodeBookForActivity(undefined));
+});
+
+test("syncClaimChange logs distinct start outcomes for no devices, no token, already shown, rejected, and pushed", async (t) => {
+  const db = getFirestore();
+  const secrets = getFirestore("secrets");
+  const at = Timestamp.fromMillis(0);
+  const idle = {version: 2, state: "idle", cleared: null};
+  const active = {version: 2, state: "active", bookId: "book", timer: v2Timer("local")};
+  const deviceRecord = (overrides: Record<string, unknown>) => ({
+    secretHash: "a".repeat(64),
+    environment: "production",
+    pushToStartToken: "aa".repeat(32),
+    activities: {},
+    createdAt: at,
+    updatedAt: at,
+    ...overrides,
+  });
+
+  const cases: Array<{
+    name: string;
+    devices: Array<Record<string, unknown>>;
+    apnsStatus: number;
+    expected: Record<string, unknown>;
+  }> = [
+    {
+      name: "no registered devices",
+      devices: [],
+      apnsStatus: 200,
+      expected: {startOutcome: "skipped_no_devices", deviceCount: 0, attemptedCount: 0, pushedCount: 0, rejectedCount: 0},
+    },
+    {
+      name: "device without push-to-start token",
+      devices: [deviceRecord({pushToStartToken: null})],
+      apnsStatus: 200,
+      expected: {startOutcome: "no_push_token", deviceCount: 1, attemptedCount: 0, pushedCount: 0, rejectedCount: 0},
+    },
+    {
+      name: "device already showing timer",
+      devices: [deviceRecord({activities: {[TIMER]: {updateToken: "bb".repeat(32), reportedAt: at}}})],
+      apnsStatus: 200,
+      expected: {startOutcome: "already_shown", deviceCount: 1, attemptedCount: 0, pushedCount: 0, rejectedCount: 0},
+    },
+    {
+      name: "push rejected by APNs",
+      devices: [deviceRecord({})],
+      apnsStatus: 403,
+      expected: {startOutcome: "push_rejected", deviceCount: 1, attemptedCount: 1, pushedCount: 0, rejectedCount: 1},
+    },
+    {
+      name: "push accepted by APNs",
+      devices: [deviceRecord({})],
+      apnsStatus: 200,
+      expected: {startOutcome: "pushed", deviceCount: 1, attemptedCount: 1, pushedCount: 1, rejectedCount: 0},
+    },
+  ];
+
+  for (const scenario of cases) {
+    const docs = scenario.devices.map((data, index) => ({
+      id: `d-${index}`,
+      data: () => data,
+      ref: {update: async () => undefined},
+    }));
+    t.mock.method(secrets, "collection", () => ({
+      limit: () => ({get: async () => ({empty: docs.length === 0, size: docs.length, docs})}),
+      get: async () => ({empty: docs.length === 0, size: docs.length, docs}),
+    }));
+    t.mock.method(db, "doc", (path: string) => ({
+      get: async () => ({
+        data: () => path.endsWith("timerLifecycle/current") ? active : {title: "Book", currentPage: 10, pageCount: 100},
+      }),
+    }));
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    t.mock.method(logger, "info", (event: string, fields: Record<string, unknown>) => {
+      logs.push([event, fields]);
+    });
+    await devicesModule.syncClaimChange(
+      "owner",
+      idle,
+      active,
+      Date.parse(START),
+      {
+        transport: async () => ({status: scenario.apnsStatus, reason: scenario.apnsStatus === 200 ? null : "InvalidProviderToken"}),
+        wait: async () => undefined,
+        now: () => Date.parse(START),
+      },
+      true,
+    );
+    const syncLog = logs.find(([event]) => event === "liveactivity.sync");
+    assert.ok(syncLog, `missing liveactivity.sync for ${scenario.name}`);
+    assert.equal(syncLog[1].coldStart, true, scenario.name);
+    for (const [key, value] of Object.entries(scenario.expected)) {
+      assert.equal(syncLog[1][key], value, `${scenario.name}: ${key}`);
+    }
+    t.mock.reset();
+  }
 });

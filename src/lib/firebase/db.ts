@@ -706,27 +706,30 @@ class Database {
     const WORD_ESTIMATE_CONCURRENCY = 10;
     const results = new Array<EditionWordEstimate | null>(editionIds.length);
     let nextIndex = 0;
+    let memoHits = 0;
     let serverHits = 0;
     const readOne = (editionId: string): Promise<EditionWordEstimate | null> => {
       let read = wordEstimateReads.get(editionId);
-      if (read === undefined) {
-        const ref = doc(db, 'editions', editionId);
-        read = readTrackedEdition(serverReads, editionId, now, {
-          cache: () => getDocFromCache(ref),
-          server: () => getDoc(ref),
-          servedFromCache: (snapshot) => snapshot.metadata.fromCache,
-          missingFromCache: (error) => error instanceof FirebaseError && error.code === 'unavailable',
-          denied: (error) => error instanceof FirebaseError && error.code === 'permission-denied',
-          unreachable: (error) => error instanceof FirebaseError && error.code === 'unavailable',
-        }).then((outcome) => {
-          if (outcome.kind === 'unreachable') wordEstimateReads.delete(editionId);
-          if (outcome.kind !== 'read' || !outcome.snapshot.exists()) return null;
-          const { snapshot } = outcome;
-          if (!snapshot.metadata.fromCache) serverHits += 1;
-          return decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path));
-        });
-        wordEstimateReads.set(editionId, read);
+      if (read !== undefined) {
+        memoHits += 1;
+        return read;
       }
+      const ref = doc(db, 'editions', editionId);
+      read = readTrackedEdition(serverReads, editionId, now, {
+        cache: () => getDocFromCache(ref),
+        server: () => getDoc(ref),
+        servedFromCache: (snapshot) => snapshot.metadata.fromCache,
+        missingFromCache: (error) => error instanceof FirebaseError && error.code === 'unavailable',
+        denied: (error) => error instanceof FirebaseError && error.code === 'permission-denied',
+        unreachable: (error) => error instanceof FirebaseError && error.code === 'unavailable',
+      }).then((outcome) => {
+        if (outcome.kind === 'unreachable') wordEstimateReads.delete(editionId);
+        if (outcome.kind === 'read' && outcome.fromServer) serverHits += 1;
+        if (outcome.kind !== 'read' || !outcome.snapshot.exists()) return null;
+        const { snapshot } = outcome;
+        return decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path));
+      });
+      wordEstimateReads.set(editionId, read);
       return read;
     };
     const workers = Array.from({ length: Math.min(WORD_ESTIMATE_CONCURRENCY, editionIds.length) }, async () => {
@@ -745,7 +748,7 @@ class Database {
       if (estimate !== null) estimates.set(editionId, estimate);
     });
     if (editionIds.length > 0) {
-      recordPerf('word-estimates', performance.now() - started, { requested: editionIds.length, serverReads: serverHits });
+      recordPerf('word-estimates', performance.now() - started, { requested: editionIds.length, memoHits, serverReads: serverHits });
     }
     return estimates;
   }

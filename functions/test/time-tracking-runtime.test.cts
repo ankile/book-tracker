@@ -12,6 +12,7 @@ const {randomUUID}: typeof import("node:crypto") = require("node:crypto");
 // opens Firestore at import time.
 const deployed: Deployed = require("../lib/functions/src");
 const {getFirestore}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
+const {logger}: typeof import("firebase-functions") = require("firebase-functions");
 const {
   claimV2,
   initialQueue,
@@ -1259,6 +1260,37 @@ test("the kill switch refuses a Threeggle start unless it is on, writing nothing
       await assert.rejects(accepting, {code: "failed-precondition", message: /temporarily unavailable/}, JSON.stringify(controls));
       assert.equal(store.written.size, 0, JSON.stringify(controls));
     }
+    t.mock.reset();
+  }
+});
+
+test("acceptAndDeliver propagates coldStart identically to accept_timing and queue_timing", async (t) => {
+  useThreeggle(t);
+  for (const coldStart of [true, false]) {
+    const start: TimerIntent = {...intent("start"), connection: threeggleConnection};
+    installStore(t, {
+      ...baseDocs(),
+      [`users/${uid}`]: {uid, timeTracking: threeggleConnection},
+      "configuration/timeTracking": {threeggleEnabled: true},
+      [`users/${uid}/books/book`]: {title: "The Book", activeTimer: null},
+      [`users/${uid}/timerLifecycle/current`]: {version: 2, state: "idle", cleared: null},
+    });
+    t.mock.method(global, "fetch", async () => json({
+      apiVersion: 1,
+      ok: true,
+      result: {entry: {key: "k1", version: "v1", startTime: Date.parse(start.start), endTime: null, description: "The Book"}},
+    }));
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    t.mock.method(logger, "info", (event: string, fields: Record<string, unknown>) => {
+      logs.push([event, fields]);
+    });
+    await queueModule.acceptAndDeliver(uid, start, null, queueModule.NO_REQUEST_CLOCK, coldStart);
+    const acceptLog = logs.find(([event]) => event === "timetracking.accept_timing");
+    const queueLog = logs.find(([event]) => event === "timetracking.queue_timing");
+    assert.ok(acceptLog, `missing accept_timing for coldStart=${coldStart}`);
+    assert.ok(queueLog, `missing queue_timing for coldStart=${coldStart}`);
+    assert.equal(acceptLog[1].coldStart, coldStart);
+    assert.equal(queueLog[1].coldStart, coldStart);
     t.mock.reset();
   }
 });

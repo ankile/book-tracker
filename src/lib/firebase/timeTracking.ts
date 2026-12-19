@@ -440,8 +440,9 @@ export function waitForTimerStop(
     let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (
       interval: TimerInterval | null,
-      error?: unknown,
-      path: "inline" | "fallback" | "pending" = listenersOpen ? "fallback" : "pending",
+      error: unknown,
+      source: "inline" | "listener" | "none",
+      outcome: "interval" | "refused" | "timeout" | "offline" | "aborted" | "rejected" | "error",
     ) => {
       if (done) return;
       done = true;
@@ -449,17 +450,18 @@ export function waitForTimerStop(
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
       stopResult();
       stopQueue();
-      window.removeEventListener("offline", pending);
-      signal.removeEventListener("abort", pending);
+      window.removeEventListener("offline", onOffline);
+      signal.removeEventListener("abort", onAbort);
       recordPerf("timer-stop", performance.now() - started, {
-        path,
-        failed: error !== undefined,
+        source,
+        outcome,
       });
       if (error !== undefined) reject(error);
       else resolve(interval);
     };
-    const pending = () => finish(null);
-    const timeout = setTimeout(pending, 15000);
+    const onOffline = () => finish(null, undefined, "none", "offline");
+    const onAbort = () => finish(null, undefined, "none", "aborted");
+    const timeout = setTimeout(() => finish(null, undefined, "none", "timeout"), 15000);
     const openListeners = () => {
       if (done || listenersOpen) return;
       listenersOpen = true;
@@ -475,7 +477,7 @@ export function waitForTimerStop(
             belongs(uid);
             const interval: unknown = snap.get("interval");
             if (interval !== undefined) {
-              finish(decodeTimerInterval(interval));
+              finish(decodeTimerInterval(interval), undefined, "listener", "interval");
               return;
             }
             // Reader compatibility with receipts saved before interval projection.
@@ -485,15 +487,20 @@ export function waitForTimerStop(
               "entry" in response.result &&
               response.result.entry.endTime !== null
             )
-              finish({
-                start: new Date(response.result.entry.startTime).toISOString(),
-                end: new Date(response.result.entry.endTime).toISOString(),
-              });
+              finish(
+                {
+                  start: new Date(response.result.entry.startTime).toISOString(),
+                  end: new Date(response.result.entry.endTime).toISOString(),
+                },
+                undefined,
+                "listener",
+                "interval",
+              );
           } catch (error) {
-            finish(null, error);
+            finish(null, error, "listener", "error");
           }
         },
-        (error) => finish(null, error),
+        (error) => finish(null, error, "listener", "error"),
       );
       stopQueue = onSnapshot(
         doc(db, "users", uid, "timeTrackingQueue", operationId),
@@ -512,16 +519,18 @@ export function waitForTimerStop(
                 new Error(
                   "The remote stop needs review. Open Time tracking in settings before adding reading time.",
                 ),
+                "listener",
+                "refused",
               );
           } catch (error) {
-            finish(null, error);
+            finish(null, error, "listener", "error");
           }
         },
-        (error) => finish(null, error),
+        (error) => finish(null, error, "listener", "error"),
       );
     };
-    window.addEventListener("offline", pending);
-    signal.addEventListener("abort", pending);
+    window.addEventListener("offline", onOffline);
+    signal.addEventListener("abort", onAbort);
     if (delivery !== undefined) {
       void delivery.then((result) => {
         if (done) return;
@@ -531,12 +540,14 @@ export function waitForTimerStop(
             new Error(
               "The stop was refused. Open Time tracking in settings to recover the saved operation before adding reading time.",
             ),
+            "inline",
+            "rejected",
           );
           return;
         }
         if (result.state === "accepted" && result.outcome !== undefined) {
           if (result.outcome.interval !== undefined) {
-            finish(result.outcome.interval, undefined, "inline");
+            finish(result.outcome.interval, undefined, "inline", "interval");
             return;
           }
           if (["terminal", "paused"].includes(result.outcome.status)) {
@@ -546,6 +557,7 @@ export function waitForTimerStop(
                 "The remote stop needs review. Open Time tracking in settings before adding reading time.",
               ),
               "inline",
+              "refused",
             );
             return;
           }

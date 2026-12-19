@@ -16,8 +16,7 @@ export function takeColdStart(): boolean {
 // `phases` are consecutive and sum to about totalMs. `spans` time work that
 // runs concurrently inside one phase, so they overlap each other and the
 // phase that contains them.
-export function phaseTimer(event: string) {
-  const coldStart = takeColdStart();
+export function phaseTimer(event: string, coldStart = takeColdStart()) {
   const started = Date.now();
   let last = started;
   const phases: Record<string, number> = {};

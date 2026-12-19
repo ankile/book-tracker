@@ -1,7 +1,7 @@
 import { clearTimeout, setTimeout } from "node:timers";
 import { logger } from "firebase-functions";
 import { logIssue } from "./logging";
-import { phaseTimer } from "./phaseTiming";
+import { phaseTimer, takeColdStart } from "./phaseTiming";
 import { wireRecord } from "../../shared/time-tracking-api";
 import { getFirestore } from "firebase-admin/firestore";
 import type {
@@ -408,8 +408,9 @@ export async function acceptAndDeliver(
   intent: TimerIntent,
   expectedRunning: { key: string; version: string } | null,
   clock: RequestClock,
+  coldStart = takeColdStart(),
 ): Promise<InlineDelivery | null> {
-  const timing = phaseTimer("timetracking.accept_timing");
+  const timing = phaseTimer("timetracking.accept_timing", coldStart);
   const [claimed, token] = await Promise.all([
     timing.span(
       "transaction",
@@ -424,6 +425,7 @@ export async function acceptAndDeliver(
           uid,
           intent.operationId,
           claimed === null ? undefined : { ...claimed, token },
+          coldStart,
         )
       : null;
   timing.mark("deliver");
@@ -837,10 +839,11 @@ export async function processTimerQueue(
   uid: string,
   operationId: string,
   inline?: ClaimedRow & { token: string | null },
+  coldStart = takeColdStart(),
 ): Promise<InlineDelivery | null> {
   const p = paths(uid),
     ref = p.queues.doc(operationId),
-    timing = phaseTimer("timetracking.queue_timing");
+    timing = phaseTimer("timetracking.queue_timing", coldStart);
   const delivery: ClaimedRow | null =
     inline ??
     (await db.runTransaction(async (tx) => {

@@ -1484,27 +1484,32 @@ exports.search = callable.https.onCall(async (
   const uid = requireVerifiedUid(context);
   const request: CatalogSearchRequest = decodeCatalogSearchRequest(data, invalidArgument);
   await requireLiveUser(uid);
-  const mode = request.isbn13 !== undefined ? "isbn"
-    : request.externalId !== undefined ? "externalId"
-      : request.title !== undefined ? "title" : "empty";
+  let matchedBy: "isbn" | "externalId" | "title" | "none" = "none";
   let results: CatalogSearchResult[] = [];
   if (request.isbn13 !== undefined) {
     const exact = await exactIsbnResult(request.isbn13);
-    if (exact !== null) results = [exact];
+    if (exact !== null) {
+      results = [exact];
+      matchedBy = "isbn";
+    }
   }
   if (results.length === 0 && request.externalId !== undefined) {
     const exact = await exactExternalIdResult(request.externalId);
-    if (exact !== null) results = [exact];
+    if (exact !== null) {
+      results = [exact];
+      matchedBy = "externalId";
+    }
   }
   if (results.length === 0 && request.title !== undefined) {
     if (request.authorNames === undefined) {
       throw new Error("A decoded title search must carry its author names.");
     }
     results = await titleResults(request.title, request.authorNames);
+    if (results.length > 0) matchedBy = "title";
   }
   logger.info("catalog.search", {
     coldStart,
-    mode,
+    matchedBy,
     resultCount: results.length,
     durationMs: Date.now() - startedAt,
   });

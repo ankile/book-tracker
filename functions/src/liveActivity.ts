@@ -109,6 +109,7 @@ exports.report = functions
     secrets: APNS_SECRETS,
   })
   .https.onRequest(async (request, response) => {
+    const coldStart = takeColdStart();
     if (request.method !== "POST") {
       response.status(405).end();
       return;
@@ -118,7 +119,7 @@ exports.report = functions
       response.status(400).end();
       return;
     }
-    response.status(await applyReport(report, deps())).end();
+    response.status(await applyReport(report, deps(), coldStart)).end();
   });
 
 // Not redelivered: a redelivered start would re-push to every device that
@@ -137,6 +138,7 @@ exports.sync = onDocumentWritten(
     retry: false,
   },
   async (event) => {
+    const coldStart = takeColdStart();
     if (event.data === undefined) return;
     await syncClaimChange(
       event.params.uid,
@@ -144,6 +146,7 @@ exports.sync = onDocumentWritten(
       event.data.after.data(),
       Date.parse(event.time),
       deps(),
+      coldStart,
     );
   },
 );

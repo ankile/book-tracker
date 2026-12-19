@@ -92,7 +92,7 @@ export async function startTimerV2(input: {
           : await refusedStart(uid, intent.operationId);
       recordPerf("timer-start", performance.now() - started, {
         inline: outcome !== undefined,
-        refused: refused !== null && refused !== "unknown",
+        outcome: refused === null ? "started" : refused === "unknown" ? "unknown" : "refused",
       });
       if (refused === null || refused === "unknown") return;
       // Nothing started remotely and the receipt says so, so there is no

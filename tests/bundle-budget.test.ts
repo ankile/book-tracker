@@ -150,7 +150,7 @@ test('the production JavaScript bundle stays within its transfer budget', () => 
   // Total raised 420 -> 422 KiB for local performance telemetry in
   // launchReport() (recordPerf ring buffer plus timer start/stop,
   // word-estimates and history-listener lifecycle instrumentation; build
-  // measures 420.2 KiB across all chunks). Per-route entry and
+  // measures 420.3 KiB across all chunks). Per-route entry and
   // public-profile budgets are unchanged; no dependency was added.
   assert.ok(
     totalBytes <= 422 * 1024,

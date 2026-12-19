@@ -100,25 +100,29 @@ async function endActivity(
   environment: Environment,
   updateToken: string | null,
   stoppedAtMs: number,
-): Promise<void> {
-  if (updateToken === null) return;
+): Promise<boolean> {
+  if (updateToken === null) return false;
   // A dead update token needs no removal here: every caller is dropping
   // the activity entry that held it, or never stored it.
-  await send(deps, {
+  const result = await send(deps, {
     kind: "end",
     environment,
     token: updateToken,
     payload: endPayload(stoppedAtMs, deps.now()),
   });
+  return result.status === 200;
 }
 
 // 204 or 401; a malformed body never gets this far (400 in the endpoint).
-export async function applyReport(report: LiveActivityReport, deps: LiveActivityDeps): Promise<204 | 401> {
-  const coldStart = takeColdStart();
+export async function applyReport(
+  report: LiveActivityReport,
+  deps: LiveActivityDeps,
+  coldStart = takeColdStart(),
+): Promise<204 | 401> {
   const startedAt = Date.now();
   const logReport = (
     status: 204 | 401,
-    extra: {claimReadSkipped: boolean; lateCount: number; endedSinceCount: number},
+    extra: {claimReadSkipped: boolean | null; lateCount: number; endedSinceCount: number},
   ) => {
     logger.info("liveactivity.report", {
       coldStart,
@@ -134,12 +138,12 @@ export async function applyReport(report: LiveActivityReport, deps: LiveActivity
   const ref = devicesRef(report.uid).doc(report.deviceId);
   const snapshot = await ref.get();
   if (!snapshot.exists) {
-    logReport(401, {claimReadSkipped: true, lateCount: 0, endedSinceCount: 0});
+    logReport(401, {claimReadSkipped: null, lateCount: 0, endedSinceCount: 0});
     return 401;
   }
   const device = decodeDeviceRecord(snapshot.data());
   if (!deviceSecretMatches(report.secret, device.secretHash)) {
-    logReport(401, {claimReadSkipped: true, lateCount: 0, endedSinceCount: 0});
+    logReport(401, {claimReadSkipped: null, lateCount: 0, endedSinceCount: 0});
     return 401;
   }
   if (report.unregister) {
@@ -211,20 +215,38 @@ type StartOutcome =
   | "skipped_no_devices"
   | "stopped_during_wait"
   | "already_shown"
-  | "pushed";
+  | "no_push_token"
+  | "pushed"
+  | "push_rejected";
+
+interface StartSummary {
+  outcome: StartOutcome;
+  deviceCount: number;
+  attemptedCount: number;
+  pushedCount: number;
+  rejectedCount: number;
+}
+
+const EMPTY_START: StartSummary = {
+  outcome: "none",
+  deviceCount: 0,
+  attemptedCount: 0,
+  pushedCount: 0,
+  rejectedCount: 0,
+};
 
 async function startTimer(
   uid: string,
   timerId: string,
   deps: LiveActivityDeps,
-): Promise<{outcome: StartOutcome; deviceCount: number; pushedCount: number}> {
+): Promise<StartSummary> {
   // Web-only accounts have no registered iOS devices; skip the 6 s wait.
   const anyDevice = await devicesRef(uid).limit(1).get();
-  if (anyDevice.empty) return {outcome: "skipped_no_devices", deviceCount: 0, pushedCount: 0};
+  if (anyDevice.empty) return {...EMPTY_START, outcome: "skipped_no_devices"};
   await deps.wait(START_PUSH_DELAY_MS);
   const claimSnapshot = await claimRef(uid).get();
   if (shownTimerId(claimSnapshot.data()) !== timerId) {
-    return {outcome: "stopped_during_wait", deviceCount: 0, pushedCount: 0};
+    return {...EMPTY_START, outcome: "stopped_during_wait"};
   }
   const claim = decodeClaimV2(claimSnapshot.data());
   if (claim.state !== "active") throw new Error("A shown timer must be an active claim.");
@@ -241,41 +263,61 @@ async function startTimer(
     pageCount: book.pageCount,
     startedAtMs: Date.parse(claim.timer.start),
   };
+  let shownCount = 0;
+  let attemptedCount = 0;
   let pushedCount = 0;
   await Promise.all(devices.docs.map(async (snapshot: DocumentSnapshot) => {
     const device = decodeDeviceRecord(snapshot.data());
+    if (timerId in device.activities) {
+      shownCount += 1;
+      return;
+    }
     const token = device.pushToStartToken;
-    if (token === null || device.environment === null || timerId in device.activities) return;
-    pushedCount += 1;
+    if (token === null || device.environment === null) return;
+    attemptedCount += 1;
     const result = await send(deps, {
       kind: "start",
       environment: device.environment,
       token,
       payload: startPayload(attributes, deps.now()),
     });
+    if (result.status === 200) pushedCount += 1;
     if (deadToken(result)) await dropPushToStartToken(snapshot.ref, token);
   }));
+  const outcome: StartOutcome = pushedCount > 0 ? "pushed"
+    : attemptedCount > 0 ? "push_rejected"
+      : shownCount > 0 ? "already_shown" : "no_push_token";
   return {
-    outcome: pushedCount > 0 ? "pushed" : "already_shown",
+    outcome,
     deviceCount: devices.size,
+    attemptedCount,
     pushedCount,
+    rejectedCount: attemptedCount - pushedCount,
   };
 }
 
-async function endTimer(uid: string, timerId: string, stoppedAtMs: number, deps: LiveActivityDeps): Promise<number> {
+async function endTimer(
+  uid: string,
+  timerId: string,
+  stoppedAtMs: number,
+  deps: LiveActivityDeps,
+): Promise<{endedCount: number; endPushedCount: number}> {
   const devices = await devicesRef(uid).get();
   let endedCount = 0;
+  let endPushedCount = 0;
   await Promise.all(devices.docs.map(async (snapshot: DocumentSnapshot) => {
     const device = decodeDeviceRecord(snapshot.data());
     const activity = device.activities[timerId];
     if (activity === undefined) return;
     endedCount += 1;
     if (device.environment !== null) {
-      await endActivity(deps, device.environment, activity.updateToken, stoppedAtMs);
+      if (await endActivity(deps, device.environment, activity.updateToken, stoppedAtMs)) {
+        endPushedCount += 1;
+      }
     }
     await snapshot.ref.update({[activityPath(timerId)]: FieldValue.delete()});
   }));
-  return endedCount;
+  return {endedCount, endPushedCount};
 }
 
 // The sync trigger's whole decision, from the claim before and after a
@@ -286,24 +328,27 @@ export async function syncClaimChange(
   after: unknown,
   stoppedAtMs: number,
   deps: LiveActivityDeps,
+  coldStart = takeColdStart(),
 ): Promise<void> {
-  const coldStart = takeColdStart();
   const previous = shownTimerId(before);
   const next = shownTimerId(after);
   if (previous === next) return;
   const startedAt = Date.now();
-  const endedCount = previous !== null ? await endTimer(uid, previous, stoppedAtMs, deps) : 0;
-  const started = next !== null
-    ? await startTimer(uid, next, deps)
-    : {outcome: "none" as const, deviceCount: 0, pushedCount: 0};
+  const ended = previous !== null
+    ? await endTimer(uid, previous, stoppedAtMs, deps)
+    : {endedCount: 0, endPushedCount: 0};
+  const started = next !== null ? await startTimer(uid, next, deps) : EMPTY_START;
   logger.info("liveactivity.sync", {
     coldStart,
     endedPrevious: previous !== null,
-    endedCount,
+    endedCount: ended.endedCount,
+    endPushedCount: ended.endPushedCount,
     startedNext: next !== null,
     startOutcome: started.outcome,
     deviceCount: started.deviceCount,
+    attemptedCount: started.attemptedCount,
     pushedCount: started.pushedCount,
+    rejectedCount: started.rejectedCount,
     durationMs: Date.now() - startedAt,
   });
 }
