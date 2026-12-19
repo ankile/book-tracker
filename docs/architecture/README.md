@@ -80,10 +80,12 @@ deterministic SVG generator.
   other way round.
 - The published profile is a copy of the owner's reading statistics, written
   by the owner's own app. A change to books or sessions marks the copy as
-  behind; the app republishes it from whichever page is open, once the server
-  has confirmed the library it was computed from, and a page closed too soon
-  finishes at its next launch. Two devices open at once do not overwrite each
-  other's copy.
+  behind, and so does the first use of the app each day, because some
+  statistics move with the calendar. The app republishes the copy from
+  whichever page is open, once the server has confirmed the library it was
+  computed from, and a page closed too soon finishes at its next launch. Two
+  devices open at once do not overwrite each other's copy. The copy cannot
+  change while the owner's app is closed.
 - Backend services perform operations that require server-side authorization,
   protected configuration, or access to external integrations.
 - A shared catalog connects author, Work, and Edition identity while personal

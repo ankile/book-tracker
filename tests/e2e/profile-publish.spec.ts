@@ -103,7 +103,8 @@ test('a session logged on the reading list reaches the published profile without
     await expect.poll(async () => ((await profile.get()).get('days') as PublishedDay[]).length, { timeout: 30_000 }).toBe(2);
     expect(new URL(page.url()).pathname).toBe('/');
 
-    const after = (await profile.get()).data()!;
+    const landed = await profile.get();
+    const after = landed.data()!;
     const days = after.days as PublishedDay[];
     expect(days[0]).toEqual(published);
     expect(days[1]).toMatchObject({ pagesRead: 30, timeRead: 45, sessions: 1 });
@@ -115,20 +116,22 @@ test('a session logged on the reading list reaches the published profile without
     expect(after.public).toBe(false);
     expect([after.givenName, after.familyName]).toEqual(['Ada', 'Reader']);
     expect(after.links).toEqual([{ type: 'homepage', value: 'example.test' }]);
-    // Once it has published, the mark is gone and nothing more is written.
+    // That write was the last: the pass watches on for a while, sees its
+    // own echo and writes nothing more, then takes the mark away.
     await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), `profileStale:${uid}`), { timeout: 30_000 }).toBeNull();
-    const settledAt = ((await profile.get()).get('updatedAt') as Timestamp).toMillis();
+    expect((await profile.get()).updateTime?.isEqual(landed.updateTime!)).toBe(true);
+    // Nor does the next launch write, the same day with no mark.
     await page.reload();
     await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toBeVisible();
     await page.waitForTimeout(7_000);
-    expect(((await profile.get()).get('updatedAt') as Timestamp).toMillis()).toBe(settledAt);
+    expect((await profile.get()).updateTime?.isEqual(landed.updateTime!)).toBe(true);
   } finally {
     await auth.deleteUser(uid);
     await deleteApp(app);
   }
 });
 
-test('a mark left by a page that closed too soon is published at the next launch', async ({ page }) => {
+test('the first launch of a reading day publishes, and a later one only for a mark left behind', async ({ page }) => {
   requireLocalEmulators();
   const suffix = randomUUID();
   const uid = `profile-resume-${suffix}`;
@@ -157,7 +160,7 @@ test('a mark left by a page that closed too soon is published at the next launch
         pagesRead: 25, timeRead: 30, isbn: '', coverUrl: '', publisher: '', publishedDate: '',
         subjects: [], fiction: null, createdAt: now, updatedAt: now,
       }),
-      // Logged and acknowledged, but the page closed before it published.
+      // Logged on another device, or on a page that closed too soon.
       book.collection('updates').doc('unpublished').set({
         owner: user, book, type: 'reading', fromPage: 0, toPage: 25, pagesRead: 25, timeRead: 30,
         createdAt: now, updatedAt: now,
@@ -173,16 +176,28 @@ test('a mark left by a page that closed too soon is published at the next launch
       db.doc(`profileOwners/${uid}`).set({ username }),
     ]);
 
+    // Nothing on this device changed the library, but it is the day's
+    // first launch: the copy is brought in step.
     await login(page, email);
-    // Without a mark the launch publishes nothing, however far behind the
-    // copy is: nothing on this device changed the library.
-    await page.waitForTimeout(7_000);
-    expect((await profile.get()).get('days')).toEqual([]);
+    const publishedDays = async () => (await profile.get()).get('days') as PublishedDay[];
+    await expect.poll(async () => (await publishedDays()).length, { timeout: 30_000 }).toBe(1);
+    expect((await publishedDays())[0]).toMatchObject({ pagesRead: 25, timeRead: 30, sessions: 1 });
+    expect(new URL(page.url()).pathname).toBe('/');
+    await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), `profileStale:${uid}`), { timeout: 30_000 }).toBeNull();
 
+    // The copy falls behind again. A second launch the same day, with no
+    // mark, does not load the library to find out.
+    await profile.update({ days: [] });
+    await page.reload();
+    await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toBeVisible();
+    await page.waitForTimeout(7_000);
+    expect(await publishedDays()).toEqual([]);
+
+    // A mark left by a page that closed before it published is served.
     await page.evaluate((key) => localStorage.setItem(key, 'left-by-the-last-visit'), `profileStale:${uid}`);
     await page.reload();
-    await expect.poll(async () => ((await profile.get()).get('days') as PublishedDay[]).length, { timeout: 30_000 }).toBe(1);
-    expect(((await profile.get()).get('days') as PublishedDay[])[0]).toMatchObject({ pagesRead: 25, timeRead: 30, sessions: 1 });
+    await expect.poll(async () => (await publishedDays()).length, { timeout: 30_000 }).toBe(1);
+    expect((await publishedDays())[0]).toMatchObject({ pagesRead: 25, timeRead: 30, sessions: 1 });
     expect(new URL(page.url()).pathname).toBe('/');
   } finally {
     await auth.deleteUser(uid);

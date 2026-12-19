@@ -137,11 +137,11 @@ test('db.ts listens to the windowed sessions through the query the rules test ru
 
 test('/me edits an existing profile with fresh stats or none, and creates only from a confirmed "no profile"', () => {
   const me = source('src/routes/me/+page.svelte');
-  assert.match(me, /return profileEditPayload\(syncInputsConfirmed, \(\) => buildProfilePayload\(books, sessionDays, profileRecords\)\);/);
+  assert.match(me, /return profileEditPayload\(syncInputsConfirmed, \(\) => statisticsOf\(books\)\);/);
   // Only creating a profile (born private) builds stats directly; every
   // write to an existing one goes through editPayload.
-  assert.equal(me.match(/\.\.\.buildProfilePayload\(/g)?.length, 1);
-  assert.match(me, /await Database\.createProfile\(\{[^}]*\.\.\.buildProfilePayload\(books, sessionDays, profileRecords\),\s*\}\);/);
+  assert.equal(me.match(/\.\.\.statisticsOf\(/g)?.length, 1);
+  assert.match(me, /await Database\.createProfile\(\{[^}]*\.\.\.statisticsOf\(books\),\s*\}\);/);
   assert.equal(me.match(/payload: editPayload\(books\),/g)?.length, 3);
   assert.doesNotMatch(me, /\.\.\.editPayload\(/);
   // A "no profile" from the cache is no proof: the create waits for the

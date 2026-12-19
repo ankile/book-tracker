@@ -19,8 +19,8 @@
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
   import { selectableAuthors } from '$lib/utils/authors.ts';
-  import { analyticsBooksOf, momentumOn, publishedRecords } from '$lib/utils/profilePayload.ts';
-  import { holdProfilePublishing } from '$lib/utils/profileStale.ts';
+  import { analyticsBooksOf, momentumOn, publishedRecords, sessionsOfBooks } from '$lib/utils/profilePayload.ts';
+  import { holdProfilePublishing, markProfileStale } from '$lib/utils/profileStale.ts';
   import {
     computeStats,
     computeBooksByYear,
@@ -30,6 +30,7 @@
     profileInputsConfirmed,
     profilePayloadKey,
     profileSyncStep,
+    readingDayEnd,
     USERNAME_PATTERN,
   } from '$lib/utils/stats.ts';
   import {
@@ -110,21 +111,24 @@
       return unsubscribe;
     }
   });
+  // What the statistics read: a deleted book's sessions are left out at
+  // once, before the server removes them (sessionsOfBooks).
+  const librarySessions = $derived(sessionsOfBooks(allSessions ?? [], allBooks ?? []));
   // aggregateSessionsByDay filters to reading-only itself, so the heatmap
   // and published day totals ignore the page-only 'update' docs the
   // widened listener now carries.
-  const sessionDays = $derived(aggregateSessionsByDay(allSessions ?? []));
+  const sessionDays = $derived(aggregateSessionsByDay(librarySessions));
 
   // Finish dates come from each book's own finishedAt stamp (finishedDateOf
   // in utils/stats.ts), never from its sessions. timelines and months are
   // computed once here and passed to the sections — each is a full pass
   // over ~3.5k session docs.
-  const timelines = $derived(buildBookTimelines(allSessions ?? []));
-  const months = $derived(monthlyAggregates(allSessions ?? []));
+  const timelines = $derived(buildBookTimelines(librarySessions));
+  const months = $derived(monthlyAggregates(librarySessions));
   // Computed once here: the records tiles and the published profile both
   // read them.
-  const momentum = $derived(momentumOn(allSessions ?? [], new Date()));
-  const superlatives = $derived(computeSuperlatives(allSessions ?? [], analyticsBooks, timelines));
+  const momentum = $derived(momentumOn(librarySessions, new Date()));
+  const superlatives = $derived(computeSuperlatives(librarySessions, analyticsBooks, timelines));
   const profileRecords = $derived(publishedRecords(momentum, superlatives));
 
   // Books whose metadata cannot be filled in without a human: no ISBN, or
@@ -156,7 +160,7 @@
   });
 
   // Statistics (shared with the public-profile payload, see utils/stats.ts)
-  const stats = $derived(computeStats(analyticsBooks));
+  const stats = $derived(computeStats(analyticsBooks, readingDayEnd(new Date())));
   const booksByYear = $derived(computeBooksByYear(analyticsBooks));
 
   // Extract username from email
@@ -312,7 +316,7 @@
         // explicit visibility checkbox below.
         await Database.createProfile({
           userId: currentUser.uid, username: chosenSlug, ...names, links: [],
-          isPublic: false, ...buildProfilePayload(books, sessionDays, profileRecords),
+          isPublic: false, ...statisticsOf(books),
         });
       } else if (chosenSlug === myProfile.username) {
         await Database.updateProfile({
@@ -367,11 +371,17 @@
     }
   }
 
+  // The published statistics, dated like the publisher's
+  // (libraryProfilePayload): as of the end of the reading day.
+  function statisticsOf(books: typeof analyticsBooks): ProfilePayload {
+    return buildProfilePayload(books, sessionDays, profileRecords, readingDayEnd(new Date()));
+  }
+
   // The stats an explicit edit of an existing profile writes: fresh from
   // server-confirmed inputs, else none, leaving the server's stats alone
   // (profileEditPayload).
   function editPayload(books: typeof analyticsBooks): ProfilePayload | null {
-    return profileEditPayload(syncInputsConfirmed, () => buildProfilePayload(books, sessionDays, profileRecords));
+    return profileEditPayload(syncInputsConfirmed, () => statisticsOf(books));
   }
 
   // An update of the current profile writing only what an immediate-write
@@ -578,13 +588,18 @@
   $effect(() => {
     if (!userId || !syncInputsConfirmed) return;
     if (!myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined) return;
-    const payload = buildProfilePayload(analyticsBooks, sessionDays, profileRecords);
+    const payload = statisticsOf(analyticsBooks);
     const step = profileSyncStep(myProfile, payload, settledPayload);
     settledPayload = step.settled;
     if (!step.write) return;
     const key = profilePayloadKey(payload);
+    const uid = userId;
     void persistProfileWithFeedback().then((saved) => {
       if (saved) settledPayload = key;
+      // A refused write is not tried again from here: its own echo already
+      // read as in step. The mark hands it to the publisher, which tries
+      // once this page closes, and at the next launch.
+      else markProfileStale(uid);
     });
   });
 </script>
@@ -1433,10 +1448,10 @@
 
     <ReadingHeatmap days={sessionDays} />
     <SuperlativesRow {momentum} {superlatives} />
-    <SpeedSection sessions={allSessions ?? []} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
-    <ClockSection sessions={allSessions ?? []} />
+    <SpeedSection sessions={librarySessions} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
+    <ClockSection sessions={librarySessions} />
     <CadenceSection {months} />
-    <ProgressSection sessions={allSessions ?? []} books={analyticsBooks} {timelines} />
+    <ProgressSection sessions={librarySessions} books={analyticsBooks} {timelines} />
     <AuthorLeaderboardSection books={analyticsBooks} authors={selectableAuthors(authorList ?? [])} />
 
     {#if booksByYear.length > 0}

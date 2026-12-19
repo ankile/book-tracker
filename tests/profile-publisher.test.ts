@@ -5,7 +5,7 @@ import type { Author } from '../src/lib/interfaces/author.ts';
 import type { TimestampLike } from '../src/lib/interfaces/common.ts';
 import type { ProfilePayload } from '../src/lib/interfaces/profile.ts';
 import type { ReadingUpdateView } from '../src/lib/interfaces/reading.ts';
-import { libraryProfilePayload, momentumOn, type ProfileBookView } from '../src/lib/utils/profilePayload.ts';
+import { libraryProfilePayload, momentumOn, sessionsOfBooks, type ProfileBookView } from '../src/lib/utils/profilePayload.ts';
 import {
   CONFIRM_TIMEOUT_MS,
   SETTLE_MS,
@@ -19,6 +19,7 @@ import {
   forgetProfileStaleMarks,
   holdProfilePublishing,
   markProfileStale,
+  markProfileStaleDaily,
   onProfileChangeLanded,
   onProfilePublishingReleased,
   profileChangeLanded,
@@ -118,14 +119,39 @@ test('the publisher and /me build the published statistics from the same pieces'
   assert.deepEqual(payload.records?.superlatives.longestSession, { minutes: 60 }, 'no title, no date');
   assert.equal(libraryProfilePayload(BOOKS, [], AUTHORS, NOON).records, null);
 
-  // The same at any hour of the day, so a second look writes nothing.
+  // Books a year is dated like momentum, by the end of the reading day
+  // (13 March, 63.5 days after the first finish), not by the clock: 5.8 as
+  // of that noon's own midnight, and about 1 on the day this was written.
+  assert.equal(payload.stats.booksPerYear, 5.7);
+  // So the whole payload is the same at any hour of the reading day, past
+  // midnight too, and a second look writes nothing.
+  assert.deepEqual(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, new Date('2026-03-12T03:00:00')), payload);
+  assert.deepEqual(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, new Date('2026-03-13T02:59:00')), payload);
   assert.ok(profilePayloadEqual(profileOf(payload), libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, new Date('2026-03-12T23:00:00'))));
+
+  // A deleted book's sessions are out of every statistic at once, before
+  // the server removes them: the pass does not have to outlive that.
+  const kept = [BOOKS[0]];
+  assert.deepEqual(sessionsOfBooks(SESSIONS, kept), SESSIONS.slice(0, 2));
+  assert.deepEqual(sessionsOfBooks(SESSIONS, []), []);
+  const deleted = libraryProfilePayload(kept, SESSIONS, AUTHORS, NOON);
+  assert.deepEqual(deleted, libraryProfilePayload(kept, SESSIONS.slice(0, 2), AUTHORS, NOON));
+  assert.deepEqual(deleted.days.map((day) => day.day), ['2026-01-05', '2026-01-06']);
+  assert.notDeepEqual(deleted.records?.momentum, payload.records?.momentum);
 
   const me = source('src/routes/me/+page.svelte');
   assert.match(me, /const analyticsBooks = \$derived\(analyticsBooksOf\(allBooks \?\? \[\], authorList\)\);/);
-  assert.match(me, /const momentum = \$derived\(momentumOn\(allSessions \?\? \[\], new Date\(\)\)\);/);
+  assert.match(me, /const librarySessions = \$derived\(sessionsOfBooks\(allSessions \?\? \[\], allBooks \?\? \[\]\)\);/);
+  assert.match(me, /const sessionDays = \$derived\(aggregateSessionsByDay\(librarySessions\)\);/);
+  assert.match(me, /const momentum = \$derived\(momentumOn\(librarySessions, new Date\(\)\)\);/);
+  assert.match(me, /const superlatives = \$derived\(computeSuperlatives\(librarySessions, analyticsBooks, timelines\)\);/);
   assert.match(me, /const profileRecords = \$derived\(publishedRecords\(momentum, superlatives\)\);/);
-  assert.match(me, /buildProfilePayload\(analyticsBooks, sessionDays, profileRecords\)/);
+  assert.match(me, /return buildProfilePayload\(books, sessionDays, profileRecords, readingDayEnd\(new Date\(\)\)\);/);
+  // Every statistic /me publishes goes through that one function, and
+  // nothing on the page reads the unfiltered history.
+  assert.equal(me.split('buildProfilePayload(').length - 1, 1);
+  assert.equal(me.split('statisticsOf(').length - 1, 4);
+  assert.equal(me.split('allSessions ?? []').length - 1, 1);
 });
 
 test('a device writes only statistics that changed since it last saw them published', () => {
@@ -166,7 +192,9 @@ test('a device writes only statistics that changed since it last saw them publis
   const me = source('src/routes/me/+page.svelte');
   const effect = me.slice(me.indexOf('let settledPayload: string | null = null;'));
   assert.match(effect, /const step = profileSyncStep\(myProfile, payload, settledPayload\);\s*settledPayload = step\.settled;\s*if \(!step\.write\) return;/);
-  assert.match(effect, /persistProfileWithFeedback\(\)\.then\(\(saved\) => \{\s*if \(saved\) settledPayload = key;/);
+  // A refused write leaves the mark: its optimistic echo already read as
+  // in step, so nothing else would try it again.
+  assert.match(effect, /const uid = userId;\s*void persistProfileWithFeedback\(\)\.then\(\(saved\) => \{\s*if \(saved\) settledPayload = key;[\s\S]{0,300}else markProfileStale\(uid\);\s*\}\);/);
 });
 
 test('the stale mark survives until a publish that covered it, per account', () => {
@@ -186,12 +214,30 @@ test('the stale mark survives until a publish that covered it, per account', () 
   clearProfileStale('owner', second!, store);
   assert.equal(profileStaleMark('owner', store), null);
 
-  // Sign-out forgets every account's mark and nothing else.
-  markProfileStale('owner', store);
-  markProfileStale('someone-else', store);
+  // The first use of each reading day leaves a mark with no write behind
+  // it; later the same day it does not, published or not.
+  markProfileStaleDaily('owner', '2026-03-13T03:00', store);
+  const daily = profileStaleMark('owner', store);
+  assert.ok(daily);
+  assert.equal(profileStaleMark('someone-else', store), null);
+  markProfileStaleDaily('owner', '2026-03-13T03:00', store);
+  assert.equal(profileStaleMark('owner', store), daily);
+  clearProfileStale('owner', daily, store);
+  markProfileStaleDaily('owner', '2026-03-13T03:00', store);
+  assert.equal(profileStaleMark('owner', store), null);
+  markProfileStaleDaily('owner', '2026-03-14T03:00', store);
+  assert.ok(profileStaleMark('owner', store));
+  markProfileStaleDaily('someone-else', '2026-03-14T03:00', store);
+  assert.ok(profileStaleMark('someone-else', store));
+
+  // Sign-out forgets every account's mark and day, and nothing else: the
+  // next sign-in is a first use again.
   store.setItem('togglStuckReported:owner', '1');
+  assert.equal(store.values.size, 5);
   forgetProfileStaleMarks(store);
   assert.deepEqual([...store.values.keys()], ['togglStuckReported:owner']);
+  markProfileStaleDaily('owner', '2026-03-14T03:00', store);
+  assert.ok(profileStaleMark('owner', store));
   assert.match(source('src/lib/firebase/db.ts'), /export async function clearLocalData\(\)[\s\S]{0,400}forgetProfileStaleMarks\(\);/);
 });
 
@@ -246,7 +292,9 @@ test('a snapshot that lands in pieces is delivered once, whole', async () => {
   await Promise.resolve();
   assert.equal(seen.length, 2);
   assert.equal(subscribed, 0);
-  assert.match(source('src/lib/profile-publish.ts'), /watch: \(listener\) => wholeSnapshots\(inputs\.subscribe, listener\),/);
+  // The library's listeners deliver one write a task apart, so the app
+  // gathers them for longer than a microtask.
+  assert.match(source('src/lib/profile-publish.ts'), /watch: \(listener\) => wholeSnapshots\(inputs\.subscribe, listener, \(run\) => \{\s*setTimeout\(run, GATHER_MS\);\s*\}\),/);
 });
 
 function harness(initial: Partial<ProfileInputs> & { profileConfirmed?: boolean } = {}) {
@@ -380,10 +428,11 @@ test('a marked library is published once the server confirms it, and the mark is
   assert.equal(run.state.published.length, 1);
   assert.equal(run.state.published[0].username, 'reader');
   assert.deepEqual(run.state.published[0].payload, libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NOON));
-  assert.equal(run.timer().ms, SETTLE_MS);
+  assert.equal(run.timer().ms, CONFIRM_TIMEOUT_MS, 'the write has its own deadline');
 
   // The listener echoes the write; nothing more is written.
   await run.acknowledge();
+  assert.equal(run.timer().ms, SETTLE_MS);
   run.emit({ profile: profileOf(run.state.published[0].payload) });
   assert.equal(run.state.published.length, 1);
 
@@ -454,8 +503,8 @@ test('changes that arrive during a pass are published by it', async () => {
   run.publisher.request();
   assert.equal(run.state.published.length, 1);
 
-  // A book's sessions go a moment after the book: the library moves while
-  // the first write is still in flight, then again after it.
+  // A second change right after the first: the library moves while the
+  // first write is still in flight.
   const fewer = SESSIONS.slice(0, 2);
   run.state.mark = 'mark-2';
   run.emit({ sessions: fewer });
@@ -488,15 +537,24 @@ test('a mark left after the last look starts another pass', () => {
   assert.equal(run.state.subscriptions, 2);
 });
 
-test('the settle window does not close on a write in flight, and a failed write keeps the mark', async () => {
+test('a write the server does not take in time, or refuses, ends the pass and keeps the mark', async () => {
   const run = harness();
   run.publisher.request();
+  const deadline = run.timer();
+  assert.equal(deadline.ms, CONFIRM_TIMEOUT_MS);
+  // Snapshots during the write do not push its deadline out.
+  run.emit({ sessions: SESSIONS.slice(0, 2) });
+  assert.equal(run.timer(), deadline);
   run.fire();
-  assert.equal(run.state.watchers, 1, 'still watching: the write has not landed');
-  assert.deepEqual(run.state.cleared, []);
+  assert.equal(run.state.watchers + run.state.profileWatchers, 0, 'the connection dropped under the write: no listener is left open');
+  assert.deepEqual(run.state.cleared, [], 'nothing vouches for a write still in flight');
+  assert.equal(run.state.mark, 'mark-1');
+  // It lands after all, long after: the pass is over and stays over.
   await run.acknowledge();
-  run.fire();
-  assert.deepEqual(run.state.cleared, ['mark-1']);
+  assert.equal(run.state.published.length, 1);
+  assert.equal(run.state.watchers, 0);
+  assert.equal(run.state.timers.filter((timer) => timer.live).length, 0);
+  assert.deepEqual(run.state.cleared, []);
 
   const failing = harness();
   failing.publisher.request();
@@ -556,6 +614,23 @@ test('every write that changes the statistics marks the profile, and the app pub
     'updateBook',
     'updateReadingSession',
   ]);
+  // Every reported writer is on one list or the other, so a new one has to
+  // be placed: these change no published statistic (the profile's own
+  // writes, and the reading plan).
+  const writers = [...db.matchAll(/^Database\.(\w+) = reportWriteFailures\(/gm)].map((match) => match[1]);
+  assert.deepEqual(writers.filter((name) => !wrapped.includes(name)).sort(), [
+    'addPlannedEntry',
+    'addProfileLink',
+    'deleteProfile',
+    'disableProfileDiscovery',
+    'enableProfileDiscovery',
+    'removePlannedEntry',
+    'setReadingPlanScenario',
+    'updatePlannedEntry',
+    'updateProfile',
+    'writePlanEntries',
+  ]);
+  assert.deepEqual(wrapped.filter((name) => !writers.includes(name)), []);
   // Marked before the write is queued, announced once it is acknowledged,
   // and a write that throws before it is queued still throws synchronously.
   const wrapper = db.slice(db.indexOf('function refreshesProfile'), db.indexOf('Database.addPageUpdate = refreshesProfile'));
@@ -586,8 +661,14 @@ test('every write that changes the statistics marks the profile, and the app pub
   assert.match(wiring, /confirmed: profileInputsConfirmed\(states\)/);
   // Stats only: no names, links or visibility ride along.
   assert.match(wiring, /Database\.updateProfile\(\{ userId: uid, username, edits: \{\}, payload \}\)/);
-  assert.match(wiring, /if \(navigator\.onLine && auth\.currentUser\?\.uid === uid\) publisher\.request\(\);/);
+  // Own account, online; the day's first use is a mark of its own.
+  assert.match(wiring, /const request = \(\) => \{\s*if \(!navigator\.onLine \|\| auth\.currentUser\?\.uid !== uid\) return;\s*markProfileStaleDaily\(uid, readingDayEnd\(new Date\(\)\)\.toISOString\(\)\);\s*publisher\.request\(\);\s*\};/);
   assert.match(wiring, /window\.addEventListener\('online', request\);/);
+  // A phone resumes the app far more often than it launches it.
+  assert.match(wiring, /const resumed = \(\) => \{\s*if \(document\.visibilityState === 'visible'\) request\(\);\s*\};/);
+  assert.match(wiring, /document\.addEventListener\('visibilitychange', resumed\);/);
+  assert.match(wiring, /document\.removeEventListener\('visibilitychange', resumed\);/);
+  assert.match(wiring, /const launch = setTimeout\(request, LAUNCH_DELAY_MS\);/);
   assert.match(wiring, /onProfilePublishingReleased\(request\)/);
   assert.match(wiring, /if \(changed === uid\) request\(\);/);
 

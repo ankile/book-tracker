@@ -11,6 +11,7 @@
 // module that reads them without a cycle.
 
 const PREFIX = 'profileStale:';
+const DAY_PREFIX = 'profileStaleDay:';
 
 type MarkStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -18,6 +19,21 @@ type MarkStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 // run from the one it started with.
 export function markProfileStale(uid: string, storage: MarkStorage = localStorage): void {
   storage.setItem(PREFIX + uid, crypto.randomUUID());
+}
+
+// Not every change is a write from this device. The last 30 days' pace and
+// books a year move with the calendar, the server changes the library on
+// its own (a merged author), and a sign-out forgets the marks. So the first
+// time the app is in use on each reading day leaves a mark as well: `day`
+// names that day, and a second call with the same one does nothing.
+export function markProfileStaleDaily(
+  uid: string,
+  day: string,
+  storage: MarkStorage = localStorage,
+): void {
+  if (storage.getItem(DAY_PREFIX + uid) === day) return;
+  storage.setItem(DAY_PREFIX + uid, day);
+  markProfileStale(uid, storage);
 }
 
 export function profileStaleMark(uid: string, storage: MarkStorage = localStorage): string | null {
@@ -34,7 +50,7 @@ export function forgetProfileStaleMarks(storage: Pick<Storage, 'key' | 'length' 
   const keys: string[] = [];
   for (let index = 0; index < storage.length; index += 1) {
     const key = storage.key(index);
-    if (key !== null && key.startsWith(PREFIX)) keys.push(key);
+    if (key !== null && (key.startsWith(PREFIX) || key.startsWith(DAY_PREFIX))) keys.push(key);
   }
   for (const key of keys) storage.removeItem(key);
 }

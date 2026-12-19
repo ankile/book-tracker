@@ -33,7 +33,8 @@ export interface BooksByYearRow<T extends YearBookView = YearBookView> {
   newAuthors: number;
 }
 
-export function computeStats(allBooks: readonly StatsBookView[]): LibraryStats {
+// `now` dates the one statistic that moves with the calendar, books a year.
+export function computeStats(allBooks: readonly StatsBookView[], now: Date = new Date()): LibraryStats {
   const finishedBooks = allBooks.filter((book) => book.finished);
   const readingBooks = allBooks.filter((book) => !book.finished);
   const totalTimeRead = allBooks.reduce((sum, book) => sum + book.timeRead, 0);
@@ -49,7 +50,6 @@ export function computeStats(allBooks: readonly StatsBookView[]): LibraryStats {
   let booksPerYear: number | string = 0;
   const firstFinished = finishedDates[0];
   if (firstFinished !== undefined) {
-    const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const yearsSinceFirst = Math.max(
       (today.getTime() - firstFinished.getTime()) / (1000 * 60 * 60 * 24 * 365),
@@ -195,8 +195,9 @@ export function buildProfilePayload<T extends YearBookView>(
   allBooks: readonly T[],
   sessionDays: readonly ProfileDay[] = [],
   records: ProfileRecords | null = null,
+  now: Date = new Date(),
 ): ProfilePayload {
-  const stats = computeStats(allBooks);
+  const stats = computeStats(allBooks, now);
   const authors = new Set(allBooks.flatMap((book) => [...book.authorIds])).size;
   return {
     days: sessionDays.slice(-PROFILE_MAX_DAYS),

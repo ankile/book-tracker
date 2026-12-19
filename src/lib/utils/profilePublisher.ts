@@ -16,13 +16,12 @@ import { profilePayloadKey, profileSyncStep } from './stats.ts';
 // Firestore-free so tests can drive it; profile-publish.ts binds it to the
 // app's stores.
 
-// How long a pass waits for the server to confirm the library. Offline, or
-// with a dead listener, it never does: the pass ends and the mark stays for
-// the next launch.
+// How long a pass waits for the server: to confirm the library, and to
+// take a write. Offline, or with a dead listener, it never does: the pass
+// ends, its listeners with it, and the mark stays for the next attempt.
 export const CONFIRM_TIMEOUT_MS = 60_000;
-// How long a pass keeps watching after its last look. One change can arrive
-// in pieces: deleting a book removes its sessions a moment later, from the
-// server.
+// How long a pass keeps watching after its last look, for a second change
+// made right after the first.
 export const SETTLE_MS = 15_000;
 
 // The published copy as the listener decoded it: its statistics are
@@ -116,15 +115,20 @@ export function createProfilePublisher(deps: ProfilePublisherDeps): ProfilePubli
       if (books === undefined || sessions === undefined || authors === undefined || profile === undefined) return;
       // This look reads everything written up to the mark now in place.
       covered = deps.mark();
+      // A write in flight runs on its own deadline, and looks again when
+      // it lands.
+      if (writing) return;
       deps.clearTimer(timer);
       timer = deps.setTimer(() => finish(), SETTLE_MS);
-      if (profile === null || writing) return;
+      if (profile === null) return;
       const payload = libraryProfilePayload(books, sessions, authors, deps.now());
       const step = profileSyncStep(profile, payload, settled);
       settled = step.settled;
       if (!step.write) return;
       const key = profilePayloadKey(payload);
       writing = true;
+      deps.clearTimer(timer);
+      timer = deps.setTimer(() => finish(), CONFIRM_TIMEOUT_MS);
       deps.publish(profile.username, payload).then(
         () => {
           writing = false;
@@ -133,7 +137,7 @@ export function createProfilePublisher(deps: ProfilePublisherDeps): ProfilePubli
           if (!ended) look();
         },
         // Reported where it was written (Database.updateProfile). The pass
-        // ends without retrying, and the mark stays for the next launch.
+        // ends without retrying, and the mark stays for the next attempt.
         () => {
           writing = false;
           end();
@@ -182,12 +186,9 @@ export function createProfilePublisher(deps: ProfilePublisherDeps): ProfilePubli
 
     function finish(): void {
       if (ended) return;
-      if (writing) {
-        timer = deps.setTimer(() => finish(), SETTLE_MS);
-        return;
-      }
       end();
-      if (covered === null) return;
+      // No look yet, or a write the server has not taken: the mark stays.
+      if (covered === null || writing) return;
       deps.clear(covered);
       // A mark left after the last look is a change this pass did not read.
       request();

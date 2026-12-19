@@ -33,6 +33,17 @@ export function analyticsBooksOf<T extends AuthorshipBookView>(
   }));
 }
 
+// A deleted book's sessions are removed a moment later, by the server
+// (the deletebookupdates trigger). The statistics leave them out at once,
+// so what is published does not depend on a pass outliving that trigger.
+export function sessionsOfBooks<S extends BookUpdateView>(
+  sessions: readonly S[],
+  books: readonly { id: string }[],
+): S[] {
+  const ids = new Set(books.map((book) => book.id));
+  return sessions.filter((session) => ids.has(session.book.id));
+}
+
 // What of the records is published: no titles and no dates of sessions.
 export function publishedRecords(
   momentum: Momentum | null,
@@ -65,15 +76,17 @@ export function momentumOn(sessions: readonly BookUpdateView[], now: Date): Mome
 
 export function libraryProfilePayload(
   books: readonly ProfileBookView[],
-  sessions: readonly BookUpdateView[],
+  history: readonly BookUpdateView[],
   authors: readonly Author[],
   now: Date,
 ): ProfilePayload {
   const analyticsBooks = analyticsBooksOf(books, authors);
+  const sessions = sessionsOfBooks(history, books);
   const superlatives = computeSuperlatives(sessions, analyticsBooks, buildBookTimelines(sessions));
   return buildProfilePayload(
     analyticsBooks,
     aggregateSessionsByDay(sessions),
     publishedRecords(momentumOn(sessions, now), superlatives),
+    readingDayEnd(now),
   );
 }
