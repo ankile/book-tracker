@@ -63,11 +63,6 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
       const { deviceId } = await helloOnce(shell);
       const { secret } = (await registerLiveActivityDevice({ deviceId })).data;
       if (!stopped) await post(shell, { type: 'register', uid, secret });
-    } catch (error) {
-      // Allow the next timer snapshot to retry registration if it failed while
-      // an earlier timer publish was suppressed or already marked published.
-      lastPublishedPayload = undefined;
-      throw error;
     } finally {
       registering = false;
     }
@@ -109,25 +104,11 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
   let watchedBookId: string | null = null;
   let stopBook: Unsubscribe | undefined;
   let stopClaim: Unsubscribe | undefined;
-  let lastPublishedPayload: string | undefined;
   const publish = () => {
     if (shown === undefined || (shown !== null && book === undefined)) return;
-    const payload = timerPayload(shown, book ?? null, startOnThisDevice);
-    const key = JSON.stringify(payload);
-    if (key === lastPublishedPayload) return;
-    lastPublishedPayload = key;
-    void post(shell, { type: 'timer', uid, timer: payload })
-      .then((reply) => {
-        const { registeredUid } = decodeTimerReply(reply);
-        if (registeredUid !== uid && lastPublishedPayload === key) {
-          lastPublishedPayload = undefined;
-        }
-        return ensureRegistered(registeredUid);
-      })
-      .catch((error: unknown) => {
-        if (lastPublishedPayload === key) lastPublishedPayload = undefined;
-        failed(error);
-      });
+    void post(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null, startOnThisDevice) })
+      .then((reply) => ensureRegistered(decodeTimerReply(reply).registeredUid))
+      .catch(failed);
   };
   const watch = () => {
     stopClaim = onSnapshot(doc(db, 'users', uid, 'timerLifecycle', 'current'), { includeMetadataChanges: true }, (snap) => {
@@ -162,7 +143,6 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
     shown = undefined;
     book = undefined;
     watchedBookId = null;
-    lastPublishedPayload = undefined;
     claimShows(undefined);
   };
 

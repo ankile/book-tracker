@@ -106,13 +106,12 @@ if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
 // the UI awaits on a tap, whose repeat is safe, get a bounded deadline: a
 // warm call answers in about a second and a cold one in about three, so ten
 // seconds only cuts off requests that were not coming back. accept is safe to
-// time out because the saved outbox row replays the same operation ID,
-// acknowledge because acknowledging a resolved row again changes nothing, and
-// registerLiveActivityDevice because re-registering idempotently replaces the
-// device secret. Writes whose repeat is not idempotent (catalog creates,
-// connection changes, auth-applenative, and the settings recovery actions
-// other than acknowledge) keep the SDK default: a client-side deadline would
-// report a failure for a write that may still land.
+// time out because the saved outbox row replays the same operation ID, and
+// acknowledge because acknowledging a resolved row again changes nothing.
+// Writes whose repeat is not idempotent (catalog creates, connection
+// changes, liveactivity-registerdevice, auth-applenative, and the settings
+// recovery actions other than acknowledge) keep the SDK default: a client-side
+// deadline would report a failure for a write that may still land.
 export const INTERACTIVE_TIMEOUT_MS = 10_000;
 // The background sweep needs no answer, but recovery holds its run guard
 // while it waits, which would skip foreground and reconnect passes.
@@ -123,7 +122,7 @@ export const togglSaveToken = httpsCallable<{ token: string }, TogglConfigRespon
 export const togglClearToken = httpsCallable<Record<string, never>, { cleared: true }>(fns, 'toggl-cleartoken');
 export const adminOverview = httpsCallable<Record<string, never>, AdminOverview>(fns, 'admin-overview');
 export const lookupIsbn = httpsCallable<{ isbn: string }, { volume: GoogleVolumeInfo | null }>(fns, 'booksapi-lookupisbn', interactive);
-export const registerLiveActivityDevice = httpsCallable<{ deviceId: string }, { secret: string }>(fns, 'liveactivity-registerdevice', interactive);
+export const registerLiveActivityDevice = httpsCallable<{ deviceId: string }, { secret: string }>(fns, 'liveactivity-registerdevice');
 export const reportIssue = httpsCallable<IssueReport, { recorded: true }>(fns, 'telemetry-reportissue');
 
 // The iPhone shell's Apple credential, checked server-side

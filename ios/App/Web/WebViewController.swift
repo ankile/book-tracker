@@ -29,7 +29,7 @@ final class WebViewController: UIViewController {
     private var hasLoadedPage = false
     private var needsReloadAfterTermination = false
     private var recentTerminationDates: [Date] = []
-    private var foregroundObserver: NSObjectProtocol?
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     private static let terminationWindowSeconds: TimeInterval = 15
     private static let maxTerminationsPerWindow = 3
@@ -42,7 +42,7 @@ final class WebViewController: UIViewController {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     deinit {
-        if let observer = foregroundObserver {
+        for observer in lifecycleObservers {
             NotificationCenter.default.removeObserver(observer)
         }
         if let webView {
@@ -118,15 +118,16 @@ final class WebViewController: UIViewController {
         services.inbox.onStop = { [weak self] request in
             self?.deliverStop(request)
         }
-        foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.needsReloadAfterTermination else { return }
-                self.needsReloadAfterTermination = false
-                self.reloadAfterTermination()
+        lifecycleObservers = [
+            UIApplication.willEnterForegroundNotification,
+            UIApplication.didBecomeActiveNotification,
+        ].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.needsReloadAfterTermination else { return }
+                    self.needsReloadAfterTermination = false
+                    self.reloadAfterTermination()
+                }
             }
         }
     }
