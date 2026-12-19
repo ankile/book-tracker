@@ -329,4 +329,20 @@ final class ReporterTests: XCTestCase {
             QueuedReport(uid: "u1", change: ReportChange(activities: [ReportedActivity(timerId: "t1", updateToken: "0a")])),
         ])
     }
+
+    func testDoesNotCoalesceActivityAcrossAnInterveningEndedBarrier() async {
+        identity.register(uid: "u1", secret: "s1")
+        StubProtocol.outcomes = [.offline, .offline, .offline]
+        let first = ReportChange(activities: [ReportedActivity(timerId: "t1", updateToken: "aa")])
+        let ended = ReportChange(ended: ["t1"])
+        let replacement = ReportChange(activities: [ReportedActivity(timerId: "t1", updateToken: "bb")])
+        await reporter.report(first).value
+        await reporter.report(ended).value
+        await reporter.report(replacement).value
+        XCTAssertEqual(reporter.queue, [
+            QueuedReport(uid: "u1", change: first),
+            QueuedReport(uid: "u1", change: ended),
+            QueuedReport(uid: "u1", change: replacement),
+        ])
+    }
 }

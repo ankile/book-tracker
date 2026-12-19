@@ -159,7 +159,7 @@ export function wallClock(at: Date, timeZone: string | null): Date {
   if (timeZone === null) return at;
   const epochMs = at.getTime();
   const offset = constantDayOffset(epochMs, timeZone);
-  if (offset !== null && -at.getTimezoneOffset() * 60_000 === offset) {
+  if (offset !== null && epochMs >= 0 && -at.getTimezoneOffset() * 60_000 === offset) {
     return new Date(epochMs);
   }
   const [year, month, day, hour, minute, second] = offset !== null

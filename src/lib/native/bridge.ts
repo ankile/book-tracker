@@ -10,7 +10,7 @@ import { addError } from '../stores/errors.ts';
 import type { Book } from '../interfaces/book.ts';
 import { confirmedSnapshot, decodeHelloReply, decodeShellEvent, decodeTimerReply, shownTimer, timerPayload } from './protocol.ts';
 import type { HelloReply, ShellMessage, ShownTimer } from './protocol.ts';
-import { post, sendHelloOnce } from './shell.ts';
+import { post, sendHelloOnce, subscribeShellEvents } from './shell.ts';
 import type { ShellHandler } from './shell.ts';
 import { claimShows, requestStop } from './stopRequests.ts';
 
@@ -29,6 +29,9 @@ function helloOnce(shell: ShellHandler): Promise<HelloReply> {
     const decoded = decodeHelloReply(reply);
     if (decoded.pendingStop !== null) requestStop(decoded.pendingStop);
     return decoded;
+  }).catch((error: unknown) => {
+    hello = undefined;
+    throw error;
   });
   return hello;
 }
@@ -61,7 +64,7 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
     if (!(event instanceof CustomEvent)) throw new TypeError('booktracker-native must be a CustomEvent.');
     requestStop(decodeShellEvent(event.detail));
   };
-  window.addEventListener('booktracker-native', onEvent);
+  const stopEvents = subscribeShellEvents(onEvent);
 
   // undefined until a confirmed snapshot arrives; book is null when it is
   // missing. A claim served from the cache alone is not acted on: it may
@@ -131,7 +134,7 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
 
   return () => {
     stopped = true;
-    window.removeEventListener('booktracker-native', onEvent);
+    stopEvents();
     document.removeEventListener('visibilitychange', onVisibility);
     unwatch();
   };

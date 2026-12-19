@@ -77,12 +77,21 @@ async function precache(): Promise<void> {
 
 let cachePromise: Promise<Cache> | undefined;
 function openCache(): Promise<Cache> {
-  cachePromise ??= caches.open(CACHE);
+  if (cachePromise === undefined) {
+    cachePromise = caches.open(CACHE).catch((error: unknown) => {
+      cachePromise = undefined;
+      throw error;
+    });
+  }
   return cachePromise;
 }
 
 async function cachedShell(): Promise<Response | undefined> {
-  return (await openCache()).match(APP_SHELL);
+  try {
+    return await (await openCache()).match(APP_SHELL);
+  } catch {
+    return undefined;
+  }
 }
 
 serviceWorker.addEventListener('install', (event) => {
@@ -144,6 +153,10 @@ serviceWorker.addEventListener('fetch', (event) => {
   }
 
   if (PRECACHE_SET.has(url.pathname)) {
-    event.respondWith(openCache().then((cache) => cache.match(request)).then((cached) => cached ?? fetch(request)));
+    event.respondWith(
+      openCache()
+        .then((cache) => cache.match(request))
+        .then((cached) => cached ?? fetch(request), () => fetch(request))
+    );
   }
 });

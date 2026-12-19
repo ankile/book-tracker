@@ -146,6 +146,11 @@
   // book so a later authors snapshot can't wipe in-progress edits.
   // Plain variable, not $state — bookkeeping the effect must not track.
   let seededBookId: string | null | undefined;
+  // Invalidate any in-flight author resolution or catalog lookup on unmount.
+  $effect(() => () => {
+    authorResolutionRequest += 1;
+    catalog.reset();
+  });
   $effect(() => {
     if (!open) {
       authorResolutionRequest += 1;

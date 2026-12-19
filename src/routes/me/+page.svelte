@@ -14,6 +14,7 @@
   import StatCard from '$lib/components/StatCard.svelte';
   import StatGrid from '$lib/components/StatGrid.svelte';
   import { Database, type BookSharingSettings, type ListenerState } from '$lib/firebase/db.ts';
+  import { addError } from '$lib/stores/errors.ts';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
   import { selectableAuthors } from '$lib/utils/authors.ts';
@@ -63,12 +64,22 @@
   }
 
   let settingsOpen = $state(typeof window !== "undefined" && window.location.hash === "#time-tracking");
+  let settingsMounted = $state(typeof window !== "undefined" && window.location.hash === "#time-tracking");
   let appleButtonModule: Promise<typeof import('$lib/components/AppleButton.svelte')> | undefined = $state();
   let timeTrackingModule: Promise<typeof import('$lib/components/TimeTrackingSettings.svelte')> | undefined = $state();
   $effect(() => {
     if (!settingsOpen) return;
-    appleButtonModule ??= import('$lib/components/AppleButton.svelte');
-    timeTrackingModule ??= import('$lib/components/TimeTrackingSettings.svelte');
+    settingsMounted = true;
+    appleButtonModule ??= import('$lib/components/AppleButton.svelte').catch((error) => {
+      appleButtonModule = undefined;
+      addError('Could not load Apple Sign-In controls. Reopen Settings to retry.');
+      throw error;
+    });
+    timeTrackingModule ??= import('$lib/components/TimeTrackingSettings.svelte').catch((error) => {
+      timeTrackingModule = undefined;
+      addError('Could not load time tracking settings. Reopen Settings to retry.');
+      throw error;
+    });
   });
 
   // Refreshed auth objects for the same account must not restart page-owned
@@ -1257,7 +1268,7 @@
 
     <details class="settings" bind:open={settingsOpen}>
       <summary>Settings</summary>
-      {#if settingsOpen}
+      {#if settingsMounted}
       <div class="settings-body">
         {#if $user}
           {#if $user.providerData.some((provider) => provider.providerId === 'apple.com')}

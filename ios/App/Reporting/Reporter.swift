@@ -124,32 +124,42 @@ final class Reporter {
 
     /// Replaces an idle waiting entry for the same account when the new entry
     /// supersedes it (newer `pushToStartToken` or newer token for the same
-    /// activity). Never mutates the entry currently being sent.
+    /// activity) without crossing any barrier (an intervening `ended` or
+    /// multi-field snapshot entry). Never mutates the entry currently being sent.
     private func coalesceWaiting(_ entry: QueuedReport) -> Bool {
         let startIndex = (inFlightEntry != nil && queue.first == inFlightEntry) ? 1 : 0
         guard startIndex < queue.count else { return false }
         let change = entry.change
         if change.pushToStartToken != nil && change.activities.isEmpty && change.ended.isEmpty {
-            if let idx = queue[startIndex...].lastIndex(where: {
-                $0.uid == entry.uid
-                    && $0.change.pushToStartToken != nil
-                    && $0.change.activities.isEmpty
-                    && $0.change.ended.isEmpty
-            }) {
-                queue[idx] = entry
-                return true
+            for idx in stride(from: queue.count - 1, through: startIndex, by: -1) {
+                let candidate = queue[idx]
+                guard candidate.uid == entry.uid else { continue }
+                if candidate.change.pushToStartToken != nil {
+                    if candidate.change.activities.isEmpty && candidate.change.ended.isEmpty {
+                        queue[idx] = entry
+                        return true
+                    }
+                    return false
+                }
             }
         } else if change.pushToStartToken == nil && change.ended.isEmpty && change.activities.count == 1 {
             let timerId = change.activities[0].timerId
-            if let idx = queue[startIndex...].lastIndex(where: {
-                $0.uid == entry.uid
-                    && $0.change.pushToStartToken == nil
-                    && $0.change.ended.isEmpty
-                    && $0.change.activities.count == 1
-                    && $0.change.activities[0].timerId == timerId
-            }) {
-                queue[idx] = entry
-                return true
+            for idx in stride(from: queue.count - 1, through: startIndex, by: -1) {
+                let candidate = queue[idx]
+                guard candidate.uid == entry.uid else { continue }
+                if candidate.change.ended.contains(timerId) {
+                    return false
+                }
+                if candidate.change.activities.contains(where: { $0.timerId == timerId }) {
+                    if candidate.change.pushToStartToken == nil
+                        && candidate.change.ended.isEmpty
+                        && candidate.change.activities.count == 1
+                    {
+                        queue[idx] = entry
+                        return true
+                    }
+                    return false
+                }
             }
         }
         return false

@@ -1,11 +1,23 @@
 <script module lang="ts">
-  const TOOLTIP_DATE_FORMAT = new Intl.DateTimeFormat('en-US', {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-  const MONTH_SHORT_FORMAT = new Intl.DateTimeFormat('en-US', { month: 'short' });
+  let cachedTz: string | undefined;
+  let tooltipDateFormat: Intl.DateTimeFormat | undefined;
+  let monthShortFormat: Intl.DateTimeFormat | undefined;
+
+  function dateFormats(): { tooltip: Intl.DateTimeFormat; monthShort: Intl.DateTimeFormat } {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz !== cachedTz || tooltipDateFormat === undefined || monthShortFormat === undefined) {
+      cachedTz = tz;
+      tooltipDateFormat = new Intl.DateTimeFormat('en-US', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+      monthShortFormat = new Intl.DateTimeFormat('en-US', { month: 'short' });
+    }
+    return { tooltip: tooltipDateFormat, monthShort: monthShortFormat };
+  }
+
   const DAY_OFFSETS = new Map<string, number>([
     ['ArrowUp', -1],
     ['ArrowDown', 1],
@@ -193,7 +205,7 @@
 
   // Format tooltip
   function formatTooltip(day: HeatmapDay): string {
-    const dateStr = TOOLTIP_DATE_FORMAT.format(day.date);
+    const dateStr = dateFormats().tooltip.format(day.date);
 
     if (day.pagesRead === 0) {
       return `${dateStr}\nNo reading activity`;
@@ -314,7 +326,7 @@
           if (labels.length === 0 || (weekIndex - labels[labels.length - 1].weekIndex >= 2)) {
             labels.push({
               weekIndex,
-              month: MONTH_SHORT_FORMAT.format(firstDay.date)
+              month: dateFormats().monthShort.format(firstDay.date)
             });
           }
         }

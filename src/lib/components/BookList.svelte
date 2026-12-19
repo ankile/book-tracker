@@ -49,7 +49,10 @@
       newBookModalModule = loadModal(
         newBookModalModule,
         () => import("$lib/components/NewBookModal.svelte"),
-        () => { newBookModalModule = undefined; closemodal(); },
+        () => {
+          newBookModalModule = undefined;
+          if (modal === 'editBook' && currentBook?.id === book.id) closemodal();
+        },
       );
     }
     currentBook = book;
@@ -104,7 +107,10 @@
     readingSessionsModalModule = loadModal(
       readingSessionsModalModule,
       () => import("$lib/components/ReadingSessionsModal.svelte"),
-      () => { readingSessionsModalModule = undefined; closeSessions(); },
+      () => {
+        readingSessionsModalModule = undefined;
+        if (sessionsBookId === book.id) closeSessions();
+      },
     );
     sessionsBookId = book.id;
   };

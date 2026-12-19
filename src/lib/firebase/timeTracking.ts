@@ -313,9 +313,10 @@ async function sendRow(
       wireRecord(reply.data) &&
       reply.data.accepted === true &&
       reply.data.operationId === row.id;
-    const outcome = wireRecord(reply.data)
-      ? decodeAcceptDelivery(reply.data.delivery)
-      : undefined;
+    const outcome =
+      confirmed && wireRecord(reply.data)
+        ? decodeAcceptDelivery(reply.data.delivery)
+        : undefined;
     return { confirmed, ...(outcome === undefined ? {} : { outcome }) };
   }
   if (row.method === "clear") {
@@ -404,12 +405,15 @@ export function waitForTimerStop(
   if (!navigator.onLine || signal.aborted) return Promise.resolve(null);
   return new Promise((resolve, reject) => {
     let done = false;
+    let listenersOpen = false;
     let stopResult = () => {};
     let stopQueue = () => {};
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (interval: TimerInterval | null, error?: unknown) => {
       if (done) return;
       done = true;
       clearTimeout(timeout);
+      if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
       stopResult();
       stopQueue();
       window.removeEventListener("offline", pending);
@@ -420,7 +424,12 @@ export function waitForTimerStop(
     const pending = () => finish(null);
     const timeout = setTimeout(pending, 15000);
     const openListeners = () => {
-      if (done) return;
+      if (done || listenersOpen) return;
+      listenersOpen = true;
+      if (fallbackTimer !== undefined) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+      }
       stopResult = onSnapshot(
         doc(db, "users", uid, "timeTrackingResults", operationId),
         (snap) => {
@@ -506,7 +515,14 @@ export function waitForTimerStop(
         if (preferInline) openListeners();
       });
     }
-    if (!preferInline || delivery === undefined) openListeners();
+    if (!preferInline || delivery === undefined) {
+      openListeners();
+    } else {
+      // Open Firestore fallback listeners if the callable reply does not
+      // arrive promptly (e.g. cold start or warm-up wait), so a recorded
+      // result or refusal is still surfaced within the 15s wait.
+      fallbackTimer = setTimeout(openListeners, 2500);
+    }
   });
 }
 async function deliverSavedOperation(

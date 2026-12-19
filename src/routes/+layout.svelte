@@ -7,7 +7,9 @@
   import { page } from '$app/state';
   import Footer from '$lib/components/Footer.svelte';
   import ErrorBanner from '$lib/components/ErrorBanner.svelte';
-  import { checkForUpdatesOnResume, loadNewReleaseAtLaunch, loadNewReleaseOnNavigate } from '$lib/app-update.ts';
+  import { checkForUpdatesOnResume, holdLaunchRelease, loadNewReleaseAtLaunch, loadNewReleaseOnNavigate } from '$lib/app-update.ts';
+  import { addError } from '$lib/stores/errors.ts';
+  import { prefetchNativeHello } from '$lib/native/shell.ts';
   import type { Snippet } from 'svelte';
 
   let { children }: { children: Snippet } = $props();
@@ -26,7 +28,12 @@
   // the launch screen's own.
   let appShell: Promise<typeof import('$lib/components/AppShell.svelte')> | undefined = $state();
   $effect.pre(() => {
-    if (browser && !publicRoute) appShell ??= import('$lib/components/AppShell.svelte');
+    if (browser && !publicRoute) {
+      prefetchNativeHello(holdLaunchRelease, (error) => {
+        addError(`The iPhone app bridge failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      appShell ??= import('$lib/components/AppShell.svelte');
+    }
   });
 
   onMount(checkForUpdatesOnResume);

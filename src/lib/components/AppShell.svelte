@@ -7,7 +7,7 @@
   import Login from '$lib/components/Login.svelte';
   import LaunchScreen from '$lib/components/LaunchScreen.svelte';
   import { addError } from '$lib/stores/errors.ts';
-  import { prefetchNativeHello, startNativeShell } from '$lib/native/start.ts';
+  import { startNativeShell } from '$lib/native/start.ts';
   import { markLaunch, recordStoragePersisted } from '$lib/launch-timing.ts';
   import type { Snippet } from 'svelte';
 
@@ -21,7 +21,6 @@
   // one without gets the splash (Auth answers from local state there).
   const resumingSession = hasPersistedSession();
   markLaunch('shell', { resuming: resumingSession });
-  prefetchNativeHello();
   onMount(() => {
     if ('serviceWorker' in navigator) {
       void navigator.serviceWorker.register('/service-worker.js', {

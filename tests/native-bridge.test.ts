@@ -233,3 +233,43 @@ test("the timer reply names who the shell is registered to", () => {
     assert.throws(() => decodeTimerReply(bad), TypeError);
   }
 });
+
+test("stop events dispatched after pre-Auth hello are buffered until the bridge subscribes", async () => {
+  const target = new EventTarget();
+  let holds = 0;
+  let helloAttempts = 0;
+  const shell = {
+    postMessage: async () => {
+      helloAttempts += 1;
+      if (helloAttempts === 1) throw new Error("transient failure");
+      return { pendingStop: null };
+    },
+  };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: Object.assign(target, { webkit: { messageHandlers: { bookTracker: shell } } }),
+  });
+  const { prefetchNativeHello, sendHelloOnce, subscribeShellEvents } = await import(
+    `../src/lib/native/shell.ts?buffer-test=${randomUUID()}`
+  );
+
+  // First hello fails: must not stay cached so a retry succeeds.
+  const errors: unknown[] = [];
+  prefetchNativeHello(() => { holds += 1; }, (err: unknown) => errors.push(err));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(errors.length, 1);
+  assert.deepEqual(await sendHelloOnce(shell), { pendingStop: null });
+  assert.equal(helloAttempts, 2);
+
+  // A lock-screen Stop arrives before bridge.ts mounts.
+  const detail = { v: 1, type: "stop", timerId: randomUUID(), atMs: 1234 };
+  target.dispatchEvent(new CustomEvent("booktracker-native", { detail }));
+  assert.equal(holds, 1, "buffered stop immediately holds launch reload");
+
+  const delivered: unknown[] = [];
+  const unsubscribe = subscribeShellEvents((event: Event) => {
+    delivered.push((event as CustomEvent).detail);
+  });
+  assert.deepEqual(delivered, [detail], "bridge receives buffered stop upon subscribing");
+  unsubscribe();
+});

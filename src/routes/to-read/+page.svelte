@@ -215,9 +215,9 @@
     return Database.addPlannedEntry({ userId, rank: highest + RANK_STEP, positionWrites: toWrites(positionWrites), ...fields });
   }
 
-  function updatePlanned(fields: PlannedEntryFields): Promise<void> {
-    if (!userId || editEntry === null) throw new Error('No planned book is being edited.');
-    return Database.updatePlannedEntry({ userId, entryId: editEntry.id, ...fields });
+  function updatePlanned(entryId: string, fields: PlannedEntryFields): Promise<void> {
+    if (!userId) throw new Error('Sign in to plan books.');
+    return Database.updatePlannedEntry({ userId, entryId, ...fields });
   }
 
   function remove(row: PlanRowView) {
@@ -336,13 +336,14 @@
   </div>
 
   {#if (addModal || editEntry !== null) && planBookModalModule}
+    {@const editingId = editEntry?.id ?? null}
     {#await planBookModalModule then { default: PlanBookModal }}
       <PlanBookModal
         open={addModal || editEntry !== null}
         userId={$user.uid}
         entry={editEntry}
         plannedEntries={(plan?.value ?? []).filter((entry): entry is PlannedEntry => entry.kind === 'planned')}
-        onsave={editEntry === null ? addPlanned : updatePlanned}
+        onsave={editingId === null ? addPlanned : (fields) => updatePlanned(editingId, fields)}
         onclose={() => { addModal = false; editEntry = null; }}
       />
     {/await}
