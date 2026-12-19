@@ -1198,8 +1198,20 @@ test('inline delivery is ignored when operationId is unconfirmed, and slow onlin
   await settle();
   assert.equal(resolved, 'pending', 'no fallback listener before the 2.5s grace period');
   assert.deepEqual(state.listeners, [], 'no listeners attached before 2.5s');
-  t.mock.timers.tick(2500);
+  t.mock.timers.tick(2499);
+  await settle();
+  assert.equal(resolved, 'pending', 'still no fallback listener at 2499ms');
+  assert.deepEqual(state.listeners, [], 'no listeners attached at 2499ms');
+  t.mock.timers.tick(1);
   await wait;
   assert.deepEqual(resolved, expectedInterval, 'fallback listener delivered the interval after 2.5s');
-  assert.ok(state.listeners.includes(`users/reader/timeTrackingResults/${stop.operationId}`));
+  assert.deepEqual(
+    [...state.listeners].sort(),
+    [
+      `users/reader/timeTrackingQueue/${stop.operationId}`,
+      `users/reader/timeTrackingResults/${stop.operationId}`,
+    ],
+    'both queue and results fallback listeners open at 2500ms',
+  );
+  assert.equal(state.activeListeners.size, 0, 'both fallback listeners are unsubscribed after resolution');
 });

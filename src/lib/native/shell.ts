@@ -62,10 +62,13 @@ export function clearShellEvents(): void {
 let helloReply: Promise<unknown> | undefined;
 export function sendHelloOnce(shell: ShellHandler): Promise<unknown> {
   ensureShellEventBuffer();
-  helloReply ??= post(shell, { type: 'hello' }).catch((error: unknown) => {
-    helloReply = undefined;
-    throw error;
-  });
+  if (helloReply === undefined) {
+    const request = post(shell, { type: 'hello' }).catch((error: unknown) => {
+      if (helloReply === request) helloReply = undefined;
+      throw error;
+    });
+    helloReply = request;
+  }
   return helloReply;
 }
 

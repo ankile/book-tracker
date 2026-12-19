@@ -304,7 +304,7 @@
   <div class="page">
     <div class="heading">
       <h1>To read</h1>
-      <button type="button" class="add" onclick={() => (addModal = true)}>+ Add to plan</button>
+      <button type="button" class="add" onclick={() => { editEntry = null; addModal = true; }}>+ Add to plan</button>
     </div>
     {#if loading}
       <p class="loading" role="status">Loading your plan…</p>
@@ -331,7 +331,7 @@
           onpreview={(order) => (previewOrder = order)}
           onmove={move}
           onstart={(row) => (startEntry = row.entry?.kind === 'planned' ? row.entry : null)}
-          onedit={(row) => (editEntry = row.entry?.kind === 'planned' ? row.entry : null)}
+          onedit={(row) => { addModal = false; editEntry = row.entry?.kind === 'planned' ? row.entry : null; }}
           onremove={remove}
           onestimate={(row) => (estimateRow = row)}
         />

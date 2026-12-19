@@ -19,6 +19,7 @@ export const state = {
   reads: [] as string[],
   readOverrides: new Map<string, () => Promise<never>>(),
   listeners: [] as string[],
+  activeListeners: new Set<string>(),
   allowListeners: false,
 };
 export function reset(): void {
@@ -30,6 +31,7 @@ export function reset(): void {
   state.reads.length = 0;
   state.readOverrides.clear();
   state.listeners.length = 0;
+  state.activeListeners.clear();
   state.allowListeners = false;
 }
 
@@ -138,13 +140,19 @@ export function onSnapshot(
 ): () => void {
   if (!state.allowListeners) throw new Error('Unexpected listener.');
   state.listeners.push(ref.path);
+  state.activeListeners.add(ref.path);
+  let active = true;
   const data = state.docs.get(ref.path);
   queueMicrotask(() => {
+    if (!active) return;
     onNext({
       exists: () => data !== undefined,
       get: (field: string) => data?.[field],
       data: () => data,
     });
   });
-  return () => {};
+  return () => {
+    active = false;
+    state.activeListeners.delete(ref.path);
+  };
 }

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { registerHooks } from "node:module";
 import {
   confirmedSnapshot,
   decodeHelloReply,
@@ -272,4 +273,179 @@ test("stop events dispatched after pre-Auth hello are buffered until the bridge 
   });
   assert.deepEqual(delivered, [detail], "bridge receives buffered stop upon subscribing");
   unsubscribe();
+});
+
+const bridgeFixture = new URL("./fixtures/native-bridge-mocks.ts", import.meta.url).href;
+const bridgeMockedPaths = [
+  "/src/lib/firebase/db.ts",
+  "/src/lib/firebase/functions.ts",
+  "/src/lib/stores/errors.ts",
+  "/src/lib/native/stopRequests.ts",
+];
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "firebase/firestore") return { url: bridgeFixture, shortCircuit: true };
+    const resolved = nextResolve(specifier, context);
+    if (bridgeMockedPaths.some((path) => resolved.url.endsWith(path))) {
+      return { url: bridgeFixture, shortCircuit: true };
+    }
+    if (
+      context.parentURL?.includes("?bridge-run=") &&
+      resolved.url.endsWith("/src/lib/native/shell.ts")
+    ) {
+      return { url: `${resolved.url}${new URL(context.parentURL).search}`, shortCircuit: true };
+    }
+    return resolved;
+  },
+});
+
+async function loadBridge(shell: { postMessage(message: unknown): Promise<unknown> }) {
+  const tag = `?bridge-run=${randomUUID()}`;
+  const bridgeWindow = Object.assign(new EventTarget(), {
+    webkit: { messageHandlers: { bookTracker: shell } },
+  });
+  const bridgeDocument = Object.assign(new EventTarget(), {
+    visibilityState: "visible" as "visible" | "hidden",
+  });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: bridgeWindow });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: bridgeDocument });
+  const mocks = await import("./fixtures/native-bridge-mocks.ts");
+  mocks.resetBridgeMockState();
+  const shellMod = await import(`../src/lib/native/shell.ts${tag}`);
+  const bridgeMod = await import(`../src/lib/native/bridge.ts${tag}`);
+  return { mocks, shellMod, bridgeMod, bridgeWindow };
+}
+
+const flushMicrotasks = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("a failed startup hello still subscribes to lock-screen stops and recovers on retry", async (t) => {
+  const deviceId = randomUUID();
+  let helloCount = 0;
+  const posted: unknown[] = [];
+  const shell = {
+    postMessage: async (message: unknown) => {
+      posted.push(message);
+      const type = (message as { type?: string }).type;
+      if (type === "hello") {
+        helloCount += 1;
+        if (helloCount === 1) throw new Error("transient handshake error");
+        return { deviceId, registeredUid: null, environment: "production", pendingStop: null };
+      }
+      if (type === "timer") return { registeredUid: null };
+      return {};
+    },
+  };
+  const { mocks, bridgeMod, bridgeWindow } = await loadBridge(shell);
+  const stop = bridgeMod.startBridge(shell, "reader-1");
+  t.after(() => stop());
+
+  await flushMicrotasks();
+  assert.equal(mocks.bridgeMockState.errors.length, 1);
+  assert.match(mocks.bridgeMockState.errors[0], /transient handshake error/);
+
+  // Even though initial hello failed, lock-screen Stop events must still be delivered.
+  const timerId = randomUUID();
+  bridgeWindow.dispatchEvent(new CustomEvent("booktracker-native", {
+    detail: { v: 1, type: "stop", timerId, atMs: 4321 },
+  }));
+  assert.deepEqual(mocks.bridgeMockState.stopRequests, [{ timerId, atMs: 4321 }]);
+
+  // A subsequent confirmed claim triggers timer -> ensureRegistered -> retried hello -> register.
+  const claimListener = mocks.bridgeMockState.listeners.find((l) => l.path === "users/reader-1/timerLifecycle/current");
+  assert.ok(claimListener);
+  claimListener.onNext({
+    exists: () => false,
+    id: "current",
+    ref: { path: claimListener.path },
+    metadata: { fromCache: false, hasPendingWrites: false },
+    data: () => undefined,
+  });
+  await flushMicrotasks();
+  assert.equal(helloCount, 2, "retried hello succeeded");
+  assert.deepEqual(mocks.bridgeMockState.registrations, [deviceId]);
+  assert.ok(posted.some((m) => (m as { type?: string }).type === "register"));
+});
+
+test("a malformed buffered event does not strand a valid stop, skip registration, or leak the listener", async (t) => {
+  const deviceId = randomUUID();
+  const validTimerId = randomUUID();
+  const posted: unknown[] = [];
+  const shell = {
+    postMessage: async (message: unknown) => {
+      posted.push(message);
+      if ((message as { type?: string }).type === "hello") {
+        return { deviceId, registeredUid: null, environment: "production", pendingStop: null };
+      }
+      return {};
+    },
+  };
+  const { mocks, shellMod, bridgeMod, bridgeWindow } = await loadBridge(shell);
+  shellMod.prefetchNativeHello(() => {}, () => {});
+  await flushMicrotasks();
+
+  // Buffer a malformed event followed by a valid Stop before startBridge mounts.
+  bridgeWindow.dispatchEvent(new CustomEvent("booktracker-native", {
+    detail: { v: 1, type: "stop", timerId: "not-a-uuid", atMs: 1 },
+  }));
+  bridgeWindow.dispatchEvent(new CustomEvent("booktracker-native", {
+    detail: { v: 1, type: "stop", timerId: validTimerId, atMs: 5678 },
+  }));
+
+  const stop = bridgeMod.startBridge(shell, "reader-1");
+  t.after(() => stop());
+  await flushMicrotasks();
+
+  assert.equal(mocks.bridgeMockState.errors.length, 1, "malformed event reported once");
+  assert.deepEqual(
+    mocks.bridgeMockState.stopRequests,
+    [{ timerId: validTimerId, atMs: 5678 }],
+    "valid stop after malformed buffered event was drained",
+  );
+  assert.deepEqual(mocks.bridgeMockState.registrations, [deviceId], "initial registration still ran");
+  assert.ok(posted.some((m) => (m as { type?: string }).type === "register"));
+
+  // Stopping the bridge must remove the event listener so later events are not delivered.
+  stop();
+  bridgeWindow.dispatchEvent(new CustomEvent("booktracker-native", {
+    detail: { v: 1, type: "stop", timerId: randomUUID(), atMs: 9999 },
+  }));
+  assert.equal(mocks.bridgeMockState.stopRequests.length, 1, "stopped bridge no longer delivers events");
+});
+
+test("signedOut clears buffered stops and suppresses pre-sign-out pendingStop without resending hello", async (t) => {
+  const deviceId = randomUUID();
+  const oldStop = { timerId: randomUUID(), atMs: 1111 };
+  let helloCount = 0;
+  const shell = {
+    postMessage: async (message: unknown) => {
+      if ((message as { type?: string }).type === "hello") {
+        helloCount += 1;
+        return {
+          deviceId,
+          registeredUid: null,
+          environment: "production",
+          pendingStop: oldStop,
+        };
+      }
+      return {};
+    },
+  };
+  const { mocks, shellMod, bridgeMod, bridgeWindow } = await loadBridge(shell);
+  // Pre-Auth hello returns a pre-sign-out pendingStop and a buffered stop arrives.
+  shellMod.prefetchNativeHello(() => {}, () => {});
+  await flushMicrotasks();
+  bridgeWindow.dispatchEvent(new CustomEvent("booktracker-native", {
+    detail: { v: 1, type: "stop", timerId: randomUUID(), atMs: 2222 },
+  }));
+
+  // Auth resolves as signed out before the next account signs in.
+  bridgeMod.signedOut(shell);
+  assert.equal(mocks.bridgeMockState.clearedStops, 1);
+
+  const stop = bridgeMod.startBridge(shell, "reader-2");
+  t.after(() => stop());
+  await flushMicrotasks();
+
+  assert.equal(helloCount, 1, "hello is still sent only once per page load");
+  assert.deepEqual(mocks.bridgeMockState.stopRequests, [], "no pre-sign-out pendingStop or buffered event leaked");
 });
