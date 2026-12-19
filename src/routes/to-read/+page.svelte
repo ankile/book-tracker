@@ -63,11 +63,16 @@
     return Database.getBooks(userId, false).subscribe((books) => (readingBooks = books));
   });
   let authorList = $state<Author[] | undefined>(undefined);
+  let authorMap = $state<ReadonlyMap<string, Author> | null>(null);
   $effect(() => {
     if (!userId) return;
-    return Database.getAuthors().subscribe((authors) => (authorList = authors));
+    const stopList = Database.getAuthors().subscribe((authors) => (authorList = authors));
+    const stopMap = Database.getAuthorMap().subscribe((map) => (authorMap = map));
+    return () => {
+      stopList();
+      stopMap();
+    };
   });
-  const authorMap = $derived(authorList === undefined ? null : new Map(authorList.map((author) => [author.id, author])));
 
   // The clock: once a minute and on resume, so the reading-day boundary
   // and a day change while the tab was hidden both rebuild the window.

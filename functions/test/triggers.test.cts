@@ -1167,6 +1167,26 @@ test("runs every function as its dedicated least-privilege identity", () => {
   }
 });
 
+test("FUNCTION_TARGET loads only the invoked export group", () => {
+  const {spawnSync}: typeof import("node:child_process") = require("node:child_process");
+  const entry = join(__dirname, "..", "lib", "functions", "src", "index.js");
+  const setup = join(__dirname, "setup.cts");
+  for (const [target, expectedKeys] of [
+    ["publicweb", ["publicweb"]],
+    ["timetracking-accept", ["timetracking"]],
+    ["timetracking.syncqueue", ["timetracking"]],
+    ["syncbooksharingprojection", ["syncbooksharingprojection"]],
+  ] as const) {
+    const result = spawnSync(
+      process.execPath,
+      ["--require", setup, "-e", `console.log(JSON.stringify(Object.keys(require(${JSON.stringify(entry)})).sort()))`],
+      {encoding: "utf8", env: {...process.env, FUNCTION_TARGET: target}},
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim()), [...expectedKeys], target);
+  }
+});
+
 function isDeployedFunction(value: unknown): value is EndpointFunction {
   return (typeof value === "object" || typeof value === "function") &&
     value !== null &&

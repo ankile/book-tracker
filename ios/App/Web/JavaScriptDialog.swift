@@ -31,11 +31,25 @@ enum JavaScriptDialog {
     /// background) nothing can be shown: the dialog is answered false at
     /// once, as WebKit would answer it without a dialog, rather than left
     /// waiting. For `alert()` that drops the message.
+    private static let maxTransitionRetries = 100
+    private static let transitionRetryDelay: TimeInterval = 0.05
+
     @MainActor
     static func present(
         message: String,
         cancellable: Bool,
         over base: UIViewController,
+        answer: @escaping (Bool) -> Void
+    ) {
+        present(message: message, cancellable: cancellable, over: base, retriesRemaining: maxTransitionRetries, answer: answer)
+    }
+
+    @MainActor
+    private static func present(
+        message: String,
+        cancellable: Bool,
+        over base: UIViewController,
+        retriesRemaining: Int,
         answer: @escaping (Bool) -> Void
     ) {
         guard base.viewIfLoaded?.window != nil else {
@@ -51,9 +65,21 @@ enum JavaScriptDialog {
         // controller being dismissed, out of sight, and the dialog would
         // never be answered. Try again once that transition is over.
         if let transition = top.transitionCoordinator {
-            let retry = { present(message: message, cancellable: cancellable, over: base, answer: answer) }
+            guard retriesRemaining > 0 else {
+                answer(false)
+                return
+            }
+            let retry = {
+                present(
+                    message: message,
+                    cancellable: cancellable,
+                    over: base,
+                    retriesRemaining: retriesRemaining - 1,
+                    answer: answer
+                )
+            }
             if !transition.animate(alongsideTransition: nil, completion: { _ in retry() }) {
-                DispatchQueue.main.async { retry() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + transitionRetryDelay) { retry() }
             }
             return
         }

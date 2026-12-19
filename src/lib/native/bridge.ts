@@ -104,11 +104,19 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
   let watchedBookId: string | null = null;
   let stopBook: Unsubscribe | undefined;
   let stopClaim: Unsubscribe | undefined;
+  let lastPublishedPayload: string | undefined;
   const publish = () => {
     if (shown === undefined || (shown !== null && book === undefined)) return;
-    void post(shell, { type: 'timer', uid, timer: timerPayload(shown, book ?? null, startOnThisDevice) })
+    const payload = timerPayload(shown, book ?? null, startOnThisDevice);
+    const key = JSON.stringify(payload);
+    if (key === lastPublishedPayload) return;
+    lastPublishedPayload = key;
+    void post(shell, { type: 'timer', uid, timer: payload })
       .then((reply) => ensureRegistered(decodeTimerReply(reply).registeredUid))
-      .catch(failed);
+      .catch((error: unknown) => {
+        if (lastPublishedPayload === key) lastPublishedPayload = undefined;
+        failed(error);
+      });
   };
   const watch = () => {
     stopClaim = onSnapshot(doc(db, 'users', uid, 'timerLifecycle', 'current'), { includeMetadataChanges: true }, (snap) => {
@@ -143,6 +151,7 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
     shown = undefined;
     book = undefined;
     watchedBookId = null;
+    lastPublishedPayload = undefined;
     claimShows(undefined);
   };
 

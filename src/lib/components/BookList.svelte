@@ -118,16 +118,15 @@
   const closeSessions = () => (sessionsBookId = null);
 
   // Books reference authors by id; resolve them against the shared author
-  // catalog. undefined = still loading, during which authorIds books render
+  // catalog. null = still loading, during which authorIds books render
   // an empty author line for a frame rather than strict-looking-up into a
   // map that isn't there yet.
-  let authorList = $state<Author[] | undefined>(undefined);
+  let authorMap = $state<ReadonlyMap<string, Author> | null>(null);
   $effect(() => {
-    const authorsStore = Database.getAuthors();
-    const unsubscribe = authorsStore.subscribe((data) => (authorList = data));
+    const authorsStore = Database.getAuthorMap();
+    const unsubscribe = authorsStore.subscribe((data) => (authorMap = data));
     return unsubscribe;
   });
-  let authorMap = $derived(authorList === undefined ? null : new Map(authorList.map((a) => [a.id, a])));
 
   function hasEstimate(book: Book): boolean {
     return book.pagesRead !== 0 && book.timeRead !== 0;

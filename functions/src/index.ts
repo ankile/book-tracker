@@ -1,18 +1,21 @@
+import {env} from "node:process";
 import * as functions from "firebase-functions/v1";
 import {onDocumentDeleted} from "firebase-functions/v2/firestore";
 import {initializeApp} from "firebase-admin/app";
 import {FieldPath, FieldValue, getFirestore} from "firebase-admin/firestore";
 import type {QueryDocumentSnapshot} from "firebase-admin/firestore";
-import {publicweb} from "./publicWeb";
-import {
-  syncbooksharingprojection,
-  syncsharingaccountprojection,
-  syncsharingsettingprojection,
-} from "./catalogProjection";
 import {AUTH_TRIGGER_MAX_INSTANCES, EVENT_INGRESS, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} from "./runtime";
 
 initializeApp();
-const db = getFirestore();
+
+// During deploy discovery and tests FUNCTION_TARGET is unset, so every export
+// group loads. In Cloud Functions runtime only the invoked target's module is
+// required, cutting cold-start parse and initialization work.
+const target = env.FUNCTION_TARGET;
+function shouldExport(name: string): boolean {
+  if (!target) return true;
+  return target === name || target.startsWith(`${name}-`) || target.startsWith(`${name}.`);
+}
 
 // No trigger touches book content: the client maintains finished in the
 // same writeBatch as every page mutation (src/lib/utils/finished.ts), and
@@ -32,57 +35,62 @@ const db = getFirestore();
 // idempotent, and without it one failed delivery (a transient Firestore
 // error, an ingress misclassification) would orphan the subcollection
 // silently and permanently.
-exports.deletebookupdates = onDocumentDeleted(
-  {
-    document: "users/{userId}/books/{bookId}",
-    region: "europe-west1",
-    timeoutSeconds: 300,
-    retry: true,
-    // Any signed-in account can create and delete its own books at will, so
-    // this trigger is a free invocation amplifier; a small instance cap
-    // keeps the spend rate bounded (deliveries queue) while real deletions
-    // are rare.
-    maxInstances: 5,
-    serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
-    ingressSettings: EVENT_INGRESS,
-  },
-  async (event) => {
-    if (!event.data) return;
-    await db.recursiveDelete(event.data.ref);
-  });
+if (shouldExport("deletebookupdates")) {
+  exports.deletebookupdates = onDocumentDeleted(
+    {
+      document: "users/{userId}/books/{bookId}",
+      region: "europe-west1",
+      timeoutSeconds: 300,
+      retry: true,
+      // Any signed-in account can create and delete its own books at will, so
+      // this trigger is a free invocation amplifier; a small instance cap
+      // keeps the spend rate bounded (deliveries queue) while real deletions
+      // are rare.
+      maxInstances: 5,
+      serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
+      ingressSettings: EVENT_INGRESS,
+    },
+    async (event) => {
+      if (!event.data) return;
+      await getFirestore().recursiveDelete(event.data.ref);
+    });
+}
 
 // Create a user document when a new user signs up
-exports.createUserDocument = functions
-  .region("europe-west1")
-  // failurePolicy: the user document is created only here (users/{uid} has
-  // no client write rule and savetoken refuses to create it), so a dropped
-  // sign-up event would leave an account that can never connect Toggl. The
-  // handler is idempotent (merge-set + conditional lifecycle create).
-  .runWith({
-    serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
-    maxInstances: AUTH_TRIGGER_MAX_INSTANCES,
-    failurePolicy: true,
-  })
-  .auth.user()
-  .onCreate(async (user) => {
-    const userRef = db.collection("users").doc(user.uid);
-    const lifecycleRef = userRef.collection("timerLifecycle").doc("current");
-    await db.runTransaction(async (tx) => {
-      const lifecycle = await tx.get(lifecycleRef);
-      tx.set(userRef, {
-        email: user.email,
-        uid: user.uid,
-      }, {merge: true});
-      if (!lifecycle.exists) {
-        tx.set(lifecycleRef, {
-          version: 1,
-          state: "idle",
-          cleared: null,
-        });
-      }
+if (shouldExport("createUserDocument")) {
+  exports.createUserDocument = functions
+    .region("europe-west1")
+    // failurePolicy: the user document is created only here (users/{uid} has
+    // no client write rule and savetoken refuses to create it), so a dropped
+    // sign-up event would leave an account that can never connect Toggl. The
+    // handler is idempotent (merge-set + conditional lifecycle create).
+    .runWith({
+      serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
+      maxInstances: AUTH_TRIGGER_MAX_INSTANCES,
+      failurePolicy: true,
+    })
+    .auth.user()
+    .onCreate(async (user) => {
+      const db = getFirestore();
+      const userRef = db.collection("users").doc(user.uid);
+      const lifecycleRef = userRef.collection("timerLifecycle").doc("current");
+      await db.runTransaction(async (tx) => {
+        const lifecycle = await tx.get(lifecycleRef);
+        tx.set(userRef, {
+          email: user.email,
+          uid: user.uid,
+        }, {merge: true});
+        if (!lifecycle.exists) {
+          tx.set(lifecycleRef, {
+            version: 1,
+            state: "idle",
+            cleared: null,
+          });
+        }
+      });
+      return null;
     });
-    return null;
-  });
+}
 
 // Account deletion is a soft delete (SEC-006, owner decision 2026-08-29):
 // nothing is removed. The user document and every profile of the uid get
@@ -119,6 +127,7 @@ async function deleteTogglCredential(uid: string): Promise<void> {
 }
 
 async function tombstoneUser(uid: string): Promise<void> {
+  const db = getFirestore();
   const userRef = db.collection("users").doc(uid);
   await db.runTransaction(async (tx) => {
     const user = await tx.get(userRef);
@@ -128,6 +137,7 @@ async function tombstoneUser(uid: string): Promise<void> {
 }
 
 async function tombstoneProfiles(uid: string): Promise<void> {
+  const db = getFirestore();
   let after: QueryDocumentSnapshot | undefined;
   for (;;) {
     let query = db.collection("profiles")
@@ -162,53 +172,70 @@ async function tombstoneProfiles(uid: string): Promise<void> {
   }
 }
 
-exports.deleteUserDocument = functions
-  .region("europe-west1")
-  .runWith({
-    serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
-    failurePolicy: true,
-    maxInstances: AUTH_TRIGGER_MAX_INSTANCES,
-  })
-  .auth.user()
-  .onDelete(async (user) => {
-    // Tombstone FIRST, credential second: savetoken re-checks the
-    // tombstone after writing a credential and undoes itself, so any
-    // credential that lands after this delete step is written by a call
-    // that will see the already-set tombstone and remove it (review F4 —
-    // the reverse order left a race where a still-valid ID token could
-    // strand a live credential on a deleted account).
-    await tombstoneUser(user.uid);
-    // Each cleanup must run even if another subsystem is temporarily down,
-    // and retries converge both. The sharing setting is kept like every
-    // other document: tombstoning the profile withdraws consent through the
-    // projection trigger (withdrawOwner deletes every sharedWorkOwners row
-    // the account has), so deleting the setting removed data without
-    // changing what anyone can see.
-    const cleanup = await Promise.allSettled([
-      tombstoneProfiles(user.uid),
-      deleteTogglCredential(user.uid),
-      getFirestore("secrets").recursiveDelete(getFirestore("secrets").doc(`timeTrackingTokens/${user.uid}`)),
-      getFirestore("secrets").recursiveDelete(getFirestore("secrets").doc(`liveActivityDevices/${user.uid}`)),
-    ]);
-    const failures = cleanup.flatMap((result) =>
-      result.status === "rejected" ? [result.reason] : [],
-    );
-    if (failures.length > 0) {
-      throw new AggregateError(failures, "Account deletion cleanup failed.");
-    }
-    return null;
-  });
+if (shouldExport("deleteUserDocument")) {
+  exports.deleteUserDocument = functions
+    .region("europe-west1")
+    .runWith({
+      serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
+      failurePolicy: true,
+      maxInstances: AUTH_TRIGGER_MAX_INSTANCES,
+    })
+    .auth.user()
+    .onDelete(async (user) => {
+      // Tombstone FIRST, credential second: savetoken re-checks the
+      // tombstone after writing a credential and undoes itself, so any
+      // credential that lands after this delete step is written by a call
+      // that will see the already-set tombstone and remove it (review F4 —
+      // the reverse order left a race where a still-valid ID token could
+      // strand a live credential on a deleted account).
+      await tombstoneUser(user.uid);
+      // Each cleanup must run even if another subsystem is temporarily down,
+      // and retries converge both. The sharing setting is kept like every
+      // other document: tombstoning the profile withdraws consent through the
+      // projection trigger (withdrawOwner deletes every sharedWorkOwners row
+      // the account has), so deleting the setting removed data without
+      // changing what anyone can see.
+      const cleanup = await Promise.allSettled([
+        tombstoneProfiles(user.uid),
+        deleteTogglCredential(user.uid),
+        getFirestore("secrets").recursiveDelete(getFirestore("secrets").doc(`timeTrackingTokens/${user.uid}`)),
+        getFirestore("secrets").recursiveDelete(getFirestore("secrets").doc(`liveActivityDevices/${user.uid}`)),
+      ]);
+      const failures = cleanup.flatMap((result) =>
+        result.status === "rejected" ? [result.reason] : [],
+      );
+      if (failures.length > 0) {
+        throw new AggregateError(failures, "Account deletion cleanup failed.");
+      }
+      return null;
+    });
+}
 
-exports.syncbooksharingprojection = syncbooksharingprojection;
-exports.syncsharingsettingprojection = syncsharingsettingprojection;
-exports.syncsharingaccountprojection = syncsharingaccountprojection;
+if (
+  shouldExport("syncbooksharingprojection") ||
+  shouldExport("syncsharingsettingprojection") ||
+  shouldExport("syncsharingaccountprojection")
+) {
+  const projection = require("./catalogProjection") as typeof import("./catalogProjection");
+  if (shouldExport("syncbooksharingprojection")) {
+    exports.syncbooksharingprojection = projection.syncbooksharingprojection;
+  }
+  if (shouldExport("syncsharingsettingprojection")) {
+    exports.syncsharingsettingprojection = projection.syncsharingsettingprojection;
+  }
+  if (shouldExport("syncsharingaccountprojection")) {
+    exports.syncsharingaccountprojection = projection.syncsharingaccountprojection;
+  }
+}
 
-exports.admin = require("./admin");
-exports.auth = require("./appleAuth");
-exports.booksapi = require("./booksapi");
-exports.catalog = require("./catalogEndpoints");
-exports.telemetry = require("./telemetry");
-exports.toggl = require("./toggl");
-exports.timetracking = require("./timeTracking");
-exports.liveactivity = require("./liveActivity");
-exports.publicweb = publicweb;
+if (shouldExport("admin")) exports.admin = require("./admin");
+if (shouldExport("auth")) exports.auth = require("./appleAuth");
+if (shouldExport("booksapi")) exports.booksapi = require("./booksapi");
+if (shouldExport("catalog")) exports.catalog = require("./catalogEndpoints");
+if (shouldExport("telemetry")) exports.telemetry = require("./telemetry");
+if (shouldExport("toggl")) exports.toggl = require("./toggl");
+if (shouldExport("timetracking")) exports.timetracking = require("./timeTracking");
+if (shouldExport("liveactivity")) exports.liveactivity = require("./liveActivity");
+if (shouldExport("publicweb")) {
+  exports.publicweb = (require("./publicWeb") as typeof import("./publicWeb")).publicweb;
+}

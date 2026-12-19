@@ -47,15 +47,10 @@
   });
 
   // Author docs for resolving each book's authorIds into searchable names.
-  let authorList = $state<Author[] | undefined>(undefined);
+  let authorMap = $state<ReadonlyMap<string, Author> | null>(null);
   $effect(() => {
-    if (userId) {
-      const authorsStore = Database.getAuthors();
-      const unsubscribe = authorsStore.subscribe((data) => (authorList = data));
-      return unsubscribe;
-    }
+    if (userId) return Database.getAuthorMap().subscribe((data) => (authorMap = data));
   });
-  let authorMap = $derived(authorList === undefined ? null : new Map(authorList.map((a) => [a.id, a])));
 
   let searchIndex = $derived(new Map(allBooks.map((book) => {
     const authors = repairableBookAuthors(book, authorMap);

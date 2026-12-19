@@ -45,6 +45,11 @@ final class AppleSignIn: NSObject, WKScriptMessageHandlerWithReply,
         else { finish(nil, "Apple sign-in failed") }
     }
 
+    func cancel() {
+        guard reply != nil else { return }
+        finish(nil, "Apple sign-in cancelled")
+    }
+
     private func finish(_ value: String?, _ error: String?) {
         let completion = reply
         reply = nil

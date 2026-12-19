@@ -19,15 +19,10 @@
     }
   });
 
-  let authorList = $state<Author[] | undefined>(undefined);
+  let authorMap = $state<ReadonlyMap<string, Author> | null>(null);
   $effect(() => {
-    if (userId) {
-      const authorsStore = Database.getAuthors();
-      const unsubscribe = authorsStore.subscribe((data) => (authorList = data));
-      return unsubscribe;
-    }
+    if (userId) return Database.getAuthorMap().subscribe((data) => (authorMap = data));
   });
-  let authorMap = $derived(authorList === undefined ? null : new Map(authorList.map((a) => [a.id, a])));
 
   const groups = $derived(groupByStatus(allBooks ?? []));
   const total = $derived(groups.reduce((sum, group) => sum + group.books.length, 0));

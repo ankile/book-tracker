@@ -400,3 +400,11 @@ test("the report endpoint answers 405, 400, 401 and 204 by status alone", async 
   assert.equal(await call("POST", { ...valid, environment: "development" }), 204);
   assert.equal((await phone.ref.get()).get("environment"), "development");
 });
+
+test("a timer start skips the 6 s wait when the account has no registered iOS devices", async () => {
+  const timerId = randomUUID();
+  await claim.set(active(timerId));
+  await devices.syncClaimChange(uid, idle, active(timerId), NOW, deps);
+  assert.deepEqual(waits, []);
+  assert.deepEqual(pushes, []);
+});

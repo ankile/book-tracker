@@ -122,12 +122,12 @@ export const togglSaveToken = httpsCallable<{ token: string }, TogglConfigRespon
 export const togglClearToken = httpsCallable<Record<string, never>, { cleared: true }>(fns, 'toggl-cleartoken');
 export const adminOverview = httpsCallable<Record<string, never>, AdminOverview>(fns, 'admin-overview');
 export const lookupIsbn = httpsCallable<{ isbn: string }, { volume: GoogleVolumeInfo | null }>(fns, 'booksapi-lookupisbn', interactive);
-export const registerLiveActivityDevice = httpsCallable<{ deviceId: string }, { secret: string }>(fns, 'liveactivity-registerdevice');
+export const registerLiveActivityDevice = httpsCallable<{ deviceId: string }, { secret: string }>(fns, 'liveactivity-registerdevice', interactive);
 export const reportIssue = httpsCallable<IssueReport, { recorded: true }>(fns, 'telemetry-reportissue');
 
 // The iPhone shell's Apple credential, checked server-side
 // (functions/src/appleNative.ts).
-export const appleNative = httpsCallable<AppleNativeRequest, AppleNativeResponse>(fns, 'auth-applenative');
+export const appleNative = httpsCallable<AppleNativeRequest, AppleNativeResponse>(fns, 'auth-applenative', interactive);
 
 const catalogSearchCallable = httpsCallable<CatalogSearchRequest, unknown>(fns, 'catalog-search', interactive);
 const ensureCatalogAuthorsCallable = httpsCallable<EnsureCatalogAuthorsRequest, unknown>(fns, 'catalog-ensureauthors');

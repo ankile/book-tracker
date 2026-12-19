@@ -1142,6 +1142,9 @@ test("work readers resolve aliases and return only consented redacted summaries"
       get: async () => snap(path, settings[path]),
     };
   });
+  t.mock.method(db, "getAll", async (...refs: Array<{get(): Promise<unknown>}>) =>
+    Promise.all(refs.map((ref) => ref.get())),
+  );
   t.mock.method(db, "runTransaction", async (handler: Handler<{
     get(): Promise<{data(): undefined}>;
     set(): void;

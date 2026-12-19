@@ -126,10 +126,22 @@ function threeggleOutage(code: string): HttpsError {
   );
 }
 export async function inspectThreeggle(token: string, includeProjects = true) {
-  const response = await threeggleRequest(token, {
+  const contextPromise = threeggleRequest(token, {
     client: "book-tracker",
     action: "context",
   });
+  const projectsPromise = includeProjects
+    ? threeggleRequest(token, {
+        client: "book-tracker",
+        action: "projects",
+      })
+    : null;
+  const [contextSettled, projectsSettled] = await Promise.allSettled([
+    contextPromise,
+    ...(projectsPromise !== null ? [projectsPromise] : []),
+  ]);
+  if (contextSettled.status === "rejected") throw contextSettled.reason;
+  const response = contextSettled.value;
   if (!response.response.ok) {
     const code = response.response.error.code;
     if (response.status === 429 || response.status >= 500)
@@ -149,11 +161,9 @@ export async function inspectThreeggle(token: string, includeProjects = true) {
       "failed-precondition",
       "This Threeggle server does not support the required timer API.",
     );
-  if (!includeProjects) return { context, projects: [] };
-  const projects = await threeggleRequest(token, {
-    client: "book-tracker",
-    action: "projects",
-  });
+  if (!includeProjects || projectsSettled === undefined) return { context, projects: [] };
+  if (projectsSettled.status === "rejected") throw projectsSettled.reason;
+  const projects = projectsSettled.value;
   if (
     !projects.response.ok &&
     (projects.status === 429 || projects.status >= 500)
@@ -214,8 +224,10 @@ export async function activateConnection(
         projectId: input.projectId,
       };
     } else {
-      const me = await togglFetch(input.token, "GET", "/me");
-      const projectReply = await togglFetch(input.token, "GET", "/me/projects");
+      const [me, projectReply] = await Promise.all([
+        togglFetch(input.token, "GET", "/me"),
+        togglFetch(input.token, "GET", "/me/projects"),
+      ]);
       if (!me.ok || !projectReply.ok)
         throw new HttpsError(
           "failed-precondition",

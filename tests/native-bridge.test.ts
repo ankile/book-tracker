@@ -313,7 +313,7 @@ async function loadBridge(shell: { postMessage(message: unknown): Promise<unknow
   mocks.resetBridgeMockState();
   const shellMod = await import(`../src/lib/native/shell.ts${tag}`);
   const bridgeMod = await import(`../src/lib/native/bridge.ts${tag}`);
-  return { mocks, shellMod, bridgeMod, bridgeWindow };
+  return { mocks, shellMod, bridgeMod, bridgeWindow, bridgeDocument };
 }
 
 const flushMicrotasks = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -448,4 +448,52 @@ test("signedOut clears buffered stops and suppresses pre-sign-out pendingStop wi
 
   assert.equal(helloCount, 1, "hello is still sent only once per page load");
   assert.deepEqual(mocks.bridgeMockState.stopRequests, [], "no pre-sign-out pendingStop or buffered event leaked");
+});
+
+test("bridge deduplicates identical timer payloads while visible and republishes after returning to foreground", async (t) => {
+  const deviceId = randomUUID();
+  const timerPosts: unknown[] = [];
+  const shell = {
+    postMessage: async (message: unknown) => {
+      const type = (message as { type?: string }).type;
+      if (type === "hello") {
+        return { deviceId, registeredUid: "reader-1", environment: "production", pendingStop: null };
+      }
+      if (type === "timer") {
+        timerPosts.push(message);
+        return { registeredUid: "reader-1" };
+      }
+      return {};
+    },
+  };
+  const { mocks, bridgeMod, bridgeDocument } = await loadBridge(shell);
+  const stop = bridgeMod.startBridge(shell, "reader-1");
+  t.after(() => stop());
+  await flushMicrotasks();
+
+  const fireIdleClaim = () => {
+    const claimListener = mocks.bridgeMockState.listeners.find((l) => l.path === "users/reader-1/timerLifecycle/current");
+    assert.ok(claimListener);
+    claimListener.onNext({
+      exists: () => false,
+      id: "current",
+      ref: { path: claimListener.path },
+      metadata: { fromCache: false, hasPendingWrites: false },
+      data: () => undefined,
+    });
+  };
+
+  fireIdleClaim();
+  fireIdleClaim();
+  await flushMicrotasks();
+  assert.equal(timerPosts.length, 1, "duplicate identical timer snapshot is suppressed");
+
+  // Going hidden then visible resets deduplication so the shell is re-synced on resume.
+  bridgeDocument.visibilityState = "hidden";
+  bridgeDocument.dispatchEvent(new Event("visibilitychange"));
+  bridgeDocument.visibilityState = "visible";
+  bridgeDocument.dispatchEvent(new Event("visibilitychange"));
+  fireIdleClaim();
+  await flushMicrotasks();
+  assert.equal(timerPosts.length, 2, "foreground resume republishes timer state once");
 });
