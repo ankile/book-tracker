@@ -78,6 +78,28 @@ export function createResumeMonitor(
   };
 }
 
+export interface PerfEvent {
+  name: string;
+  ms?: number;
+  detail?: Record<string, boolean | number | string>;
+  at: number;
+}
+
+const MAX_PERF_EVENTS = 60;
+const perfEvents: PerfEvent[] = [];
+
+export function recordPerf(
+  name: string,
+  ms?: number,
+  detail?: Record<string, boolean | number | string>,
+): void {
+  if (perfEvents.length >= MAX_PERF_EVENTS) perfEvents.shift();
+  const entry: PerfEvent = { name, at: Math.round(performance.now()) };
+  if (ms !== undefined) entry.ms = Math.round(ms);
+  if (detail !== undefined) entry.detail = detail;
+  perfEvents.push(entry);
+}
+
 let storagePersisted: boolean | 'unsupported' | undefined;
 export function recordStoragePersisted(value: boolean | 'unsupported'): void {
   storagePersisted = value;
@@ -96,6 +118,7 @@ export function launchReport() {
         ...((entry as PerformanceMark).detail ? { detail: (entry as PerformanceMark).detail } : {}),
       })),
     resumes: resumes.map((sample) => ({ ...sample })),
+    events: perfEvents.map((event) => ({ ...event })),
     storagePersisted: storagePersisted ?? 'not requested',
   };
 }

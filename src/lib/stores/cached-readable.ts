@@ -10,6 +10,7 @@ export interface CachedReadableOptions {
   // When false, an unsubscribed listener tears down immediately so a failed
   // listener is never held warm and the next subscriber retries cleanly.
   shouldKeepWarm?: () => boolean;
+  onLifecycle?: (event: 'start' | 'warm-hit' | 'stop') => void;
 }
 
 // A readable store that keeps its last value when nobody is listening.
@@ -23,6 +24,7 @@ export function cachedReadable<T>(
   const store = writable(initialValue);
   const graceMs = options?.graceMs ?? 0;
   const shouldKeepWarm = options?.shouldKeepWarm;
+  const onLifecycle = options?.onLifecycle;
   let subscriberCount = 0;
   let stop: Unsubscriber | null = null;
   let stopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -30,6 +32,7 @@ export function cachedReadable<T>(
   const teardown = () => {
     stop?.();
     stop = null;
+    onLifecycle?.('stop');
   };
 
   return {
@@ -42,9 +45,13 @@ export function cachedReadable<T>(
         stopTimer = null;
         if (shouldKeepWarm !== undefined && !shouldKeepWarm()) {
           teardown();
+          onLifecycle?.('start');
           stop = start(store.set);
+        } else {
+          onLifecycle?.('warm-hit');
         }
       } else if (subscriberCount === 1) {
+        onLifecycle?.('start');
         stop = start(store.set);
       }
 

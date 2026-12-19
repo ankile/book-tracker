@@ -8,6 +8,7 @@ import { get } from 'svelte/store';
 import { TIME_TRACKING_ACTIONS } from '../shared/time-tracking-api.ts';
 import { initialQueue } from '../shared/timeTracking.ts';
 import type { Connection, TimerIntent, TimerStartClock } from '../shared/timeTracking.ts';
+import { launchReport } from '../src/lib/launch-timing.ts';
 
 // The real client timer modules (timerStart, timerWarmup, timeTracking,
 // timer-recovery) run against the fixture's callables and server documents.
@@ -1214,4 +1215,69 @@ test('inline delivery is ignored when operationId is unconfirmed, and slow onlin
     'both queue and results fallback listeners open at 2500ms',
   );
   assert.equal(state.activeListeners.size, 0, 'both fallback listeners are unsubscribed after resolution');
+
+  // Verify timer-stop telemetry distinguishes source and outcome cleanly.
+  const latestEvent = () => launchReport().events.at(-1);
+  assert.deepEqual(latestEvent()?.detail, { source: 'listener', outcome: 'interval' });
+
+  // Abort after listeners open must still record source: none, outcome: aborted.
+  const abortController = new AbortController();
+  const stopAbort = savedIntent('stop', Date.now() - 60_000);
+  const abortedWait = waitForTimerStop('reader', stopAbort.operationId, abortController.signal);
+  await settle();
+  abortController.abort();
+  assert.equal(await abortedWait, null);
+  assert.deepEqual(latestEvent()?.detail, { source: 'none', outcome: 'aborted' });
+
+  // Timeout after listeners open must record source: none, outcome: timeout.
+  const stopTimeout = savedIntent('stop', Date.now() - 60_000);
+  const timeoutWait = waitForTimerStop('reader', stopTimeout.operationId, new AbortController().signal);
+  await settle();
+  t.mock.timers.tick(15_000);
+  assert.equal(await timeoutWait, null);
+  assert.deepEqual(latestEvent()?.detail, { source: 'none', outcome: 'timeout' });
+
+  // Rejected inline delivery records source: inline, outcome: rejected.
+  const stopRejected = savedIntent('stop', Date.now() - 60_000);
+  await assert.rejects(
+    waitForTimerStop(
+      'reader',
+      stopRejected.operationId,
+      new AbortController().signal,
+      Promise.resolve({ state: 'rejected', operationId: stopRejected.operationId }),
+      true,
+    ),
+  );
+  assert.deepEqual(latestEvent()?.detail, { source: 'inline', outcome: 'rejected' });
+
+  // Verify timer-start only records 'started' on confirmed success.
+  t.mock.timers.reset();
+  state.handlers.set('context', (data: unknown) => (data as { warmup?: true }).warmup ? { warm: true } : contextAnswer(null));
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    return { accepted: true, operationId: intent.operationId, delivery: { status: 'paused' } };
+  });
+  await start(threeggle, []).done;
+  assert.deepEqual(latestEvent()?.detail, { inline: true, outcome: 'unknown' });
+
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    return { accepted: true, operationId: intent.operationId };
+  });
+  await start(threeggle, []).done;
+  assert.deepEqual(latestEvent()?.detail, { inline: false, outcome: 'unknown' });
+
+  state.handlers.set('accept', (data: unknown) => {
+    if ((data as { warmup?: true }).warmup) return { warm: true };
+    const { intent } = data as AcceptData;
+    return {
+      accepted: true,
+      operationId: intent.operationId,
+      delivery: { status: 'synced', response: started(intent.operationId) },
+    };
+  });
+  await start(threeggle, []).done;
+  assert.deepEqual(latestEvent()?.detail, { inline: true, outcome: 'started' });
 });

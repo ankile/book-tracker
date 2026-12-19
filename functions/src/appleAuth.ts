@@ -1,5 +1,6 @@
 import * as functions from "firebase-functions/v1";
 import {logger} from "firebase-functions";
+import {takeColdStart} from "./phaseTiming";
 import {
   AppleTokenError,
   adminAppleAccounts,
@@ -68,13 +69,15 @@ export async function exchangeAppleToken(
   callerUid: string | null,
   exchange: AppleExchange,
 ): Promise<{linked: true} | {customToken: string}> {
+  const coldStart = takeColdStart();
+  const startedAt = Date.now();
   const request = decodeAppleNativeRequest(data);
   if (request === null) {
     throw new functions.https.HttpsError("invalid-argument", "Invalid Apple sign-in request.");
   }
   if (request.linkTo === null) {
     const signedIn = await signInWithAppleIdentity(await verified(request, exchange), exchange.accounts);
-    logger.info("auth.applenative", {mode: "sign-in"});
+    logger.info("auth.applenative", {mode: "sign-in", coldStart, durationMs: Date.now() - startedAt});
     return signedIn;
   }
   // The page read the account when the reader tapped; a session that
@@ -85,7 +88,7 @@ export async function exchangeAppleToken(
   }
   const identity = await verified(request, exchange);
   const linked = await linkAppleIdentity(callerUid, identity, exchange.accounts);
-  logger.info("auth.applenative", {mode: "link"});
+  logger.info("auth.applenative", {mode: "link", coldStart, durationMs: Date.now() - startedAt});
   return linked;
 }
 

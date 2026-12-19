@@ -32,6 +32,7 @@ Once a user is signed in, run `window.bookTrackerDiagnostics.launch()` in the co
   - `books-first`: the first snapshot of the books list. `detail.fromCache` says whether it came from the local cache.
   - `books-server`: the first books snapshot confirmed by the server.
 - `resumes`: up to the last 20 resume samples (see below).
+- `events`: up to the last 60 local performance events (`name`, `at` ms since navigation start, optional `ms` duration and bounded `detail` counts/enums) covering online Threeggle starts (`timer-start`), online timer stops (`timer-stop`), word-estimate fetches (`word-estimates`), and history-listener warm-grace lifecycle (`history-listener`).
 - `storagePersisted`: the browser's answer to the persistent-storage request made after sign-in (`true`, `false` or `unsupported`), or `not requested`.
 
 Each time the app returns to the foreground after at least 30 seconds hidden, the probe times a server read of the user's own document over the live channel and appends a sample: `hiddenMs` (how long the app was hidden), `serverMs` (from becoming visible to the read settling; `null` while it is pending), `outcome` (`pending`, `server` or `failed`), and on failure `code` (the error code, or `unknown`). A sample that stays `pending` or has a long `serverMs` points at a channel that stalled after resume. The probe's own read may wake the channel, so treat `serverMs` as a lower bound.

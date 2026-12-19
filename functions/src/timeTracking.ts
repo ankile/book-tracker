@@ -1,4 +1,4 @@
-import { phaseTimer } from "./phaseTiming";
+import { phaseTimer, takeColdStart } from "./phaseTiming";
 import * as functions from "firebase-functions/v1";
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import {
@@ -136,22 +136,32 @@ function operation(value: unknown): string {
 async function warmUp(
   data: unknown,
   context: functions.https.CallableContext,
+  coldStart: boolean,
 ): Promise<{ warm: true } | null> {
   if (!wireRecord(data) || data.warmup !== true) return null;
+  const timing = phaseTimer("timetracking.warmup_timing", coldStart);
   const uid = requireVerifiedUid(context);
   await Promise.all([
     getFirestore().doc(`users/${uid}`).get(),
     warmCredentialStore(uid),
   ]);
+  timing.mark("warm");
+  timing.log({});
   return { warm: true };
 }
 exports.inspect = callable.https.onCall(async (data: unknown, context) => {
+  const timing = phaseTimer("timetracking.inspect_timing");
   const uid = requireVerifiedUid(context),
     d = input(data);
   await connectionQuota(uid);
-  return inspectThreeggle(text(d.token, 4096));
+  timing.mark("quota");
+  const inspected = await inspectThreeggle(text(d.token, 4096));
+  timing.mark("remote");
+  timing.log({ projectCount: inspected.projects.length });
+  return inspected;
 });
 exports.connect = callable.https.onCall(async (data: unknown, context) => {
+  const timing = phaseTimer("timetracking.connect_timing");
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (
@@ -179,12 +189,15 @@ exports.connect = callable.https.onCall(async (data: unknown, context) => {
     ...(d.projectId === undefined ? {} : { projectId: d.projectId }),
     repair: d.repair === true,
   });
+  timing.mark("activate");
+  timing.log({ provider: d.provider, repair: d.repair === true });
   return { connection };
 });
 exports.context = callable.https.onCall(async (data: unknown, context) => {
-  const warm = await warmUp(data, context);
+  const coldStart = takeColdStart();
+  const warm = await warmUp(data, context, coldStart);
   if (warm) return warm;
-  const timing = phaseTimer("timetracking.context_timing");
+  const timing = phaseTimer("timetracking.context_timing", coldStart);
   const uid = requireVerifiedUid(context);
   const user = await getFirestore().doc(`users/${uid}`).get();
   assertLiveAccount(user.exists, user.get("deletedAt"));
@@ -222,9 +235,10 @@ exports.context = callable.https.onCall(async (data: unknown, context) => {
 // measures its offset for later calls and for timer stops it can only write
 // as an offline batch, which the server cannot time itself.
 exports.accept = callable.https.onCall(async (data: unknown, context) => {
+  const coldStart = takeColdStart();
   const receivedAt = Date.now();
   const clock = requestClock(data, receivedAt);
-  const warm = await warmUp(data, context);
+  const warm = await warmUp(data, context, coldStart);
   if (warm) return { ...warm, ...clockReply(receivedAt) };
   const uid = requireVerifiedUid(context),
     d = input(data),
@@ -237,7 +251,7 @@ exports.accept = callable.https.onCall(async (data: unknown, context) => {
       version: text(running.version, 256),
     };
   }
-  const delivery = await acceptAndDeliver(uid, intent, expectedRunning, clock);
+  const delivery = await acceptAndDeliver(uid, intent, expectedRunning, clock, coldStart);
   return {
     accepted: true,
     operationId: intent.operationId,
@@ -246,13 +260,15 @@ exports.accept = callable.https.onCall(async (data: unknown, context) => {
   };
 });
 exports.retry = callable.https.onCall(async (data: unknown, context) => {
+  const coldStart = takeColdStart();
   const uid = requireVerifiedUid(context),
     id = operation(input(data).operationId);
   await retryTimerOperation(uid, id);
-  await processTimerQueue(uid, id);
+  await processTimerQueue(uid, id, undefined, coldStart);
   return { accepted: true };
 });
 exports.replace = callable.https.onCall(async (data: unknown, context) => {
+  const coldStart = takeColdStart();
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (d.reviewed !== true)
@@ -267,7 +283,7 @@ exports.replace = callable.https.onCall(async (data: unknown, context) => {
     intent,
     d.correctedProjectId === undefined ? undefined : text(d.correctedProjectId),
   );
-  await processTimerQueue(uid, intent.operationId);
+  await processTimerQueue(uid, intent.operationId, undefined, coldStart);
   return { accepted: true };
 });
 exports.clear = callable.https.onCall(async (data: unknown, context) => {
@@ -323,6 +339,7 @@ exports.syncqueue = onDocumentWritten(
     retry: true,
   },
   async (event) => {
+    const coldStart = takeColdStart();
     const status: unknown = event.data?.after.get("status");
     if (
       !event.data?.after.exists ||
@@ -355,7 +372,7 @@ exports.syncqueue = onDocumentWritten(
         return;
     }
     await requireLiveUser(event.params.uid);
-    await processTimerQueue(event.params.uid, event.params.operationId);
+    await processTimerQueue(event.params.uid, event.params.operationId, undefined, coldStart);
     const current = await ref.get();
     if (
       current.exists &&
@@ -389,6 +406,7 @@ exports.acknowledge = callable.https.onCall(async (data: unknown, context) => {
 });
 
 exports.sweep = callable.https.onCall(async (_data: unknown, context) => {
+  const coldStart = takeColdStart();
   const uid = requireVerifiedUid(context);
   const [, rows] = await Promise.all([
     requireLiveUser(uid),
@@ -409,7 +427,7 @@ exports.sweep = callable.https.onCall(async (_data: unknown, context) => {
       claimedAt > Date.now() - 180000
     )
       continue;
-    await processTimerQueue(uid, row.id);
+    await processTimerQueue(uid, row.id, undefined, coldStart);
     processed++;
   }
   return { processed };

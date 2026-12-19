@@ -27,6 +27,8 @@ final class WebViewController: UIViewController {
     /// The current page has said `hello`, so it listens for stop events.
     private var pageListening = false
     private var hasLoadedPage = false
+    private var hasEverLoadedPage = false
+    private var loadStartedAt: ContinuousClock.Instant?
     private var needsReloadAfterTermination = false
     private var recentTerminationDates: [Date] = []
     private var lifecycleObservers: [NSObjectProtocol] = []
@@ -140,6 +142,7 @@ final class WebViewController: UIViewController {
     private func load(resetTerminationHistory: Bool = true) {
         retryView.isHidden = true
         needsReloadAfterTermination = false
+        loadStartedAt = .now
         if resetTerminationHistory {
             recentTerminationDates.removeAll()
         }
@@ -222,7 +225,14 @@ extension WebViewController: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let firstLoad = !hasEverLoadedPage
         hasLoadedPage = true
+        hasEverLoadedPage = true
+        if let started = loadStartedAt {
+            loadStartedAt = nil
+            let elapsedMs = Int((started.duration(to: .now) / .milliseconds(1)).rounded())
+            log.info("page load finished in \(elapsedMs)ms (firstLoad=\(firstLoad))")
+        }
         #if DEBUG
         // Service workers run only on App-Bound Domains; log whether one controls the page.
         webView.evaluateJavaScript("navigator.serviceWorker ? String(!!navigator.serviceWorker.controller) : 'unavailable'") { result, error in
@@ -232,7 +242,12 @@ extension WebViewController: WKNavigationDelegate {
         #endif
     }
 
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        loadStartedAt = nil
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        loadStartedAt = nil
         log.error("load failed: \(error.localizedDescription)")
         if (error as NSError).code == NSURLErrorCancelled { return }
         // Offline with nothing in the service worker cache.
@@ -245,7 +260,9 @@ extension WebViewController: WKNavigationDelegate {
         pageListening = false
         hasLoadedPage = false
         appleSignIn.cancel()
-        if UIApplication.shared.applicationState == .background {
+        let isBackground = UIApplication.shared.applicationState == .background
+        log.info("web content terminated (background=\(isBackground))")
+        if isBackground {
             needsReloadAfterTermination = true
             return
         }
@@ -265,7 +282,10 @@ extension WebViewController: WKNavigationDelegate {
         // WebKit clears `webView.url` after the termination callback returns,
         // so use `reload()` directly to restore the current back-forward item,
         // falling back to a fresh load only when WebKit has nothing to reload.
-        if webView.reload() == nil {
+        loadStartedAt = .now
+        let usedBackForward = webView.reload() != nil
+        log.info("reloading after termination (backForward=\(usedBackForward), recentCount=\(self.recentTerminationDates.count))")
+        if !usedBackForward {
             load(resetTerminationHistory: false)
         }
     }

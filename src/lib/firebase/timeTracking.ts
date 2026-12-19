@@ -67,6 +67,7 @@ import type {
   TimeTrackingEntry,
 } from "../../../shared/time-tracking-api.ts";
 import { addError } from "../stores/errors.ts";
+import { recordPerf } from "../launch-timing.ts";
 
 export function isTimerV2(timer: unknown): timer is TimerV2 {
   return wireRecord(timer) && timer.version === 2;
@@ -296,17 +297,24 @@ function decodeAcceptDelivery(value: unknown): AcceptDelivery | undefined {
   };
 }
 
-export function refusedStartFromResponse(
+export type StartReceiptOutcome =
+  | { kind: "started" }
+  | { kind: "refused"; current: TimeTrackingEntry | null }
+  | { kind: "failed" }
+  | { kind: "missing" }
+  | { kind: "unknown" };
+
+export function startReceiptFromResponse(
   response: TimeTrackingResponse | undefined,
-): { current: TimeTrackingEntry | null } | null {
-  if (response === undefined || response.ok || response.error.code !== "running_changed") {
-    return null;
-  }
+): StartReceiptOutcome {
+  if (response === undefined) return { kind: "missing" };
+  if (response.ok) return { kind: "started" };
+  if (response.error.code !== "running_changed") return { kind: "failed" };
   const details = response.error.details;
   if (details === undefined || !("current" in details)) {
     throw new Error("Threeggle refused the start without its running activity.");
   }
-  return { current: details.current };
+  return { kind: "refused", current: details.current };
 }
 
 async function sendRow(
@@ -430,26 +438,37 @@ export function waitForTimerStop(
 ): Promise<TimerInterval | null> {
   belongs(uid);
   if (!navigator.onLine || signal.aborted) return Promise.resolve(null);
+  const started = performance.now();
   return new Promise((resolve, reject) => {
     let done = false;
     let listenersOpen = false;
     let stopResult = () => {};
     let stopQueue = () => {};
     let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (interval: TimerInterval | null, error?: unknown) => {
+    const finish = (
+      interval: TimerInterval | null,
+      error: unknown,
+      source: "inline" | "listener" | "none",
+      outcome: "interval" | "refused" | "timeout" | "offline" | "aborted" | "rejected" | "error",
+    ) => {
       if (done) return;
       done = true;
       clearTimeout(timeout);
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
       stopResult();
       stopQueue();
-      window.removeEventListener("offline", pending);
-      signal.removeEventListener("abort", pending);
+      window.removeEventListener("offline", onOffline);
+      signal.removeEventListener("abort", onAbort);
+      recordPerf("timer-stop", performance.now() - started, {
+        source,
+        outcome,
+      });
       if (error !== undefined) reject(error);
       else resolve(interval);
     };
-    const pending = () => finish(null);
-    const timeout = setTimeout(pending, 15000);
+    const onOffline = () => finish(null, undefined, "none", "offline");
+    const onAbort = () => finish(null, undefined, "none", "aborted");
+    const timeout = setTimeout(() => finish(null, undefined, "none", "timeout"), 15000);
     const openListeners = () => {
       if (done || listenersOpen) return;
       listenersOpen = true;
@@ -465,7 +484,7 @@ export function waitForTimerStop(
             belongs(uid);
             const interval: unknown = snap.get("interval");
             if (interval !== undefined) {
-              finish(decodeTimerInterval(interval));
+              finish(decodeTimerInterval(interval), undefined, "listener", "interval");
               return;
             }
             // Reader compatibility with receipts saved before interval projection.
@@ -475,15 +494,20 @@ export function waitForTimerStop(
               "entry" in response.result &&
               response.result.entry.endTime !== null
             )
-              finish({
-                start: new Date(response.result.entry.startTime).toISOString(),
-                end: new Date(response.result.entry.endTime).toISOString(),
-              });
+              finish(
+                {
+                  start: new Date(response.result.entry.startTime).toISOString(),
+                  end: new Date(response.result.entry.endTime).toISOString(),
+                },
+                undefined,
+                "listener",
+                "interval",
+              );
           } catch (error) {
-            finish(null, error);
+            finish(null, error, "listener", "error");
           }
         },
-        (error) => finish(null, error),
+        (error) => finish(null, error, "listener", "error"),
       );
       stopQueue = onSnapshot(
         doc(db, "users", uid, "timeTrackingQueue", operationId),
@@ -502,16 +526,18 @@ export function waitForTimerStop(
                 new Error(
                   "The remote stop needs review. Open Time tracking in settings before adding reading time.",
                 ),
+                "listener",
+                "refused",
               );
           } catch (error) {
-            finish(null, error);
+            finish(null, error, "listener", "error");
           }
         },
-        (error) => finish(null, error),
+        (error) => finish(null, error, "listener", "error"),
       );
     };
-    window.addEventListener("offline", pending);
-    signal.addEventListener("abort", pending);
+    window.addEventListener("offline", onOffline);
+    signal.addEventListener("abort", onAbort);
     if (delivery !== undefined) {
       void delivery.then((result) => {
         if (done) return;
@@ -521,12 +547,14 @@ export function waitForTimerStop(
             new Error(
               "The stop was refused. Open Time tracking in settings to recover the saved operation before adding reading time.",
             ),
+            "inline",
+            "rejected",
           );
           return;
         }
         if (result.state === "accepted" && result.outcome !== undefined) {
           if (result.outcome.interval !== undefined) {
-            finish(result.outcome.interval);
+            finish(result.outcome.interval, undefined, "inline", "interval");
             return;
           }
           if (["terminal", "paused"].includes(result.outcome.status)) {
@@ -535,6 +563,8 @@ export function waitForTimerStop(
               new Error(
                 "The remote stop needs review. Open Time tracking in settings before adding reading time.",
               ),
+              "inline",
+              "refused",
             );
             return;
           }
@@ -660,10 +690,10 @@ export async function reconcileTimerOutbox(uid: string): Promise<void> {
 // a real refusal (surfaceRefusedStarts).
 export const RECEIPT_TIMEOUT_MS = 5_000;
 const receiptTimeout = new Error("The receipt read timed out.");
-export async function refusedStart(
+export async function readStartReceipt(
   uid: string,
   operationId: string,
-): Promise<{ current: TimeTrackingEntry | null } | null | "unknown"> {
+): Promise<StartReceiptOutcome> {
   belongs(uid);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -684,9 +714,9 @@ export async function refusedStart(
       throw error;
     },
   ).finally(() => clearTimeout(timer));
-  if (result === null) return "unknown";
-  if (!result.exists() || result.get("response") === undefined) return null;
-  return refusedStartFromResponse(decodeTimeTrackingResponse(result.get("response")));
+  if (result === null) return { kind: "unknown" };
+  if (!result.exists() || result.get("response") === undefined) return { kind: "missing" };
+  return startReceiptFromResponse(decodeTimeTrackingResponse(result.get("response")));
 }
 // Start operations a live tap (startTimerV2) still owns: it reads their
 // receipt, acknowledges a refusal and prompts to switch itself, so the
@@ -726,17 +756,17 @@ export async function surfaceRefusedStarts(
     const row = decodeQueueV2(snap.data());
     if (row.intent.action !== "start" || row.status !== "terminal") continue;
     if (startsInFlight.has(row.intent.operationId)) continue;
-    const refused = await refusedStart(uid, row.intent.operationId);
-    if (refused === "unknown") continue; // the next pass reads it again
-    if (refused === null)
+    const receipt = await readStartReceipt(uid, row.intent.operationId);
+    if (receipt.kind === "unknown") continue; // the next pass reads it again
+    if (receipt.kind !== "refused")
       throw new Error("A refused timer start has no refusal receipt.");
     // The banner goes first: an acknowledge that lands but times out on
     // the client would otherwise lose it, and the next pass would no longer
     // find the row. A failed acknowledge costs at most a repeat.
     addError(
-      refused.current === null
+      receipt.current === null
         ? `Reading “${row.intent.description}” did not start because Threeggle's activity changed. Start it again if you are still reading.`
-        : `Threeggle was tracking “${refused.current.description}”, so reading “${row.intent.description}” did not start. Start it again to switch.`,
+        : `Threeggle was tracking “${receipt.current.description}”, so reading “${row.intent.description}” did not start. Start it again to switch.`,
     );
     await timerAcknowledge({
       operationId: row.intent.operationId,

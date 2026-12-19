@@ -4,13 +4,14 @@ import {
   inspectResult,
   newTimerIntent,
   pendingOperation,
-  refusedStart,
-  refusedStartFromResponse,
+  readStartReceipt,
+  startReceiptFromResponse,
   startsInFlight,
   submitTimerOperation,
 } from "./timeTracking.ts";
 import { timerContextForStart, unreachable } from "./timerWarmup.ts";
 import { addError } from "../stores/errors.ts";
+import { recordPerf } from "../launch-timing.ts";
 
 // Context failures that say nothing about the running activity
 // (timerWarmup.ts) take the path an offline tap takes: a local timer whose
@@ -67,6 +68,7 @@ export async function startTimerV2(input: {
   // only if it still matches and otherwise refuses with what is running now,
   // so a stale snapshot costs one more round trip, never a wrong switch.
   for (;;) {
+    const started = performance.now();
     const { intent, delivery } = await submit("accept", expected);
     // While this tap owns the operation, the recovery pass leaves its
     // refusal to the tap (surfaceRefusedStarts). A refusal the tap
@@ -79,25 +81,39 @@ export async function startTimerV2(input: {
       // accept callable returned the inline delivery outcome, use it without
       // a second server read; otherwise fall back to reading the receipt doc.
       const delivered = await delivery;
-      if (delivered.state !== "accepted") return;
-      const refused =
-        delivered.outcome !== undefined
-          ? refusedStartFromResponse(delivered.outcome.response)
-          : await refusedStart(uid, intent.operationId);
-      if (refused === null || refused === "unknown") return;
+      if (delivered.state !== "accepted") {
+        recordPerf("timer-start", performance.now() - started, { state: delivered.state });
+        return;
+      }
+      const { outcome } = delivered;
+      let receipt;
+      if (outcome !== undefined) {
+        const parsed = startReceiptFromResponse(outcome.response);
+        receipt =
+          parsed.kind === "started" && outcome.status !== "synced"
+            ? { kind: "unknown" as const }
+            : parsed;
+      } else {
+        receipt = await readStartReceipt(uid, intent.operationId);
+      }
+      recordPerf("timer-start", performance.now() - started, {
+        inline: outcome !== undefined,
+        outcome: receipt.kind === "missing" ? "unknown" : receipt.kind,
+      });
+      if (receipt.kind !== "refused") return;
       // Nothing started remotely and the receipt says so, so there is no
       // remote outcome to check: settle the refused row instead of leaving it
       // in the recovery list.
       await timerAcknowledge({ operationId: intent.operationId, remoteChecked: true });
       handled = true;
-      if (refused.current === null) {
+      if (receipt.current === null) {
         if (expected === null)
           throw new Error("Threeggle refused a start that matched its idle state.");
         expected = null;
         continue;
       }
-      if (!input.confirmSwitch(refused.current.description)) return;
-      expected = { key: refused.current.key, version: refused.current.version };
+      if (!input.confirmSwitch(receipt.current.description)) return;
+      expected = { key: receipt.current.key, version: receipt.current.version };
     } finally {
       if (!handled) startsInFlight.delete(intent.operationId);
     }

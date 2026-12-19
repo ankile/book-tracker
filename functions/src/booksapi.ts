@@ -1,5 +1,7 @@
 import * as functions from "firebase-functions/v1";
+import {logger} from "firebase-functions";
 import {defineJsonSecret} from "firebase-functions/params";
+import {takeColdStart} from "./phaseTiming";
 import {env} from "node:process";
 import {setTimeout as delay} from "node:timers/promises";
 import {
@@ -103,6 +105,8 @@ exports.lookupisbn = functions
     data: unknown,
     context,
   ): Promise<{volume: GoogleVolumeInfo | null}> => {
+    const coldStart = takeColdStart();
+    const startedAt = Date.now();
     const uid = requireVerifiedUid(context);
 
     // The client normalizes to a checksum-valid ISBN-13 before calling
@@ -114,6 +118,12 @@ exports.lookupisbn = functions
     // null Google result exercises the normal partial-source merge path.
     if (env.FUNCTIONS_EMULATOR === "true") {
       await requireLiveUser(uid);
+      logger.info("booksapi.lookup_isbn", {
+        coldStart,
+        found: false,
+        emulator: true,
+        durationMs: Date.now() - startedAt,
+      });
       return {volume: null};
     }
 
@@ -127,5 +137,11 @@ exports.lookupisbn = functions
     ]);
     if (live.status === "rejected") throw live.reason;
     if (volume.status === "rejected") throw volume.reason;
+    logger.info("booksapi.lookup_isbn", {
+      coldStart,
+      found: volume.value !== null,
+      emulator: false,
+      durationMs: Date.now() - startedAt,
+    });
     return {volume: volume.value};
   });

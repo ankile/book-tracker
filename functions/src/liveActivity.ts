@@ -1,5 +1,7 @@
 import * as functions from "firebase-functions/v1";
+import {logger} from "firebase-functions";
 import {onDocumentWritten} from "firebase-functions/v2/firestore";
+import {takeColdStart} from "./phaseTiming";
 import {defineSecret} from "firebase-functions/params";
 import {getFirestore} from "firebase-admin/firestore";
 import {env} from "node:process";
@@ -59,6 +61,8 @@ exports.registerdevice = functions
     enforceAppCheck: true,
   })
   .https.onCall(async (data: unknown, context) => {
+    const coldStart = takeColdStart();
+    const startedAt = Date.now();
     const uid = requireVerifiedUid(context);
     const request = decodeOrNull(decodeRegisterDeviceRequest, data);
     if (request === null) {
@@ -77,7 +81,9 @@ exports.registerdevice = functions
         "Too many device registrations. Try again later.",
       );
     }
-    return registerDevice(uid, request.deviceId);
+    const result = await registerDevice(uid, request.deviceId);
+    logger.info("liveactivity.register_device", {coldStart, durationMs: Date.now() - startedAt});
+    return result;
   });
 
 // Request bodies are the boundary where a decode failure is an answer
@@ -103,6 +109,7 @@ exports.report = functions
     secrets: APNS_SECRETS,
   })
   .https.onRequest(async (request, response) => {
+    const coldStart = takeColdStart();
     if (request.method !== "POST") {
       response.status(405).end();
       return;
@@ -112,7 +119,7 @@ exports.report = functions
       response.status(400).end();
       return;
     }
-    response.status(await applyReport(report, deps())).end();
+    response.status(await applyReport(report, deps(), coldStart)).end();
   });
 
 // Not redelivered: a redelivered start would re-push to every device that
@@ -131,6 +138,7 @@ exports.sync = onDocumentWritten(
     retry: false,
   },
   async (event) => {
+    const coldStart = takeColdStart();
     if (event.data === undefined) return;
     await syncClaimChange(
       event.params.uid,
@@ -138,6 +146,7 @@ exports.sync = onDocumentWritten(
       event.data.after.data(),
       Date.parse(event.time),
       deps(),
+      coldStart,
     );
   },
 );
