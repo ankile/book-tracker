@@ -138,20 +138,29 @@ async function warmUp(
   context: functions.https.CallableContext,
 ): Promise<{ warm: true } | null> {
   if (!wireRecord(data) || data.warmup !== true) return null;
+  const timing = phaseTimer("timetracking.warmup_timing");
   const uid = requireVerifiedUid(context);
   await Promise.all([
     getFirestore().doc(`users/${uid}`).get(),
     warmCredentialStore(uid),
   ]);
+  timing.mark("warm");
+  timing.log({});
   return { warm: true };
 }
 exports.inspect = callable.https.onCall(async (data: unknown, context) => {
+  const timing = phaseTimer("timetracking.inspect_timing");
   const uid = requireVerifiedUid(context),
     d = input(data);
   await connectionQuota(uid);
-  return inspectThreeggle(text(d.token, 4096));
+  timing.mark("quota");
+  const inspected = await inspectThreeggle(text(d.token, 4096));
+  timing.mark("remote");
+  timing.log({ projectCount: inspected.projects.length });
+  return inspected;
 });
 exports.connect = callable.https.onCall(async (data: unknown, context) => {
+  const timing = phaseTimer("timetracking.connect_timing");
   const uid = requireVerifiedUid(context),
     d = input(data);
   if (
@@ -179,6 +188,8 @@ exports.connect = callable.https.onCall(async (data: unknown, context) => {
     ...(d.projectId === undefined ? {} : { projectId: d.projectId }),
     repair: d.repair === true,
   });
+  timing.mark("activate");
+  timing.log({ provider: d.provider, repair: d.repair === true });
   return { connection };
 });
 exports.context = callable.https.onCall(async (data: unknown, context) => {

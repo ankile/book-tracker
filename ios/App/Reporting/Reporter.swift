@@ -116,7 +116,9 @@ final class Reporter {
         precondition(!change.isEmpty)
         guard let registration = identity.registration else { return Task {} }
         let entry = QueuedReport(uid: registration.uid, change: change)
-        if !coalesceWaiting(entry) {
+        if coalesceWaiting(entry) {
+            log.info("reporter coalesced entry (queueDepth=\(self.queue.count))")
+        } else {
             queue.append(entry)
         }
         return Task { await flush() }
@@ -259,12 +261,17 @@ final class Reporter {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try! Self.encoder.encode(body)
         let session = self.session
+        let started = ContinuousClock.now
         let task = Task<Int?, Never> {
             do {
                 let (_, response) = try await session.data(for: request)
-                return (response as! HTTPURLResponse).statusCode
+                let status = (response as! HTTPURLResponse).statusCode
+                let elapsedMs = Int((started.duration(to: .now) / .milliseconds(1)).rounded())
+                log.info("reporter post finished in \(elapsedMs)ms (status=\(status))")
+                return status
             } catch {
-                log.info("report not delivered, will retry: \(error.localizedDescription)")
+                let elapsedMs = Int((started.duration(to: .now) / .milliseconds(1)).rounded())
+                log.info("report not delivered after \(elapsedMs)ms, will retry: \(error.localizedDescription)")
                 return nil
             }
         }

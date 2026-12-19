@@ -57,12 +57,17 @@ test('cachedReadable with graceMs keeps a healthy listener warm across quick rem
   let starts = 0;
   let stops = 0;
   let healthy = true;
+  const lifecycle: ('start' | 'warm-hit' | 'stop')[] = [];
   const store = cachedReadable<string[]>([], () => {
     starts += 1;
     return () => {
       stops += 1;
     };
-  }, { graceMs: 1000, shouldKeepWarm: () => healthy });
+  }, {
+    graceMs: 1000,
+    shouldKeepWarm: () => healthy,
+    onLifecycle: (event) => lifecycle.push(event),
+  });
 
   const unsub1 = store.subscribe(() => {});
   assert.equal(starts, 1);
@@ -88,4 +93,5 @@ test('cachedReadable with graceMs keeps a healthy listener warm across quick rem
   healthy = false;
   unsub3();
   assert.equal(stops, 2, 'failed listener stops immediately on unsubscribe');
+  assert.deepEqual(lifecycle, ['start', 'warm-hit', 'stop', 'start', 'stop']);
 });

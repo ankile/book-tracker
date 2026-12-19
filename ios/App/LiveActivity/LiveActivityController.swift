@@ -173,7 +173,10 @@ final class LiveActivityController {
     private func reportShown(_ activity: ReadingActivity, token: Data?) {
         guard isKept(activity) else { return }
         let hex = token?.hex
-        if let previous = lastReportedToken[activity.id], previous == hex { return }
+        if let previous = lastReportedToken[activity.id], previous == hex {
+            log.info("skipped duplicate push token update")
+            return
+        }
         lastReportedToken[activity.id] = hex
         report(ReportChange(activities: [
             ReportedActivity(timerId: activity.attributes.timerId, updateToken: hex),

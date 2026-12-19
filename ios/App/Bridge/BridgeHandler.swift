@@ -41,11 +41,14 @@ final class BridgeHandler: NSObject, WKScriptMessageHandlerWithReply {
         switch message {
         case .hello:
             onHello()
+            let registeredUid = services.identity.registration?.uid
+            let pendingStop = services.inbox.pending?.jsonObject
+            log.info("bridge hello (registered=\(registeredUid != nil), pendingStop=\(pendingStop != nil))")
             return [
                 "deviceId": services.identity.deviceId,
-                "registeredUid": services.identity.registration?.uid ?? NSNull(),
+                "registeredUid": registeredUid ?? NSNull(),
                 "environment": BuildEnvironment.name,
-                "pendingStop": services.inbox.pending?.jsonObject ?? NSNull(),
+                "pendingStop": pendingStop ?? NSNull(),
             ]
         case .register(let uid, let secret):
             services.identity.register(uid: uid, secret: secret)

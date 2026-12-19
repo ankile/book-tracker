@@ -11,6 +11,7 @@ import {
 } from "./timeTracking.ts";
 import { timerContextForStart, unreachable } from "./timerWarmup.ts";
 import { addError } from "../stores/errors.ts";
+import { recordPerf } from "../launch-timing.ts";
 
 // Context failures that say nothing about the running activity
 // (timerWarmup.ts) take the path an offline tap takes: a local timer whose
@@ -67,6 +68,7 @@ export async function startTimerV2(input: {
   // only if it still matches and otherwise refuses with what is running now,
   // so a stale snapshot costs one more round trip, never a wrong switch.
   for (;;) {
+    const started = performance.now();
     const { intent, delivery } = await submit("accept", expected);
     // While this tap owns the operation, the recovery pass leaves its
     // refusal to the tap (surfaceRefusedStarts). A refusal the tap
@@ -79,11 +81,19 @@ export async function startTimerV2(input: {
       // accept callable returned the inline delivery outcome, use it without
       // a second server read; otherwise fall back to reading the receipt doc.
       const delivered = await delivery;
-      if (delivered.state !== "accepted") return;
+      if (delivered.state !== "accepted") {
+        recordPerf("timer-start", performance.now() - started, { state: delivered.state });
+        return;
+      }
+      const { outcome } = delivered;
       const refused =
-        delivered.outcome !== undefined
-          ? refusedStartFromResponse(delivered.outcome.response)
+        outcome !== undefined
+          ? refusedStartFromResponse(outcome.response)
           : await refusedStart(uid, intent.operationId);
+      recordPerf("timer-start", performance.now() - started, {
+        inline: outcome !== undefined,
+        refused: refused !== null && refused !== "unknown",
+      });
       if (refused === null || refused === "unknown") return;
       // Nothing started remotely and the receipt says so, so there is no
       // remote outcome to check: settle the refused row instead of leaving it

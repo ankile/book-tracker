@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { mock, test } from 'node:test';
 import { _persistenceKeyName } from '@firebase/auth/internal';
 import { hasPersistedUser, persistedUserKey } from '../src/lib/firebase/persistedSession.ts';
-import { createResumeMonitor, launchReport } from '../src/lib/launch-timing.ts';
+import { createResumeMonitor, launchReport, recordPerf } from '../src/lib/launch-timing.ts';
 import { DEAD_CLIENT_MESSAGE, isFirestoreAssertion, reloadAfterFirestoreAssertion } from '../src/lib/firebase/firestoreRecovery.ts';
 import { ownsCacheOutright } from '../src/lib/firebase/cacheOwnership.ts';
 import { isConfirmedOperator } from '../src/lib/admin-gate.ts';
@@ -749,4 +749,17 @@ test('a cold launch to an admin URL draws the app shell first; the console waits
   // Catalog listeners start only once the gate has passed.
   assert.match(layout, /\$derived\(confirmed \? adminCatalogOwner\(/);
   assert.match(layout, /access\.then\(\(operator\) => \{ confirmed = operator; \}/);
+});
+
+test('recordPerf keeps a bounded ring buffer exposed by launchReport', () => {
+  for (let i = 0; i < 65; i += 1) {
+    recordPerf('test-ring', i + 0.4, { index: i });
+  }
+  const { events } = launchReport();
+  assert.equal(events.length, 60);
+  assert.equal(events[0].name, 'test-ring');
+  assert.equal(events[0].ms, 5);
+  assert.deepEqual(events[0].detail, { index: 5 });
+  assert.equal(events[59].ms, 64);
+  assert.deepEqual(events[59].detail, { index: 64 });
 });

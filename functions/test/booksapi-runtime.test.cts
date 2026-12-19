@@ -3,6 +3,7 @@ require("./setup.cts");
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const test: typeof import("node:test").test = require("node:test");
 const {getFirestore}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
+const {logger}: typeof import("firebase-functions") = require("firebase-functions");
 
 type TestContext = import("node:test").TestContext;
 type UserData = Record<string, unknown> | undefined;
@@ -260,6 +261,24 @@ test("the Functions emulator returns a local miss without outbound fetch", async
     {volume: null},
   );
   assert.equal(store.userReads(), 1);
+});
+
+test("lookupisbn logs structured duration and coldStart without ISBN or title", async (t) => {
+  installUserStore(t);
+  t.mock.method(global, "fetch", async () => lifeVolume());
+  const logs: Array<[string, Record<string, unknown>]> = [];
+  t.mock.method(logger, "info", (event: string, fields: Record<string, unknown>) => {
+    logs.push([event, fields]);
+  });
+  await deployed.booksapi.lookupisbn.run({isbn: "9780316034418"}, authContext);
+  const entry = logs.find(([event]) => event === "booksapi.lookup_isbn");
+  assert.ok(entry);
+  assert.equal(typeof entry[1].coldStart, "boolean");
+  assert.equal(entry[1].found, true);
+  assert.equal(entry[1].emulator, false);
+  assert.equal(typeof entry[1].durationMs, "number");
+  assert.equal(JSON.stringify(entry[1]).includes("9780316034418"), false);
+  assert.equal(JSON.stringify(entry[1]).includes("Life"), false);
 });
 
 function hasCode(error: unknown, code: string): boolean {

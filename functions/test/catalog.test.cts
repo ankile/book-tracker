@@ -1370,6 +1370,7 @@ test("work readers resolve aliases and return only consented redacted summaries"
     personalBooks: 1,
     optedInRows: 1,
     readers: 1,
+    coldStart: readerLog[1].coldStart,
     durationMs: readerLog[1].durationMs,
     aliasesQueried: true,
   });

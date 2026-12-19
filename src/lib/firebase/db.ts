@@ -37,6 +37,7 @@ import { auth } from './auth.ts';
 import { issueReportPayload, type IssueInput } from '../utils/issueReport.ts';
 import { addError } from '../stores/errors.ts';
 import { cachedReadable, type CachedReadableOptions } from '../stores/cached-readable.ts';
+import { recordPerf } from '../launch-timing.ts';
 import { finishedAtPatch, isFinished } from '../utils/finished.ts';
 import { isReadingActivity, readOrderMillis } from '../utils/lastRead.ts';
 import { chunkPlanWrites } from '../utils/readingPlan.ts';
@@ -699,11 +700,13 @@ class Database {
       localStorage.removeItem(LEGACY_WORD_ESTIMATE_REFRESH_KEY);
       wordEstimateServerReads = new EditionServerReads(localStorage.getItem(WORD_ESTIMATE_SERVER_READS_KEY));
     }
+    const started = performance.now();
     const serverReads = wordEstimateServerReads;
     const now = Date.now();
     const WORD_ESTIMATE_CONCURRENCY = 10;
     const results = new Array<EditionWordEstimate | null>(editionIds.length);
     let nextIndex = 0;
+    let serverHits = 0;
     const readOne = (editionId: string): Promise<EditionWordEstimate | null> => {
       let read = wordEstimateReads.get(editionId);
       if (read === undefined) {
@@ -719,6 +722,7 @@ class Database {
           if (outcome.kind === 'unreachable') wordEstimateReads.delete(editionId);
           if (outcome.kind !== 'read' || !outcome.snapshot.exists()) return null;
           const { snapshot } = outcome;
+          if (!snapshot.metadata.fromCache) serverHits += 1;
           return decodeStored(() => decodeEditionWordEstimate(snapshot.data(), snapshot.ref.path));
         });
         wordEstimateReads.set(editionId, read);
@@ -740,6 +744,9 @@ class Database {
       const estimate = results[index];
       if (estimate !== null) estimates.set(editionId, estimate);
     });
+    if (editionIds.length > 0) {
+      recordPerf('word-estimates', performance.now() - started, { requested: editionIds.length, serverReads: serverHits });
+    }
     return estimates;
   }
 
@@ -1150,6 +1157,7 @@ class Database {
     }, {
       graceMs: HISTORY_LISTENER_GRACE_MS,
       shouldKeepWarm: () => get(historyStates.read(userId)) !== LISTENER_FAILED,
+      onLifecycle: (event) => recordPerf('history-listener', undefined, { event }),
     });
   }
 

@@ -1,5 +1,15 @@
 import { logger } from "firebase-functions";
 
+let instanceCold = true;
+
+// Returns true once per Cloud Functions container instance, so production
+// logs can separate cold-start latency from warm request latency.
+export function takeColdStart(): boolean {
+  const cold = instanceCold;
+  instanceCold = false;
+  return cold;
+}
+
 // Wall-clock phases of one timer request, logged as a single line so the
 // start/stop critical path can be read from production logs. Durations and
 // bounded labels only: never descriptions, tokens or remote titles.
@@ -7,6 +17,7 @@ import { logger } from "firebase-functions";
 // runs concurrently inside one phase, so they overlap each other and the
 // phase that contains them.
 export function phaseTimer(event: string) {
+  const coldStart = takeColdStart();
   const started = Date.now();
   let last = started;
   const phases: Record<string, number> = {};
@@ -23,9 +34,10 @@ export function phaseTimer(event: string) {
       spans[name] = Date.now() - begun;
       return value;
     },
-    log(fields: Record<string, string | number | null>): void {
+    log(fields: Record<string, string | number | boolean | null>): void {
       logger.info(event, {
         ...fields,
+        coldStart,
         phases,
         ...(Object.keys(spans).length ? { spans } : {}),
         totalMs: Date.now() - started,

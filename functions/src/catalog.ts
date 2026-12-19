@@ -1,5 +1,6 @@
 import * as functions from "firebase-functions/v1";
 import {logger} from "firebase-functions";
+import {takeColdStart} from "./phaseTiming";
 import {
   DocumentReference,
   DocumentSnapshot,
@@ -1478,42 +1479,72 @@ exports.search = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<{results: CatalogSearchResult[]}> => {
+  const coldStart = takeColdStart();
+  const startedAt = Date.now();
   const uid = requireVerifiedUid(context);
   const request: CatalogSearchRequest = decodeCatalogSearchRequest(data, invalidArgument);
   await requireLiveUser(uid);
+  const mode = request.isbn13 !== undefined ? "isbn"
+    : request.externalId !== undefined ? "externalId"
+      : request.title !== undefined ? "title" : "empty";
+  let results: CatalogSearchResult[] = [];
   if (request.isbn13 !== undefined) {
     const exact = await exactIsbnResult(request.isbn13);
-    if (exact !== null) return {results: [exact]};
+    if (exact !== null) results = [exact];
   }
-  if (request.externalId !== undefined) {
+  if (results.length === 0 && request.externalId !== undefined) {
     const exact = await exactExternalIdResult(request.externalId);
-    if (exact !== null) return {results: [exact]};
+    if (exact !== null) results = [exact];
   }
-  if (request.title === undefined) return {results: []};
-  if (request.authorNames === undefined) {
-    throw new Error("A decoded title search must carry its author names.");
+  if (results.length === 0 && request.title !== undefined) {
+    if (request.authorNames === undefined) {
+      throw new Error("A decoded title search must carry its author names.");
+    }
+    results = await titleResults(request.title, request.authorNames);
   }
-  return {results: await titleResults(request.title, request.authorNames)};
+  logger.info("catalog.search", {
+    coldStart,
+    mode,
+    resultCount: results.length,
+    durationMs: Date.now() - startedAt,
+  });
+  return {results};
 });
 
 exports.create = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<CatalogCreateResult> => {
+  const coldStart = takeColdStart();
+  const startedAt = Date.now();
   const uid = requireVerifiedUid(context);
   const request = decodeCatalogCreateRequest(data, invalidArgument);
   await requireLiveUser(uid);
-  return createCatalogEntry(request, uid);
+  const result = await createCatalogEntry(request, uid);
+  logger.info("catalog.create", {
+    coldStart,
+    created: result.created,
+    durationMs: Date.now() - startedAt,
+  });
+  return result;
 });
 
 exports.addedition = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<CatalogCreateResult> => {
+  const coldStart = takeColdStart();
+  const startedAt = Date.now();
   const uid = requireVerifiedUid(context);
   const request = decodeCatalogAddEditionRequest(data, invalidArgument);
   await requireLiveUser(uid);
-  return addCatalogEdition(request, uid);
+  const result = await addCatalogEdition(request, uid);
+  logger.info("catalog.add_edition", {
+    coldStart,
+    created: result.created,
+    durationMs: Date.now() - startedAt,
+  });
+  return result;
 });
 
 exports.setwordestimate = callable.https.onCall(async (
@@ -1530,6 +1561,8 @@ exports.ensureauthors = callable.https.onCall(async (
   data: unknown,
   context,
 ): Promise<{authorIds: string[]}> => {
+  const coldStart = takeColdStart();
+  const startedAt = Date.now();
   const uid = requireVerifiedUid(context);
   const request = decodeEnsureCatalogAuthorsRequest(data, invalidArgument);
   await requireLiveUser(uid);
@@ -1547,7 +1580,7 @@ exports.ensureauthors = callable.https.onCall(async (
   // No per-call or global quota here (owner decision 2026-08-31): a call is
   // bounded by its own request, and the catalog cap below bounds the total.
   const keys = [...byKey.keys()];
-  const authorIds = await db.runTransaction(async (tx) => {
+  const {authorIds, createdCount} = await db.runTransaction(async (tx) => {
     const matching = await tx.get(
       db.collection("catalogAuthors").where("nameKeys", "array-contains-any", keys),
     );
@@ -1662,11 +1695,20 @@ exports.ensureauthors = callable.https.onCall(async (
       });
       resolved.set(key, authorRef.id);
     }
-    return requestedKeys.map((key) => {
-      const authorId = resolved.get(key);
-      if (authorId === undefined) throw new Error(`Author ${key} was not resolved.`);
-      return authorId;
-    });
+    return {
+      authorIds: requestedKeys.map((key) => {
+        const authorId = resolved.get(key);
+        if (authorId === undefined) throw new Error(`Author ${key} was not resolved.`);
+        return authorId;
+      }),
+      createdCount: missing.length,
+    };
+  });
+  logger.info("catalog.ensure_authors", {
+    coldStart,
+    requestedCount: request.authors.length,
+    createdCount,
+    durationMs: Date.now() - startedAt,
   });
   return {authorIds};
 });
@@ -1682,6 +1724,7 @@ exports.workreaders = callable.https.onCall(async (
   omittedAttempts: number;
   nextCursor: string | null;
 }> => {
+  const coldStart = takeColdStart();
   const startedAt = Date.now();
   const uid = requireVerifiedUid(context);
   const request = decodeWorkReadersRequest(data, invalidArgument);
@@ -1697,6 +1740,7 @@ exports.workreaders = callable.https.onCall(async (
     personalBooks: result.personalBooks,
     optedInRows: result.response.attempts.length,
     readers: readerCount,
+    coldStart,
     durationMs: Date.now() - startedAt,
     aliasesQueried: result.aliasesQueried,
   });

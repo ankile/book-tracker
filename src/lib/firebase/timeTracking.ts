@@ -67,6 +67,7 @@ import type {
   TimeTrackingEntry,
 } from "../../../shared/time-tracking-api.ts";
 import { addError } from "../stores/errors.ts";
+import { recordPerf } from "../launch-timing.ts";
 
 export function isTimerV2(timer: unknown): timer is TimerV2 {
   return wireRecord(timer) && timer.version === 2;
@@ -430,13 +431,18 @@ export function waitForTimerStop(
 ): Promise<TimerInterval | null> {
   belongs(uid);
   if (!navigator.onLine || signal.aborted) return Promise.resolve(null);
+  const started = performance.now();
   return new Promise((resolve, reject) => {
     let done = false;
     let listenersOpen = false;
     let stopResult = () => {};
     let stopQueue = () => {};
     let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (interval: TimerInterval | null, error?: unknown) => {
+    const finish = (
+      interval: TimerInterval | null,
+      error?: unknown,
+      path: "inline" | "fallback" | "pending" = listenersOpen ? "fallback" : "pending",
+    ) => {
       if (done) return;
       done = true;
       clearTimeout(timeout);
@@ -445,6 +451,10 @@ export function waitForTimerStop(
       stopQueue();
       window.removeEventListener("offline", pending);
       signal.removeEventListener("abort", pending);
+      recordPerf("timer-stop", performance.now() - started, {
+        path,
+        failed: error !== undefined,
+      });
       if (error !== undefined) reject(error);
       else resolve(interval);
     };
@@ -526,7 +536,7 @@ export function waitForTimerStop(
         }
         if (result.state === "accepted" && result.outcome !== undefined) {
           if (result.outcome.interval !== undefined) {
-            finish(result.outcome.interval);
+            finish(result.outcome.interval, undefined, "inline");
             return;
           }
           if (["terminal", "paused"].includes(result.outcome.status)) {
@@ -535,6 +545,7 @@ export function waitForTimerStop(
               new Error(
                 "The remote stop needs review. Open Time tracking in settings before adding reading time.",
               ),
+              "inline",
             );
             return;
           }
