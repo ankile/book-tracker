@@ -124,6 +124,17 @@ export const lookupIsbn = httpsCallable<{ isbn: string }, { volume: GoogleVolume
 export const registerLiveActivityDevice = httpsCallable<{ deviceId: string }, { secret: string }>(fns, 'liveactivity-registerdevice');
 export const reportIssue = httpsCallable<IssueReport, { recorded: true }>(fns, 'telemetry-reportissue');
 
+// The iPhone shell's Apple credential, checked server-side: linkTo names
+// the signed-in account to connect it to, and its absence asks for a
+// sign-in token (functions/src/appleNative.ts).
+export interface AppleNativeRequest {
+  idToken: string;
+  rawNonce: string;
+  linkTo?: string;
+}
+export type AppleNativeResponse = { linked: true } | { customToken: string };
+export const appleNative = httpsCallable<AppleNativeRequest, AppleNativeResponse>(fns, 'auth-applenative');
+
 const catalogSearchCallable = httpsCallable<CatalogSearchRequest, unknown>(fns, 'catalog-search', interactive);
 const ensureCatalogAuthorsCallable = httpsCallable<EnsureCatalogAuthorsRequest, unknown>(fns, 'catalog-ensureauthors');
 const workReadersCallable = httpsCallable<WorkReadersRequest, unknown>(fns, 'catalog-workreaders', interactive);

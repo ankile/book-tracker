@@ -3,7 +3,7 @@ title: Backend responsibilities and data flows
 ---
 flowchart TB
   accTitle: Book Tracker backend responsibilities and data flows
-  accDescr: High-level request and event paths show how published profiles, book information, issue reporting, restricted operations, optional time tracking, offline recovery, and lifecycle cleanup move through the backend without exposing deployment details. Timer starts use context prepared in advance, are accepted only if the running timer is unchanged, and fall back to a durable local timer when the selected service is unavailable.
+  accDescr: High-level request and event paths show how published profiles, Apple sign-in from the iPhone app, book information, issue reporting, restricted operations, optional time tracking, offline recovery, and lifecycle cleanup move through the backend without exposing deployment details. Timer starts use context prepared in advance, are accepted only if the running timer is unchanged, and fall back to a durable local timer when the selected service is unavailable.
 
   classDef source fill:#f7f8f8,stroke:#8b9691,color:#263331,stroke-width:2px;
   classDef mediation fill:#fff7e8,stroke:#b98a3c,color:#5b421f,stroke-width:2px;
@@ -20,6 +20,14 @@ flowchart TB
     publicprojection[("<b>Published profile projection</b><br/>Only fields intended for sharing")]:::data
     webresponse["<b>Public response</b><br/>Page, data projection, or not found"]:::source
     webrequest --> webdelivery --> publicrenderer --> publicprojection --> webresponse
+  end
+
+  subgraph signinpath[Apple sign-in from the iPhone app]
+    direction LR
+    appsignin["<b>iPhone app</b><br/>Apple issues the sign-in to the app,<br/>bound to a value only the page holds"]:::source
+    signinexchange["<b>Sign-in exchange service</b><br/>Verifies the issuer, the app it was issued to, its age and the page's value. Connects only the caller's own account"]:::service
+    signinidentity[("<b>Managed identity</b><br/>The same Apple sign-in the web uses:<br/>connected to an account, or a new session")]:::data
+    appsignin --> signinexchange --> signinidentity
   end
 
   subgraph metadatapath[Book information]
@@ -84,4 +92,4 @@ flowchart TB
 
   observability["<b>Shared operational behavior</b><br/>Backend components emit bounded health and issue signals.<br/>Operational controls watch availability and failed background work."]:::note
 
-  publicpath ~~~ metadatapath ~~~ sharedcatalogpath ~~~ operationspath ~~~ timerpath ~~~ offlinepath ~~~ lifecyclepath ~~~ observability
+  publicpath ~~~ signinpath ~~~ metadatapath ~~~ sharedcatalogpath ~~~ operationspath ~~~ timerpath ~~~ offlinepath ~~~ lifecyclepath ~~~ observability

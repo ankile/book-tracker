@@ -51,8 +51,8 @@ test('only dev builds use the App Check debug token, sourced from the environmen
 // Eight on master plus catalog.search, catalog.create, catalog.ensureauthors,
 // catalog.workreaders and catalog.setwordestimate, which share one runWith
 // chain in catalog.ts. The v1 toggl start, stop and clearstopping
-// callables are retired; liveactivity.registerdevice is the newest.
-const CALLABLE_COUNT = 22;
+// callables are retired; auth.applenative is the newest.
+const CALLABLE_COUNT = 23;
 
 function callableChains(): { file: string; chain: string }[] {
   const dir = 'functions/src';

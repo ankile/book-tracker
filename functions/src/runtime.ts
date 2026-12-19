@@ -34,6 +34,28 @@ export const PUBLICWEB_RUNTIME_SERVICE_ACCOUNT =
 export const FUNCTIONS_RUNTIME_SERVICE_ACCOUNT =
   "functions-runtime@book-tracker-d8f24.iam.gserviceaccount.com";
 
+// apple-auth-runtime: the one identity that can write to Firebase Auth. It
+// runs auth-applenative alone (appleNative.ts), which links an Apple user
+// to an account, creates the account for a new Apple user and signs
+// sign-in tokens. Its bindings are exactly that: the project custom role
+// appleAuthExchange (firebaseauth.users.get, .create, .update) and
+// roles/iam.serviceAccountTokenCreator on itself, which is how the Admin
+// SDK signs a custom token without a key file. No Firestore, no secrets, no
+// deletes. Whoever runs code as this account can sign in as any reader, so
+// nothing else may run as it. Created 2026-12-19:
+//   gcloud iam service-accounts create apple-auth-runtime
+//   gcloud iam roles create appleAuthExchange --project=book-tracker-d8f24 \
+//     --permissions=firebaseauth.users.get,firebaseauth.users.create,firebaseauth.users.update
+//   gcloud projects add-iam-policy-binding book-tracker-d8f24 \
+//     --member=serviceAccount:apple-auth-runtime@book-tracker-d8f24.iam.gserviceaccount.com \
+//     --role=projects/book-tracker-d8f24/roles/appleAuthExchange
+//   gcloud iam service-accounts add-iam-policy-binding \
+//     apple-auth-runtime@book-tracker-d8f24.iam.gserviceaccount.com \
+//     --member=serviceAccount:apple-auth-runtime@book-tracker-d8f24.iam.gserviceaccount.com \
+//     --role=roles/iam.serviceAccountTokenCreator
+export const APPLE_AUTH_RUNTIME_SERVICE_ACCOUNT =
+  "apple-auth-runtime@book-tracker-d8f24.iam.gserviceaccount.com";
+
 // Firestore and Auth events are delivered from Google's network, so the
 // two Eventarc-driven gen2 services need no public ingress at all.
 export const EVENT_INGRESS = "ALLOW_INTERNAL_ONLY" as const;
@@ -52,3 +74,7 @@ export const EVENT_INGRESS = "ALLOW_INTERNAL_ONLY" as const;
 export const CALLABLE_MAX_INSTANCES = 10;
 export const ADMIN_MAX_INSTANCES = 2;
 export const AUTH_TRIGGER_MAX_INSTANCES = 10;
+// A reader signs in with Apple a few times a year. Two instances cover a
+// cold start overlapping a retry and keep a flood of forged tokens from
+// occupying more than that.
+export const APPLE_AUTH_MAX_INSTANCES = 2;

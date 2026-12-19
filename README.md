@@ -580,6 +580,15 @@ MIT
 
 ## Sign in with Apple
 
-The public site uses the Apple JS popup. The iPhone shell requests the credential through AuthenticationServices, restricted to the main production document. Both paths give Firebase an Apple ID token plus the original nonce. Configure the Apple provider with the web Services ID and the signed app’s bundle ID. Older shells without the native bridge continue to offer password login.
+The public site uses the Apple JS popup. The iPhone shell requests the credential through AuthenticationServices, restricted to the main production document. Both paths end at the same Apple identity on the reader's account, so Apple connected in the app signs in on the web and the other way round.
+
+Apple issues each token to whoever asked for it, and Firebase's Apple provider accepts only the web Services ID from a web page (the provider's bundle ID setting does not change that for the web SDK, and the shell's page is the web SDK):
+
+| Where | Token is issued to | Who checks it |
+|---|---|---|
+| Web popup | The web Services ID | Firebase (`signInWithCredential`, `linkWithCredential`) |
+| iPhone shell | The app's bundle ID | The sign-in exchange function ([functions/src/appleNative.ts](functions/src/appleNative.ts)) |
+
+The exchange verifies the shell's token against Apple's published keys (RS256 only, issuer, bundle-ID audience, expiry, a short maximum age, and the SHA-256 of the nonce the page kept). It then links Apple's user id to the signed-in account through the Admin SDK, or returns a custom token for the account that Apple user belongs to. It never signs a reader in to an existing account by email address alone. It runs as its own identity, the only one allowed to write to Firebase Auth ([functions/src/runtime.ts](functions/src/runtime.ts)). Configure the Firebase Apple provider with the web Services ID. Older shells without the native bridge continue to offer password login.
 
 Readers can create an account with Apple. Existing readers should first log in with their password, then choose **My site → Settings → Connect Apple** so a hidden Apple email does not start a separate library.

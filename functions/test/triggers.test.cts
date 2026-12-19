@@ -36,6 +36,7 @@ interface DeployedFunction extends EndpointFunction {
   run(...args: unknown[]): Promise<unknown>;
 }
 interface FunctionsBundle {
+  auth: {applenative: DeployedFunction};
   admin: {
     catalogapply: DeployedFunction;
     overview: DeployedFunction;
@@ -100,6 +101,7 @@ const secretsDb = getFirestore("secrets");
 test("preserves the deployed function export names", () => {
   assert.deepEqual(Object.keys(functions).sort(), [
     "admin",
+    "auth",
     "booksapi",
     "catalog",
     "createUserDocument",
@@ -980,6 +982,7 @@ test("compiles the repository's shared modules, never a copy", () => {
 test("runs every function as its dedicated least-privilege identity", () => {
   const publicwebRuntime = "publicweb-runtime@book-tracker-d8f24.iam.gserviceaccount.com";
   const functionsRuntime = "functions-runtime@book-tracker-d8f24.iam.gserviceaccount.com";
+  const appleAuthRuntime = "apple-auth-runtime@book-tracker-d8f24.iam.gserviceaccount.com";
   // The one stranger-reachable function reads Firestore and nothing else.
   assert.equal(functions.publicweb.__endpoint.serviceAccountEmail, publicwebRuntime);
   const authenticated = {
@@ -1035,8 +1038,13 @@ test("runs every function as its dedicated least-privilege identity", () => {
     }
   };
   walk(functions, "functions");
+  // The one identity that can write to Firebase Auth runs the one function
+  // that needs to, and nothing else: any other function on it could sign in
+  // as any reader.
+  assert.equal(functions.auth.applenative.__endpoint.serviceAccountEmail, appleAuthRuntime);
   const tierEntries: Array<[string, string]> = [
     ["functions.publicweb", publicwebRuntime],
+    ["functions.auth.applenative", appleAuthRuntime],
     ...Object.keys(authenticated).map((name): [string, string] =>
       [`functions.${name}`, functionsRuntime]),
   ];
@@ -1123,6 +1131,7 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "functions.timetracking.sweep": 10,
     "functions.timetracking.syncqueue": 5,
     "functions.liveactivity.registerdevice": 10,
+    "functions.auth.applenative": 2,
     "functions.liveactivity.report": 5,
     "functions.liveactivity.sync": 5,
     "functions.deletebookupdates": 5,

@@ -10,6 +10,7 @@ import {
   OAuthProvider,
   linkWithCredential,
   signInWithCredential,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   signOut as firebaseSignOut
@@ -21,6 +22,9 @@ import { refreshVerification, sendVerificationEmail, syncVerifiedClaim } from '.
 import { markLaunch } from '../launch-timing.ts';
 import { hasPersistedUser } from './persistedSession.ts';
 import { emulatorPorts } from './emulatorPorts.ts';
+import { completeApple } from './apple.ts';
+import type { AppleSession, AppleToken } from './apple.ts';
+import type { AppleNativeRequest, AppleNativeResponse } from './functions.ts';
 
 // Pin the browser to the existing localStorage backend at initialization. Do
 // not call setPersistence during module startup: that operation temporarily
@@ -137,15 +141,42 @@ export async function signOut(): Promise<void> {
 }
 
 
-export async function finishApple(token: { idToken: string; rawNonce: string }, linkTo?: string) {
-  const credential = new OAuthProvider('apple.com').credential(token);
-  if (linkTo !== undefined) {
-    const current = signedInUser();
-    if (current.uid !== linkTo) throw new Error('Account changed');
-    await linkWithCredential(current, credential);
-    user.reemit();
-  } else {
-    if (auth.currentUser) throw new Error('Already signed in');
-    await signInWithCredential(auth, credential);
-  }
+const appleCredential = (token: AppleToken) =>
+  new OAuthProvider('apple.com').credential({ idToken: token.idToken, rawNonce: token.rawNonce });
+
+// Dynamic import: the callable client is not part of the launch bundle.
+async function appleNativeExchange(request: AppleNativeRequest): Promise<AppleNativeResponse> {
+  const { appleNative } = await import('./functions.ts');
+  return (await appleNative(request)).data;
+}
+
+const appleSession: AppleSession = {
+  currentUid: () => auth.currentUser?.uid ?? null,
+  web: {
+    link: async (token) => {
+      await linkWithCredential(signedInUser(), appleCredential(token));
+    },
+    signIn: async (token) => {
+      await signInWithCredential(auth, appleCredential(token));
+    },
+  },
+  native: {
+    link: async (token, uid) => {
+      await appleNativeExchange({ idToken: token.idToken, rawNonce: token.rawNonce, linkTo: uid });
+      // The link was made server-side; the provider list is re-read.
+      await signedInUser().reload();
+    },
+    signIn: async (token) => {
+      const response = await appleNativeExchange({ idToken: token.idToken, rawNonce: token.rawNonce });
+      if (!('customToken' in response) || typeof response.customToken !== 'string') {
+        throw new Error('Apple sign-in returned no session.');
+      }
+      await signInWithCustomToken(auth, response.customToken);
+    },
+  },
+};
+
+export async function finishApple(token: AppleToken, linkTo?: string): Promise<void> {
+  await completeApple(token, linkTo, appleSession);
+  if (linkTo !== undefined) user.reemit();
 }
