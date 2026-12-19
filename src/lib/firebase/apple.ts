@@ -95,6 +95,41 @@ export interface AppleSession {
   native: AppleRoute;
 }
 
+// The exchange function's request and answer: linkTo names the signed-in
+// account to connect Apple to, and its absence asks for a sign-in token.
+export interface AppleNativeRequest {
+  idToken: string;
+  rawNonce: string;
+  linkTo?: string;
+}
+export type AppleNativeResponse = { linked: true } | { customToken: string };
+
+export interface AppleExchangeClient {
+  exchange(request: AppleNativeRequest): Promise<AppleNativeResponse>;
+  // Re-read the signed-in account: the link was made server-side.
+  refresh(): Promise<void>;
+  startSession(customToken: string): Promise<void>;
+}
+
+export function nativeAppleRoute(client: AppleExchangeClient): AppleRoute {
+  return {
+    link: async (token, uid) => {
+      // Without linkTo the function would sign in, and create a second
+      // library for an Apple user it has not seen.
+      const response = await client.exchange({ idToken: token.idToken, rawNonce: token.rawNonce, linkTo: uid });
+      if (!('linked' in response)) throw new Error('Apple was not connected.');
+      await client.refresh();
+    },
+    signIn: async (token) => {
+      const response = await client.exchange({ idToken: token.idToken, rawNonce: token.rawNonce });
+      if (!('customToken' in response) || typeof response.customToken !== 'string') {
+        throw new Error('Apple sign-in returned no session.');
+      }
+      await client.startSession(response.customToken);
+    },
+  };
+}
+
 export async function completeApple(token: AppleToken, linkTo: string | undefined, session: AppleSession): Promise<void> {
   const route = token.native ? session.native : session.web;
   if (linkTo === undefined) {

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { appleAvailable, authorizeApple, completeApple, describeAppleFailure } from '../src/lib/firebase/apple.ts';
-import type { AppleSession, AppleToken } from '../src/lib/firebase/apple.ts';
+import { appleAvailable, authorizeApple, completeApple, describeAppleFailure, nativeAppleRoute } from '../src/lib/firebase/apple.ts';
+import type { AppleNativeRequest, AppleNativeResponse, AppleSession, AppleToken } from '../src/lib/firebase/apple.ts';
 
 const origin = 'https://book.ankile.com';
-test('the iPhone shell passes the digest to Apple and leaves the verifier with Firebase', async () => {
+test('the iPhone shell passes the digest to Apple and keeps the verifier in the page', async () => {
   let digest = '';
   const bookTrackerApple = { postMessage: async (nonce: string) => { digest = nonce; return 'native-token'; } };
   Object.assign(globalThis, { location: { origin }, window: { webkit: { messageHandlers: { bookTracker: {}, bookTrackerApple } } } });
@@ -120,4 +120,37 @@ test('each Apple failure gets its own sentence, and an unplanned one is named', 
   for (const unnamed of [new Error('Apple sign-in failed'), 'Apple sign-in failed', null, undefined, { code: 7, details: null }]) {
     assert.equal(describeAppleFailure(unnamed), 'Could not use Apple. Please try again.');
   }
+});
+
+function exchangeClient(answer: AppleNativeResponse) {
+  const calls: Array<string | AppleNativeRequest> = [];
+  const route = nativeAppleRoute({
+    exchange: async (request) => { calls.push(request); return answer; },
+    refresh: async () => { calls.push('refresh'); },
+    startSession: async (customToken) => { calls.push(`session ${customToken}`); },
+  });
+  return { route, calls };
+}
+
+test("Connect in the app names the account, and sign-in names none", async () => {
+  const token: AppleToken = { idToken: 'app-token', rawNonce: 'page-nonce', native: true };
+
+  // linkTo is what makes the function connect instead of signing in; the
+  // page then re-reads the account to show Apple as connected.
+  const connecting = exchangeClient({ linked: true });
+  await connecting.route.link(token, 'owner');
+  assert.deepEqual(connecting.calls, [{ idToken: 'app-token', rawNonce: 'page-nonce', linkTo: 'owner' }, 'refresh']);
+
+  const signingIn = exchangeClient({ customToken: 'custom-token' });
+  await signingIn.route.signIn(token);
+  assert.deepEqual(signingIn.calls, [{ idToken: 'app-token', rawNonce: 'page-nonce' }, 'session custom-token']);
+  assert.equal('linkTo' in (signingIn.calls[0] as AppleNativeRequest), false);
+
+  // An answer of the other kind is a failure, not a quiet success.
+  const noSession = exchangeClient({ linked: true });
+  await assert.rejects(noSession.route.signIn(token), /no session/);
+  assert.equal(noSession.calls.length, 1);
+  const notLinked = exchangeClient({ customToken: 'custom-token' });
+  await assert.rejects(notLinked.route.link(token, 'owner'), /not connected/);
+  assert.equal(notLinked.calls.length, 1, 'a sign-in token is never used to start a session from Connect');
 });

@@ -20,6 +20,7 @@ import {
   decodeWorkReadersResponse,
 } from '../utils/catalogClient.ts';
 import type { IssueReport } from '../utils/issueReport.ts';
+import type { AppleNativeRequest, AppleNativeResponse } from './apple.ts';
 import { emulatorPorts } from './emulatorPorts.ts';
 
 export interface TogglConfigResponse {
@@ -124,15 +125,8 @@ export const lookupIsbn = httpsCallable<{ isbn: string }, { volume: GoogleVolume
 export const registerLiveActivityDevice = httpsCallable<{ deviceId: string }, { secret: string }>(fns, 'liveactivity-registerdevice');
 export const reportIssue = httpsCallable<IssueReport, { recorded: true }>(fns, 'telemetry-reportissue');
 
-// The iPhone shell's Apple credential, checked server-side: linkTo names
-// the signed-in account to connect it to, and its absence asks for a
-// sign-in token (functions/src/appleNative.ts).
-export interface AppleNativeRequest {
-  idToken: string;
-  rawNonce: string;
-  linkTo?: string;
-}
-export type AppleNativeResponse = { linked: true } | { customToken: string };
+// The iPhone shell's Apple credential, checked server-side
+// (functions/src/appleNative.ts).
 export const appleNative = httpsCallable<AppleNativeRequest, AppleNativeResponse>(fns, 'auth-applenative');
 
 const catalogSearchCallable = httpsCallable<CatalogSearchRequest, unknown>(fns, 'catalog-search', interactive);

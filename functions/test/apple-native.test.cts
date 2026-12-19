@@ -198,14 +198,14 @@ function fakeAccounts(users: FakeUser[], failLink = false): AppleAccounts & {cal
       user.providers.some((provider) => provider.providerId === "apple.com" && provider.uid === sub))),
     byEmail: async (email) => view(users.find((user) => user.email === email)),
     byUid: async (uid) => view(users.find((user) => user.uid === uid)),
-    create: async (email, emailVerified) => {
+    create: async (verifiedEmail) => {
       const uid = `created-${users.length}`;
-      users.push({uid, email, emailVerified, providers: []});
-      calls.push(`create ${email} ${emailVerified}`);
+      users.push({uid, email: verifiedEmail, emailVerified: true, providers: []});
+      calls.push(`create ${verifiedEmail}`);
       return uid;
     },
-    linkApple: async (uid, sub, email) => {
-      calls.push(`link ${uid} ${sub} ${email}`);
+    linkApple: async (uid, sub) => {
+      calls.push(`link ${uid} ${sub}`);
       if (failLink) throw new Error("link failed");
       const user = users.find((candidate) => candidate.uid === uid);
       assert.ok(user);
@@ -233,7 +233,7 @@ test("Connect Apple attaches the Apple user to the signed-in account, once", asy
   const users = [password("owner", "owner@example.com"), password("other", "other@example.com")];
   const accounts = fakeAccounts(users);
   assert.deepEqual(await apple.linkAppleIdentity("owner", IDENTITY, accounts), {linked: true});
-  assert.deepEqual(accounts.calls, [`link owner ${SUB} reader@example.com`]);
+  assert.deepEqual(accounts.calls, [`link owner ${SUB}`]);
   assert.deepEqual(users[0].providers.map((provider) => provider.providerId), ["password", "apple.com"]);
 
   // A repeat (a retry, a second device) changes nothing.
@@ -277,8 +277,8 @@ test("Continue with Apple creates the account for a new Apple user", async () =>
   const accounts = fakeAccounts(users);
   assert.deepEqual(await apple.signInWithAppleIdentity(IDENTITY, accounts), {customToken: "token-for-created-1"});
   assert.deepEqual(accounts.calls, [
-    "create reader@example.com true",
-    `link created-1 ${SUB} reader@example.com`,
+    "create reader@example.com",
+    `link created-1 ${SUB}`,
   ]);
   // The next sign-in finds it by the Apple user.
   assert.deepEqual(await apple.signInWithAppleIdentity(IDENTITY, accounts), {customToken: "token-for-created-1"});
@@ -296,13 +296,28 @@ test("Continue with Apple never takes over an account that has the same email", 
   assert.deepEqual(users[0].providers.map((provider) => provider.providerId), ["password"]);
 });
 
-test("Continue with Apple refuses to create an account with no email", async () => {
+test("Continue with Apple uses an email only when Apple vouches for it", async () => {
   const accounts = fakeAccounts([]);
   assert.deepEqual(
     await refusal(apple.signInWithAppleIdentity({...IDENTITY, email: null}, accounts)),
     {code: "failed-precondition", reason: "no-email"},
   );
+  assert.deepEqual(
+    await refusal(apple.signInWithAppleIdentity({...IDENTITY, emailVerified: false}, accounts)),
+    {code: "failed-precondition", reason: "no-email"},
+  );
   assert.deepEqual(accounts.calls, []);
+
+  // An unverified address finds no account either: one waiting for its
+  // link is not handed to whoever names its address.
+  const users: FakeUser[] = [{uid: "waiting", email: "reader@example.com", emailVerified: true, providers: []}];
+  const waiting = fakeAccounts(users);
+  assert.deepEqual(
+    await refusal(apple.signInWithAppleIdentity({...IDENTITY, emailVerified: false}, waiting)),
+    {code: "failed-precondition", reason: "no-email"},
+  );
+  assert.deepEqual(waiting.calls, []);
+  assert.deepEqual(users[0].providers, []);
 });
 
 test("an account whose link never landed is finished on the next attempt", async () => {
@@ -312,7 +327,7 @@ test("an account whose link never landed is finished on the next attempt", async
 
   const accounts = fakeAccounts(users);
   assert.deepEqual(await apple.signInWithAppleIdentity(IDENTITY, accounts), {customToken: "token-for-created-0"});
-  assert.deepEqual(accounts.calls, [`link created-0 ${SUB} reader@example.com`], "no second account");
+  assert.deepEqual(accounts.calls, [`link created-0 ${SUB}`], "no second account");
   assert.equal(users.length, 1);
 });
 
@@ -357,13 +372,18 @@ test("the endpoint connects Apple only to the account the caller is signed in to
   assert.deepEqual(accounts.calls, []);
 
   assert.deepEqual(await link("owner", "owner"), {linked: true});
-  assert.deepEqual(accounts.calls, [`link owner ${SUB} reader@example.com`]);
+  assert.deepEqual(accounts.calls, [`link owner ${SUB}`]);
 
   // Without an account to connect it is a sign-in, signed in or not.
   assert.deepEqual(
     await endpoint.exchangeAppleToken({idToken, rawNonce: RAW_NONCE}, null, exchange),
     {customToken: "token-for-owner"},
   );
+  assert.deepEqual(
+    await endpoint.exchangeAppleToken({idToken, rawNonce: RAW_NONCE}, "other", exchange),
+    {customToken: "token-for-owner"},
+  );
+  assert.deepEqual(accounts.calls.length, 1, "a sign-in links nothing");
   assert.deepEqual(
     await refusal(endpoint.exchangeAppleToken({idToken}, "owner", exchange)),
     {code: "invalid-argument", reason: undefined},

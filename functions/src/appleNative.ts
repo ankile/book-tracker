@@ -172,8 +172,9 @@ export interface AppleAccounts {
   byAppleId(_sub: string): Promise<AppleAccount | null>;
   byEmail(_email: string): Promise<AppleAccount | null>;
   byUid(_uid: string): Promise<AppleAccount | null>;
-  create(_email: string, _emailVerified: boolean): Promise<string>;
-  linkApple(_uid: string, _sub: string, _email: string | null): Promise<void>;
+  // A new account with this address, marked verified.
+  create(_verifiedEmail: string): Promise<string>;
+  linkApple(_uid: string, _sub: string): Promise<void>;
   signInToken(_uid: string): Promise<string>;
 }
 
@@ -210,7 +211,7 @@ export async function linkAppleIdentity(
   if (caller.appleIds.length > 0) {
     refuse("failed-precondition", "A different Apple Account is already connected.", "other-apple-linked");
   }
-  await accounts.linkApple(uid, identity.sub, identity.email);
+  await accounts.linkApple(uid, identity.sub);
   return {linked: true};
 }
 
@@ -224,14 +225,15 @@ export async function signInWithAppleIdentity(
   const owner = await accounts.byAppleId(identity.sub);
   if (owner !== null) return {customToken: await accounts.signInToken(owner.uid)};
   // Every data endpoint requires a verified email address, so an account
-  // without one could do nothing.
-  if (identity.email === null) {
-    refuse("failed-precondition", "Apple did not share an email address.", "no-email");
+  // without one could do nothing. Only an address Apple vouches for is
+  // used below, to create an account or to find one.
+  if (identity.email === null || !identity.emailVerified) {
+    refuse("failed-precondition", "Apple did not share a verified email address.", "no-email");
   }
   const sameEmail = await accounts.byEmail(identity.email);
   let uid: string;
   if (sameEmail === null) {
-    uid = await accounts.create(identity.email, identity.emailVerified);
+    uid = await accounts.create(identity.email);
   } else if (sameEmail.providers === 0) {
     // Creating and linking are two calls. An account with this address and
     // no way to sign in is one whose link never landed; finish it rather
@@ -242,7 +244,7 @@ export async function signInWithAppleIdentity(
     // its password and connects Apple from Settings.
     refuse("already-exists", "An account already uses this email address.", "email-in-use");
   }
-  await accounts.linkApple(uid, identity.sub, identity.email);
+  await accounts.linkApple(uid, identity.sub);
   return {customToken: await accounts.signInToken(uid)};
 }
 
@@ -271,15 +273,12 @@ export function adminAppleAccounts(auth: Auth = getAuth()): AppleAccounts {
     byAppleId: (sub) => orNull(auth.getUserByProviderUid(APPLE_PROVIDER, sub)),
     byEmail: (email) => orNull(auth.getUserByEmail(email)),
     byUid: (uid) => orNull(auth.getUser(uid)),
-    create: async (email, emailVerified) => (await auth.createUser({email, emailVerified})).uid,
-    linkApple: async (uid, sub, email) => {
-      await auth.updateUser(uid, {
-        providerToLink: {
-          providerId: APPLE_PROVIDER,
-          uid: sub,
-          ...(email === null ? {} : {email}),
-        },
-      });
+    create: async (verifiedEmail) => (await auth.createUser({email: verifiedEmail, emailVerified: true})).uid,
+    // Apple's user id is the whole link. Its email is left out: the
+    // account keeps its own address, and an Apple address that happens to
+    // belong to another account is no reason to refuse the link.
+    linkApple: async (uid, sub) => {
+      await auth.updateUser(uid, {providerToLink: {providerId: APPLE_PROVIDER, uid: sub}});
     },
     signInToken: (uid) => auth.createCustomToken(uid),
   };
