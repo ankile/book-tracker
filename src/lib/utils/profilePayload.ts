@@ -1,0 +1,79 @@
+import type { Author } from '../interfaces/author.ts';
+import type { Momentum, ProfilePayload, ProfileRecords } from '../interfaces/profile.ts';
+import type { BookUpdateView } from '../interfaces/reading.ts';
+import { effectiveBookAuthorIds, readableBookAuthorIds, type AuthorshipBookView } from './authors.ts';
+import { buildBookTimelines, computeMomentum, computeSuperlatives, type SuperlativeBookView } from './sessions.ts';
+import { aggregateSessionsByDay, buildProfilePayload, readingDayEnd, type YearBookView } from './stats.ts';
+
+// What the published statistics read of a book.
+export type ProfileBookView = AuthorshipBookView & Omit<YearBookView, 'authorIds'> & SuperlativeBookView;
+
+// The published profile's statistics, from the reader's library. /me draws
+// its own tiles from the same pieces, and the publisher (profilePublisher.ts)
+// calls libraryProfilePayload from every other page, so the public copy is
+// the same whichever page wrote it.
+
+// Analytics need a total authorIds array. Legacy books derive it only from
+// their authoritative embedded author records; a lone legacy name has no
+// stable author identity and therefore contributes no author id.
+//
+// Aggregate counts retain a raw dangling id instead of undercounting; named
+// analytics such as the leaderboard omit it because there is no selectable
+// author row to supply a name.
+export function analyticsBooksOf<T extends AuthorshipBookView>(
+  books: readonly T[],
+  authors: readonly Author[] | undefined,
+): Array<T & { authorIds: string[] }> {
+  const authorMap = new Map((authors ?? []).map((author) => [author.id, author]));
+  return books.map((book) => ({
+    ...book,
+    authorIds: authors === undefined
+      ? effectiveBookAuthorIds(book)
+      : readableBookAuthorIds(book, authorMap),
+  }));
+}
+
+// What of the records is published: no titles and no dates of sessions.
+export function publishedRecords(
+  momentum: Momentum | null,
+  superlatives: ReturnType<typeof computeSuperlatives>,
+): ProfileRecords | null {
+  if (!superlatives) return null;
+  return {
+    momentum,
+    superlatives: {
+      biggestDay: superlatives.biggestDay,
+      longestSession: superlatives.longestSession
+        ? { minutes: superlatives.longestSession.minutes }
+        : null,
+      medianSessionMinutes: superlatives.medianSessionMinutes,
+      fastestFinish: superlatives.fastestFinish
+        ? {
+            days: superlatives.fastestFinish.days,
+            pageCount: superlatives.fastestFinish.pageCount,
+          }
+        : null,
+    },
+  };
+}
+
+// Momentum as of the end of the reading day: the same value on every
+// device all day, with today's reading counted.
+export function momentumOn(sessions: readonly BookUpdateView[], now: Date): Momentum | null {
+  return computeMomentum(sessions, readingDayEnd(now));
+}
+
+export function libraryProfilePayload(
+  books: readonly ProfileBookView[],
+  sessions: readonly BookUpdateView[],
+  authors: readonly Author[],
+  now: Date,
+): ProfilePayload {
+  const analyticsBooks = analyticsBooksOf(books, authors);
+  const superlatives = computeSuperlatives(sessions, analyticsBooks, buildBookTimelines(sessions));
+  return buildProfilePayload(
+    analyticsBooks,
+    aggregateSessionsByDay(sessions),
+    publishedRecords(momentumOn(sessions, now), superlatives),
+  );
+}

@@ -78,6 +78,12 @@ deterministic SVG generator.
   page, so a backend service verifies it and attaches the same Apple sign-in
   to the account. An account connected in the app signs in on the web, and the
   other way round.
+- The published profile is a copy of the owner's reading statistics, written
+  by the owner's own app. A change to books or sessions marks the copy as
+  behind; the app republishes it from whichever page is open, once the server
+  has confirmed the library it was computed from, and a page closed too soon
+  finishes at its next launch. Two devices open at once do not overwrite each
+  other's copy.
 - Backend services perform operations that require server-side authorization,
   protected configuration, or access to external integrations.
 - A shared catalog connects author, Work, and Edition identity while personal

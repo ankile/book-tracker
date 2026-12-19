@@ -26,7 +26,9 @@ test('/me publishes its profile only from server-confirmed books, sessions, auth
   const effect = me.slice(me.indexOf('Keep the published doc in step'));
   const gate = effect.indexOf('if (!userId || !syncInputsConfirmed) return;');
   assert.ok(gate > 0, 'the sync effect checks the gate');
-  assert.ok(gate < effect.indexOf('void persistProfileWithFeedback();'), 'before it persists');
+  const persist = effect.indexOf('void persistProfileWithFeedback()');
+  assert.ok(persist > 0, 'the sync effect persists');
+  assert.ok(gate < persist, 'only after the gate');
 });
 
 test('/to-read reads only the sessions its budget window can count', () => {

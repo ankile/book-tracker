@@ -18,11 +18,9 @@
   import TimeTrackingSettings from '$lib/components/TimeTrackingSettings.svelte';
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
-  import {
-    effectiveBookAuthorIds,
-    readableBookAuthorIds,
-    selectableAuthors,
-  } from '$lib/utils/authors.ts';
+  import { selectableAuthors } from '$lib/utils/authors.ts';
+  import { analyticsBooksOf, momentumOn, publishedRecords } from '$lib/utils/profilePayload.ts';
+  import { holdProfilePublishing } from '$lib/utils/profileStale.ts';
   import {
     computeStats,
     computeBooksByYear,
@@ -30,12 +28,12 @@
     buildProfilePayload,
     profileEditPayload,
     profileInputsConfirmed,
-    profilePayloadEqual,
+    profilePayloadKey,
+    profileSyncStep,
     USERNAME_PATTERN,
   } from '$lib/utils/stats.ts';
   import {
     buildBookTimelines,
-    computeMomentum,
     computeSuperlatives,
     monthlyAggregates,
   } from '$lib/utils/sessions.ts';
@@ -55,7 +53,6 @@
     ProfileLink,
     ProfileLinkType,
     ProfilePayload,
-    ProfileRecords,
   } from '$lib/interfaces/profile.ts';
   import type { BookUpdate } from '$lib/interfaces/reading.ts';
   import type { UserDocument } from '$lib/firebase/decoders.ts';
@@ -93,23 +90,8 @@
     }
   });
 
-  // Analytics need a total authorIds array. Legacy books derive it only
-  // from their authoritative embedded author records; a lone legacy name
-  // has no stable author identity and therefore contributes no author id.
-  const analyticsBooks = $derived.by(() => {
-    const authorMap = new Map((authorList ?? []).map((author) => [author.id, author]));
-    return (allBooks ?? []).map((book) => {
-      return {
-        ...book,
-        // Aggregate counts retain a raw dangling id instead of undercounting;
-        // named analytics such as the leaderboard omit it because there is no
-        // selectable author row to supply a name.
-        authorIds: authorList === undefined
-          ? effectiveBookAuthorIds(book)
-          : readableBookAuthorIds(book, authorMap),
-      };
-    });
-  });
+  // Books with a total authorIds array (analyticsBooksOf).
+  const analyticsBooks = $derived(analyticsBooksOf(allBooks ?? [], authorList));
 
   // Word Counter estimates for the editions of timed books.
   const wordEstimates = wordEstimatesFor(() => speedEditionIds(analyticsBooks));
@@ -141,27 +123,9 @@
   const months = $derived(monthlyAggregates(allSessions ?? []));
   // Computed once here: the records tiles and the published profile both
   // read them.
-  const momentum = $derived(computeMomentum(allSessions ?? [], new Date()));
+  const momentum = $derived(momentumOn(allSessions ?? [], new Date()));
   const superlatives = $derived(computeSuperlatives(allSessions ?? [], analyticsBooks, timelines));
-  const profileRecords = $derived.by((): ProfileRecords | null => {
-    if (!superlatives) return null;
-    return {
-      momentum,
-      superlatives: {
-        biggestDay: superlatives.biggestDay,
-        longestSession: superlatives.longestSession
-          ? { minutes: superlatives.longestSession.minutes }
-          : null,
-        medianSessionMinutes: superlatives.medianSessionMinutes,
-        fastestFinish: superlatives.fastestFinish
-          ? {
-              days: superlatives.fastestFinish.days,
-              pageCount: superlatives.fastestFinish.pageCount,
-            }
-          : null,
-      },
-    };
-  });
+  const profileRecords = $derived(publishedRecords(momentum, superlatives));
 
   // Books whose metadata cannot be filled in without a human: no ISBN, or
   // one that fails its check digit. The /isbns page repairs them.
@@ -598,18 +562,30 @@
     profileInputsConfirmed([booksState, sessionsState, authorsState, profileState]),
   );
 
-  // Keep the published doc in step with live stats: whenever this page
-  // recomputes and the public copy differs, overwrite it — but only from
-  // server-confirmed inputs (profileInputsConfirmed), never from a cache
-  // that may be behind the copy already published. The equality check
+  // Keep the published doc in step with live stats: whenever this page's
+  // statistics change and the public copy differs, overwrite it — but only
+  // from server-confirmed inputs (profileInputsConfirmed), never from a
+  // cache that may be behind the copy already published. The equality check
   // excludes updatedAt, so the listener echo of our own write reads as
-  // clean and the effect settles instead of looping.
+  // clean and the effect settles instead of looping; and statistics that
+  // have not changed since they were last in step are not written again,
+  // so two open devices cannot overwrite each other (profileSyncStep).
+  //
+  // On every other page the publisher does this after each change
+  // (utils/profilePublisher.ts); it stands back while this page is open.
+  $effect(() => holdProfilePublishing());
+  let settledPayload: string | null = null;
   $effect(() => {
     if (!userId || !syncInputsConfirmed) return;
     if (!myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined) return;
     const payload = buildProfilePayload(analyticsBooks, sessionDays, profileRecords);
-    if (profilePayloadEqual(myProfile, payload)) return;
-    void persistProfileWithFeedback();
+    const step = profileSyncStep(myProfile, payload, settledPayload);
+    settledPayload = step.settled;
+    if (!step.write) return;
+    const key = profilePayloadKey(payload);
+    void persistProfileWithFeedback().then((saved) => {
+      if (saved) settledPayload = key;
+    });
   });
 </script>
 

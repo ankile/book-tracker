@@ -157,6 +157,15 @@ export function shiftedDay(date: Date): Date {
   return shifted;
 }
 
+// When the reading day containing `now` ends. Statistics that depend on
+// the date are computed as of this instant, so every device gets the same
+// numbers all day and today's reading still counts.
+export function readingDayEnd(now: Date): Date {
+  const end = shiftedDay(now);
+  end.setHours(24 + DAY_BOUNDARY_OFFSET_HOURS, 0, 0, 0);
+  return end;
+}
+
 export function aggregateSessionsByDay(
   sessions: readonly BookUpdateView[],
 ): ProfileDay[] {
@@ -289,4 +298,26 @@ export function profilePayloadEqual(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function profilePayloadKey(payload: ProfilePayload): string {
+  return JSON.stringify(payload);
+}
+
+// One step of keeping the published profile in step with this device's
+// statistics. `settled` is the key of the statistics this device last saw
+// published, or last wrote.
+//
+// A device writes only statistics that changed since then. If the
+// published copy moves away while this device's statistics stay the same,
+// another device wrote it from a different view (another time zone, an
+// older release, a later day), and writing it back would have the two
+// overwrite each other for as long as both are open.
+export function profileSyncStep(
+  published: unknown,
+  payload: ProfilePayload,
+  settled: string | null,
+): { write: boolean; settled: string | null } {
+  if (profilePayloadEqual(published, payload)) return { write: false, settled: profilePayloadKey(payload) };
+  return { write: profilePayloadKey(payload) !== settled, settled };
 }
