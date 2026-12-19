@@ -18,6 +18,7 @@
   import { Database } from "../firebase/db.ts";
   import { formatTime } from "../utils/format.ts";
   import { finishedDateOf } from "../utils/finished.ts";
+  import { inReadingZone, type ReadingZone } from "../utils/readingZones.ts";
   import { indexedPace, minutesLeft, paceEditionIds, paceIndex, paceNote } from "../utils/paceEstimate.ts";
   import { wordEstimatesFor } from "../firebase/wordEstimates.svelte.ts";
   import { DUSTY_SHELF_DAYS, dustyDividerId } from "../utils/sessions.ts";
@@ -28,8 +29,8 @@
   import type { UserDocument } from "../firebase/decoders.ts";
 
   let {
-    finished, userId, books: booksProp = null, header,
-  }: { finished: boolean; userId: string; books?: Book[] | null; header?: Snippet } = $props();
+    finished, userId, books: booksProp = null, header, zones = [],
+  }: { finished: boolean; userId: string; books?: Book[] | null; header?: Snippet; zones?: readonly ReadingZone[] } = $props();
 
   let screenWidth = $state(0);
 
@@ -741,7 +742,7 @@
                 <br />
                 <span class="page-number">
                   {#if finished}
-                    {finishedDateOf(book).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                    {inReadingZone(finishedDateOf(book), zones).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
                   {:else if pace === null}NA{:else}
                     <span class="pace" class:approximate={pace.source !== 'own'} title={paceNote(pace, book) ?? undefined}>
                       {pace.source === 'own' ? '' : '~'}{formatTime(minutesLeft(book, pace))}

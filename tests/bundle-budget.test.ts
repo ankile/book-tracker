@@ -142,9 +142,14 @@ test('the production JavaScript bundle stays within its transfer budget', () => 
   // master, fits under it: its timer mirror, registration and message
   // decoders load only inside the shell, and the Reading list's stop hook
   // adds a little elsewhere. Measured 400.2 -> 402.0 KiB.
+  // Total raised 410 -> 420 KiB for the published profile's own upkeep:
+  // the publisher that republishes from any page (its own lazily loaded
+  // chunk; measured 402.0 -> 408.8 KiB, under the old limit) and the
+  // reader's time zones (zone arithmetic, the zone list's store, decoder
+  // and write; measured 408.8 -> 410.4 KiB). No dependency was added.
   assert.ok(
-    totalBytes <= 410 * 1024,
-    `Expected at most 410 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
+    totalBytes <= 420 * 1024,
+    `Expected at most 420 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
   );
   assert.ok(
     largestChunk.bytes <= 170 * 1024,

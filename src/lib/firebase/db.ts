@@ -45,6 +45,7 @@ import { joinPersonName } from '../utils/authors.ts';
 import { MAX_BOOK_AUTHORS } from '../utils/bookForm.ts';
 import { invokeReportedWrite } from '../utils/offlineWrite.ts';
 import { forgetProfileStaleMarks, markProfileStale, profileChangeLanded } from '../utils/profileStale.ts';
+import { deviceTimeZone, readingZoneLedger, type ReadingZone } from '../utils/readingZones.ts';
 import {
   createReadingSessionWriteStore,
   queueReadingSessionDelete,
@@ -89,6 +90,7 @@ import {
   decodeBookUpdate,
   decodePlanEntry,
   decodeReadingPlanSettings,
+  decodeReadingZones,
   decodeProfile,
   decodeProfileDiscovery,
   profileView,
@@ -223,6 +225,18 @@ const readingPlanStores = new Map<string, Readable<PlanSnapshot<PlanEntry[]> | u
 const wordEstimateReads = new Map<string, Promise<EditionWordEstimate | null>>();
 let wordEstimateServerReads: EditionServerReads | undefined;
 const readingPlanSettingsStores = new Map<string, Readable<ReadingPlanSettings | null | undefined>>();
+// The reader's time zones (utils/readingZones.ts): the store, its state,
+// and the write path's ledger, which the listener keeps up to date and
+// every statistics-changing write tells where it was made
+// (refreshesProfile).
+const readingZonesStores = new Map<string, Readable<ReadingZone[] | undefined>>();
+const readingZonesStates = new ListenerStates();
+const zoneLedger = readingZoneLedger((uid, { since, timeZone }) => {
+  // Its own write, not part of the one it accompanies: an entry the server
+  // refuses must not take a reading session down with it. Reported where
+  // it is written (recordReadingZone).
+  void Database.recordReadingZone({ userId: uid, since, timeZone }).then(undefined, () => {});
+});
 const CATALOG_AUTHORS_KEY = 'catalog';
 const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Author[] | undefined>(
   undefined,
@@ -1181,6 +1195,48 @@ class Database {
     ));
   }
 
+  // Which clock each reading day is read on (utils/readingZones.ts). An
+  // empty list: no document, so the device's clock. Metadata changes are
+  // delivered so getReadingZonesState can report when the list is
+  // server-confirmed: the publisher must not bucket days by a cached list
+  // that lacks the entry another device just added.
+  static getReadingZones(userId: string): Readable<ReadingZone[] | undefined> {
+    return cachedStore(readingZonesStores, userId, undefined, (set) => {
+      let delivered: string | null = null;
+      const stop = diagnosticSnapshot('reading-zones', doc(db, 'users', userId, 'settings', 'readingZones'), (snapshot) => {
+        const zones = readingZonesStates.recordDecode(userId, snapshot.metadata, () => (snapshot.exists()
+          ? decodeStored(() => decodeReadingZones(snapshot.data(), snapshot.ref.path))
+          : []));
+        zoneLedger.loaded(userId, zones);
+        // A snapshot that changes no entry updates only the state: a new
+        // list would rerun every statistic on /me.
+        const key = JSON.stringify(zones);
+        if (key === delivered) return;
+        delivered = key;
+        set(zones);
+      }, listenErrorWithState('load your reading time zones', readingZonesStates, userId), { includeMetadataChanges: true });
+      return () => {
+        stop();
+        zoneLedger.stopped(userId);
+        readingZonesStates.stop(userId);
+      };
+    });
+  }
+
+  static getReadingZonesState(userId: string): Readable<ListenerState> {
+    return readingZonesStates.read(userId);
+  }
+
+  // Appends one entry. arrayUnion with merge creates the document for the
+  // first entry, and the rules accept nothing but an append.
+  static recordReadingZone({ userId, since, timeZone }: RecordReadingZoneInput): Promise<void> {
+    return setDoc(
+      doc(db, 'users', userId, 'settings', 'readingZones'),
+      { zones: arrayUnion({ since: Timestamp.fromMillis(since), timeZone }) },
+      { merge: true },
+    );
+  }
+
   static setReadingPlanScenario({ userId, dailyMinutesOverride }: SetReadingPlanScenarioInput): Promise<void> {
     return setDoc(doc(db, 'users', userId, 'readingPlans', 'default'), {
       dailyMinutesOverride,
@@ -1260,6 +1316,13 @@ class Database {
     });
     return batch.commit();
   }
+}
+
+interface RecordReadingZoneInput {
+  userId: string;
+  // Milliseconds since the epoch.
+  since: number;
+  timeZone: string;
 }
 
 interface SetReadingPlanScenarioInput {
@@ -1446,6 +1509,10 @@ Database.deleteReadingSession = reportWriteFailures(
   'deleteReadingSession', ({ userId }) => userId,
   ({ title }) => `delete the reading session for "${title}"`, Database.deleteReadingSession,
 );
+Database.recordReadingZone = reportWriteFailures(
+  'recordReadingZone', ({ userId }) => userId,
+  ({ timeZone }) => `record your reading time zone (${timeZone})`, Database.recordReadingZone,
+);
 Database.setReadingPlanScenario = reportWriteFailures(
   'setReadingPlanScenario', ({ userId }) => userId,
   (_input: SetReadingPlanScenarioInput) => 'save your reading plan scenario', Database.setReadingPlanScenario,
@@ -1477,14 +1544,22 @@ Database.startPlannedEntry = reportWriteFailures(
 // launch, and wakes the publisher once the server has it
 // (utils/profilePublisher.ts). Not an async wrapper: a write that throws
 // before it is queued must still throw synchronously (invokeReportedWrite).
+//
+// Each also tells the reader's zone list where this device is, as of
+// before the write stamps its own time: the session, or the finish date,
+// is then read on this zone's clock (utils/readingZones.ts). The write
+// itself is queued first, so nothing about the zone can keep it from
+// being made.
 function refreshesProfile<Args extends unknown[]>(
   writer: (...args: Args) => string,
   method: (...args: Args) => Promise<void>,
 ): (...args: Args) => Promise<void> {
   return (...args) => {
     const uid = writer(...args);
+    const at = Date.now();
     markProfileStale(uid);
     const completion = method(...args);
+    zoneLedger.note(uid, at, deviceTimeZone());
     void completion.then(() => profileChangeLanded(uid), () => {});
     return completion;
   };

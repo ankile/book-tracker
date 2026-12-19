@@ -26,7 +26,12 @@
   // sessions itself: the Me page aggregates its live session listener, and
   // the public profile page passes the aggregates published on the profile
   // doc — same renderer, no private data required.
-  let { days = [] }: { days?: ProfileDay[] } = $props();
+  //
+  // `clock` says what today is, as a Date read by its own fields. The
+  // reader's own page passes the reading clock (utils/readingZones.ts), so
+  // today and the streak agree with the days; the public page has only
+  // the viewer's.
+  let { days = [], clock = () => new Date() }: { days?: ProfileDay[]; clock?: () => Date } = $props();
 
   let tooltipVisible = $state(false);
   let tooltipContent = $state('');
@@ -65,7 +70,7 @@
 
   // Date range for the last 52 weeks, ending this week
   function last12MonthsRange(): DateRange {
-    const today = new Date();
+    const today = clock();
     const endDate = new Date(today.getFullYear(), today.getMonth(), today.getDate());
     const startDate = new Date(endDate);
     startDate.setDate(startDate.getDate() - (52 * 7)); // Go back 52 weeks
@@ -289,7 +294,7 @@
     // Calculate streaks (using same offset as activity aggregation),
     // walking back from today to the earliest recorded day — a fixed
     // lookback would silently cap "longest streak" at its window.
-    const now = new Date();
+    const now = clock();
     now.setHours(now.getHours() - DAY_BOUNDARY_OFFSET_HOURS);
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     let checkDate = new Date(today);

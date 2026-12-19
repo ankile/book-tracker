@@ -86,6 +86,25 @@ deterministic SVG generator.
   computed from, and a page closed too soon finishes at its next launch. Two
   devices open at once do not overwrite each other's copy. The copy cannot
   change while the owner's app is closed.
+- A reading day runs from 03:00 to 03:00 in the time zone the reader was in.
+  The owner's settings hold a list of "from this moment, this time zone", and
+  a session's day is read on the clock of the entry in effect when it was
+  logged. A write that changes the statistics from a device whose clock
+  reads differently appends an entry that begins then; the app never changes
+  or removes entries, and cannot add one that begins more than a month ago,
+  so a day that has been counted does not move when the reader travels or
+  when another device publishes. A reader with no list is read on the
+  device's clock, and the first entry covers everything before it. A list
+  the app has not published with marks the copy as behind, so a correction
+  made by the operator reaches the published profile.
+- The reader's statistics, the published profile, and the finished list's
+  years and finish dates use that clock. Elapsed time (how long since a book
+  was read, a projected finish) is measured between instants. Still on the
+  clock of the device showing them: the reading plan, the dates and times
+  shown and edited for single sessions, and the "today" of a visitor to a
+  published profile. The day summaries shared with other readers of a Work
+  are computed by a backend service in the one time zone the sharing setting
+  names.
 - Backend services perform operations that require server-side authorization,
   protected configuration, or access to external integrations.
 - A shared catalog connects author, Work, and Edition identity while personal

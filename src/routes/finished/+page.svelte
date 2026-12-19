@@ -5,6 +5,7 @@
   import { Database } from '$lib/firebase/db.ts';
   import { formatReadingTime } from '$lib/utils/format.ts';
   import { finishedDateOf } from '$lib/utils/finished.ts';
+  import { inReadingZone, type ReadingZone } from '$lib/utils/readingZones.ts';
   import { repairableBookAuthors, joinAuthors } from '$lib/utils/authors.ts';
   import type { Author } from '$lib/interfaces/author.ts';
   import type { Book } from '$lib/interfaces/book.ts';
@@ -28,10 +29,20 @@
     }
   });
 
+  // The clock a finish date is read on (utils/readingZones.ts): a book
+  // finished late on New Year's Eve is listed under the year it was where
+  // it was read, the year /me counts it in. No list yet, or none at all:
+  // this device's clock.
+  let readingZones = $state<ReadingZone[]>([]);
+  $effect(() => {
+    if (userId) return Database.getReadingZones(userId).subscribe((zones) => (readingZones = zones ?? []));
+  });
+  const finishedYearOf = (book: Book) => inReadingZone(finishedDateOf(book), readingZones).getFullYear();
+
   // The years books were finished in (finishedAt, never updatedAt: that
   // moves on every metadata edit).
   let availableYears = $derived.by(() => {
-    const years = new Set(allBooks.map((book) => finishedDateOf(book).getFullYear()));
+    const years = new Set(allBooks.map(finishedYearOf));
     return Array.from(years).sort((a, b) => b - a); // Descending
   });
 
@@ -61,7 +72,7 @@
   // Filter books by year
   let filteredBooks = $derived.by(() => {
     if (filterYear === 'all') return searchedBooks;
-    return searchedBooks.filter((book) => finishedDateOf(book).getFullYear() === parseInt(filterYear));
+    return searchedBooks.filter((book) => finishedYearOf(book) === parseInt(filterYear));
   });
 
   // Sort books
@@ -146,7 +157,7 @@
 </style>
 
 {#if $user}
-  <BookList finished={true} userId={$user.uid} books={sortedBooks}>
+  <BookList finished={true} userId={$user.uid} books={sortedBooks} zones={readingZones}>
     {#snippet header()}
       <BookSummary
         label="Finished books summary"

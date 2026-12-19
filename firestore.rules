@@ -221,16 +221,22 @@ service cloud.firestore {
     match /users/{userId}/settings/{settingId} {
       allow get: if request.auth != null
                  && userId == request.auth.uid
-                 && settingId == 'bookSharing';
+                 && (settingId == 'bookSharing' || settingId == 'readingZones');
       allow create: if request.auth != null
                     && userId == request.auth.uid
-                    && settingId == 'bookSharing'
-                    && validBookSharingSetting(userId);
+                    && ((settingId == 'bookSharing' && validBookSharingSetting(userId))
+                        || (settingId == 'readingZones'
+                            && validReadingZones(request.resource.data)
+                            && request.resource.data.zones.size() == 1
+                            && beginsAboutNow(request.resource.data.zones[0])));
       allow update: if request.auth != null
                     && userId == request.auth.uid
-                    && settingId == 'bookSharing'
-                    && request.resource.data.createdAt == resource.data.createdAt
-                    && validBookSharingSetting(userId);
+                    && ((settingId == 'bookSharing'
+                         && request.resource.data.createdAt == resource.data.createdAt
+                         && validBookSharingSetting(userId))
+                        || (settingId == 'readingZones'
+                            && validReadingZones(request.resource.data)
+                            && appendsAtMostOneReadingZone()));
       allow delete: if request.auth != null
                     && userId == request.auth.uid
                     && settingId == 'bookSharing';
@@ -368,6 +374,46 @@ service cloud.firestore {
                  && authors[index].name is string
                  && authors[index].name.size() > 0
                  && authors[index].name.size() <= 200);
+    }
+
+    // Which clock the reader's days are read on: from `since`, this time
+    // zone (src/lib/utils/readingZones.ts). The owner's app appends an entry
+    // when it is used in a zone the list does not end on. Append-only from a
+    // client, and a new entry begins about now (a device that was offline
+    // sends one late; a clock set years wrong sends none), so a client
+    // cannot move the days of sessions more than a month old; a correction
+    // is made by the operator. Only the entry being added is checked: the
+    // ones before it are the stored ones, unchanged. An append of an entry
+    // already there changes nothing and is let through.
+    function validReadingZones(data) {
+      return data.keys().hasAll(['zones'])
+             && data.keys().hasOnly(['zones'])
+             && data.zones is list
+             && data.zones.size() >= 1
+             && data.zones.size() <= 2000
+             && validReadingZone(data.zones[data.zones.size() - 1]);
+    }
+
+    function validReadingZone(zone) {
+      return zone is map
+             && zone.keys().hasAll(['since', 'timeZone'])
+             && zone.keys().hasOnly(['since', 'timeZone'])
+             && zone.since is timestamp
+             && zone.timeZone is string
+             && zone.timeZone.matches('[A-Za-z0-9_+/-]{1,64}');
+    }
+
+    function appendsAtMostOneReadingZone() {
+      let before = resource.data.zones;
+      let after = request.resource.data.zones;
+      return after.size() <= before.size() + 1
+             && after[0:before.size()] == before
+             && (after.size() == before.size() || beginsAboutNow(after[before.size()]));
+    }
+
+    function beginsAboutNow(zone) {
+      return zone.since > request.time - duration.value(30, 'd')
+             && zone.since < request.time + duration.value(1, 'd');
     }
 
     function validReadingPlanSettings(settings) {

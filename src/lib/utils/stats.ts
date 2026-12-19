@@ -33,6 +33,14 @@ export interface BooksByYearRow<T extends YearBookView = YearBookView> {
   newAuthors: number;
 }
 
+// A date's own fields as UTC milliseconds.
+function clockMillis(date: Date): number {
+  return Date.UTC(
+    date.getFullYear(), date.getMonth(), date.getDate(),
+    date.getHours(), date.getMinutes(), date.getSeconds(), date.getMilliseconds(),
+  );
+}
+
 // `now` dates the one statistic that moves with the calendar, books a year.
 export function computeStats(allBooks: readonly StatsBookView[], now: Date = new Date()): LibraryStats {
   const finishedBooks = allBooks.filter((book) => book.finished);
@@ -50,9 +58,12 @@ export function computeStats(allBooks: readonly StatsBookView[], now: Date = new
   let booksPerYear: number | string = 0;
   const firstFinished = finishedDates[0];
   if (firstFinished !== undefined) {
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    // Measured on the dates' own fields, not between instants: on the
+    // reading clock (readingZones.ts) only the fields mean anything, and
+    // this way the device's own daylight-saving shifts stay out of it.
     const yearsSinceFirst = Math.max(
-      (today.getTime() - firstFinished.getTime()) / (1000 * 60 * 60 * 24 * 365),
+      (Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - clockMillis(firstFinished))
+        / (1000 * 60 * 60 * 24 * 365),
       1 / 12,
     );
     booksPerYear = (finishedBooks.length / yearsSinceFirst).toFixed(1);
@@ -151,10 +162,14 @@ export function dayKeyOf(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+// The reading day a time falls in, as noon of that date: before the
+// boundary it is still the day before. Only the date means anything. Noon,
+// and not the time three hours earlier, because a device's clock may skip
+// that time (the hour lost in spring), and a Date built on a skipped time
+// lands past it, on the wrong date where the hour lost is a day's last.
 export function shiftedDay(date: Date): Date {
-  const shifted = new Date(date);
-  shifted.setHours(shifted.getHours() - DAY_BOUNDARY_OFFSET_HOURS);
-  return shifted;
+  const before = date.getHours() < DAY_BOUNDARY_OFFSET_HOURS ? 1 : 0;
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() - before, 12);
 }
 
 // When the reading day containing `now` ends. Statistics that depend on

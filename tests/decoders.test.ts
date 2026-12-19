@@ -10,6 +10,7 @@ import {
   decodeCatalogAuthor,
   decodePlanEntry,
   decodeReadingPlanSettings,
+  decodeReadingZones,
   decodeProfile,
   decodeProfileDiscovery,
   decodeProfileView,
@@ -546,6 +547,27 @@ test('reading plan settings decoder bounds the override', () => {
   assert.equal(decodeReadingPlanSettings({ dailyMinutesOverride: null, updatedAt }, 'p').dailyMinutesOverride, null);
   assert.throws(() => decodeReadingPlanSettings({ dailyMinutesOverride: 0, updatedAt }, 'p'), /positive number/);
   assert.throws(() => decodeReadingPlanSettings({ dailyMinutesOverride: 45, updatedAt, extra: 1 }, 'p'), /only keys/);
+});
+
+test('the reading zones decoder orders the list and takes nothing it cannot read a clock in', () => {
+  const zone = (millis: number, timeZone: unknown) => ({ since: Timestamp.fromMillis(millis), timeZone });
+  // arrayUnion keeps the order of arrival, not of time.
+  assert.deepEqual(
+    decodeReadingZones({ zones: [zone(2_000, 'America/New_York'), zone(1_000, 'Europe/Oslo'), zone(3_000, 'America/Los_Angeles')] }, 'p'),
+    [
+      { since: 1_000, timeZone: 'Europe/Oslo' },
+      { since: 2_000, timeZone: 'America/New_York' },
+      { since: 3_000, timeZone: 'America/Los_Angeles' },
+    ],
+  );
+  assert.throws(() => decodeReadingZones({ zones: [] }, 'p'), /p\.zones.*non-empty list/);
+  assert.throws(() => decodeReadingZones({ zones: 'Europe/Oslo' }, 'p'), /p\.zones.*non-empty list/);
+  assert.throws(() => decodeReadingZones({ zones: [zone(1, 'Europe/Oslo')], updatedAt }, 'p'), /only keys/);
+  assert.throws(() => decodeReadingZones({ zones: [{ ...zone(1, 'Europe/Oslo'), device: 'phone' }] }, 'p'), /p\.zones\[0\].*only keys/);
+  assert.throws(() => decodeReadingZones({ zones: [{ since: 1, timeZone: 'Europe/Oslo' }] }, 'p'), /p\.zones\[0\]\.since/);
+  assert.throws(() => decodeReadingZones({ zones: [zone(1, 'Europe/Oslo'), zone(2, '')] }, 'p'), /p\.zones\[1\]\.timeZone/);
+  // A zone this device cannot keep time in fails here, not inside a statistic.
+  assert.throws(() => decodeReadingZones({ zones: [zone(1, 'Mars/Olympus_Mons')] }, 'p'), RangeError);
 });
 
 // Word Counter calls the catalog-setwordestimate callable with the payload

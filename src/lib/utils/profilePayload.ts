@@ -2,8 +2,15 @@ import type { Author } from '../interfaces/author.ts';
 import type { Momentum, ProfilePayload, ProfileRecords } from '../interfaces/profile.ts';
 import type { BookUpdateView } from '../interfaces/reading.ts';
 import { effectiveBookAuthorIds, readableBookAuthorIds, type AuthorshipBookView } from './authors.ts';
+import {
+  booksInReadingTime,
+  inReadingZone,
+  readingDayEndIn,
+  sessionsInReadingTime,
+  type ReadingZone,
+} from './readingZones.ts';
 import { buildBookTimelines, computeMomentum, computeSuperlatives, type SuperlativeBookView } from './sessions.ts';
-import { aggregateSessionsByDay, buildProfilePayload, readingDayEnd, type YearBookView } from './stats.ts';
+import { aggregateSessionsByDay, buildProfilePayload, type YearBookView } from './stats.ts';
 
 // What the published statistics read of a book.
 export type ProfileBookView = AuthorshipBookView & Omit<YearBookView, 'authorIds'> & SuperlativeBookView;
@@ -69,24 +76,37 @@ export function publishedRecords(
 }
 
 // Momentum as of the end of the reading day: the same value on every
-// device all day, with today's reading counted.
-export function momentumOn(sessions: readonly BookUpdateView[], now: Date): Momentum | null {
-  return computeMomentum(sessions, readingDayEnd(now));
+// device all day, with today's reading counted. It measures elapsed time,
+// so it reads the sessions as they are, not on the reading clock.
+export function momentumOn(
+  sessions: readonly BookUpdateView[],
+  zones: readonly ReadingZone[],
+  now: Date,
+): Momentum | null {
+  return computeMomentum(sessions, readingDayEndIn(now, zones));
+}
+
+// The date the statistics are computed as of, on the reading clock
+// (buildProfilePayload's `now`).
+export function statisticsDate(zones: readonly ReadingZone[], now: Date): Date {
+  return inReadingZone(readingDayEndIn(now, zones), zones);
 }
 
 export function libraryProfilePayload(
   books: readonly ProfileBookView[],
   history: readonly BookUpdateView[],
   authors: readonly Author[],
+  zones: readonly ReadingZone[],
   now: Date,
 ): ProfilePayload {
-  const analyticsBooks = analyticsBooksOf(books, authors);
+  const analyticsBooks = analyticsBooksOf(booksInReadingTime(books, zones), authors);
   const sessions = sessionsOfBooks(history, books);
-  const superlatives = computeSuperlatives(sessions, analyticsBooks, buildBookTimelines(sessions));
+  const days = sessionsInReadingTime(sessions, zones);
+  const superlatives = computeSuperlatives(days, analyticsBooks, buildBookTimelines(days));
   return buildProfilePayload(
     analyticsBooks,
-    aggregateSessionsByDay(sessions),
-    publishedRecords(momentumOn(sessions, now), superlatives),
-    readingDayEnd(now),
+    aggregateSessionsByDay(days),
+    publishedRecords(momentumOn(sessions, zones, now), superlatives),
+    statisticsDate(zones, now),
   );
 }

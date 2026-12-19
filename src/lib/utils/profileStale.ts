@@ -12,6 +12,7 @@
 
 const PREFIX = 'profileStale:';
 const DAY_PREFIX = 'profileStaleDay:';
+const ZONES_PREFIX = 'profileStaleZones:';
 
 type MarkStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -36,6 +37,23 @@ export function markProfileStaleDaily(
   markProfileStale(uid, storage);
 }
 
+// The reader's zone list decides which day every session falls on
+// (readingZones.ts), and it changes without a write from this device: the
+// operator corrects it, another device appends to it, and the first
+// version of the app to read it finds one it has never published with.
+// `zones` is the list as this device now sees it; a list it has already
+// marked for does nothing. Says whether it left a mark.
+export function markProfileStaleForZones(
+  uid: string,
+  zones: string,
+  storage: MarkStorage = localStorage,
+): boolean {
+  if (storage.getItem(ZONES_PREFIX + uid) === zones) return false;
+  storage.setItem(ZONES_PREFIX + uid, zones);
+  markProfileStale(uid, storage);
+  return true;
+}
+
 export function profileStaleMark(uid: string, storage: MarkStorage = localStorage): string | null {
   return storage.getItem(PREFIX + uid);
 }
@@ -50,7 +68,7 @@ export function forgetProfileStaleMarks(storage: Pick<Storage, 'key' | 'length' 
   const keys: string[] = [];
   for (let index = 0; index < storage.length; index += 1) {
     const key = storage.key(index);
-    if (key !== null && (key.startsWith(PREFIX) || key.startsWith(DAY_PREFIX))) keys.push(key);
+    if (key !== null && [PREFIX, DAY_PREFIX, ZONES_PREFIX].some((prefix) => key.startsWith(prefix))) keys.push(key);
   }
   for (const key of keys) storage.removeItem(key);
 }
