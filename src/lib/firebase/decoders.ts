@@ -29,6 +29,7 @@ import type { PlanEntry, PlannedAuthor, ReadingPlanSettings } from '../interface
 import type { Profile, ProfileDiscovery, ProfileView } from '../interfaces/profile.ts';
 import type { BookUpdate, ReadingSession } from '../interfaces/reading.ts';
 import { isFinished } from '../utils/finished.ts';
+import { orderedZones, type ReadingZone } from '../utils/readingZones.ts';
 
 import {
   DataDecodeError,
@@ -496,6 +497,25 @@ export function decodePlanEntry(id: string, value: unknown, path: string): PlanE
     catalogLink: plannedCatalogLink(data, path),
     ...metadata(data, path),
   };
+}
+
+// The reader's time zones (utils/readingZones.ts), in the order they took
+// effect. The rules let the owner only append, so the list can hold an
+// entry that began before the one above it (a device that was offline).
+export function decodeReadingZones(value: unknown, path: string): ReadingZone[] {
+  const data = record(value, path);
+  exactKeys(data, ['zones'], path);
+  if (!Array.isArray(data.zones) || data.zones.length === 0) return fail(`${path}.zones`, 'a non-empty list');
+  return orderedZones(data.zones.map((entry: unknown, index: number) => {
+    const at = `${path}.zones[${index}]`;
+    const zone = record(entry, at);
+    exactKeys(zone, ['since', 'timeZone'], at);
+    const timeZone = nonEmptyString(zone.timeZone, `${at}.timeZone`);
+    // A name this device's Intl does not know throws here, at the decode,
+    // and not later in the middle of a statistic.
+    new Intl.DateTimeFormat('en-US', { timeZone });
+    return { since: timestamp(zone.since, `${at}.since`).toMillis(), timeZone };
+  }));
 }
 
 export function decodeReadingPlanSettings(value: unknown, path: string): ReadingPlanSettings {

@@ -12,14 +12,19 @@
   import type { BookTimeline } from '$lib/interfaces/analytics.ts';
   import type { BookUpdateView } from '$lib/interfaces/reading.ts';
 
-  // timelines is the page-level buildBookTimelines result, computed once
-  // and shared across sections.
+  // Two clocks. How long ago a book was read and when it will be finished
+  // are elapsed time: `sessions`, `books` and `timelines` carry the
+  // instants as they are, and are measured against now. How many days a
+  // finished book took is a count of reading days: `calendar` is the same
+  // timelines on the reading clock (utils/readingZones.ts). Both are
+  // page-level buildBookTimelines results, computed once.
   let {
-    sessions = [], books = [], timelines = new Map(),
+    sessions = [], books = [], timelines = new Map(), calendar = timelines,
   }: {
     sessions?: BookUpdateView[];
     books?: (DustyBookView & ProjectionBookView)[];
     timelines?: Map<string, BookTimeline>;
+    calendar?: Map<string, BookTimeline>;
   } = $props();
 
   const now = $derived.by(() => {
@@ -30,7 +35,7 @@
   const projections = $derived(projectedFinishes(books, timelines, sessions, now));
   const active = $derived(projections.filter((p) => p.projectedDate !== null).slice(0, 8));
   const dusty = $derived(dustyShelf(books, timelines, now).filter((b) => b.daysSince > DUSTY_SHELF_DAYS).slice(0, 5));
-  const finishSummary = $derived(daysToFinishSummary(books, timelines));
+  const finishSummary = $derived(daysToFinishSummary(books, calendar));
   const rate = $derived(completionRate(books, timelines));
 
   const formatProjection = (date: Date | null) =>

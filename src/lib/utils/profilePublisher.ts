@@ -2,6 +2,7 @@ import type { Author } from '../interfaces/author.ts';
 import type { ProfilePayload } from '../interfaces/profile.ts';
 import type { BookUpdateView } from '../interfaces/reading.ts';
 import { libraryProfilePayload, type ProfileBookView } from './profilePayload.ts';
+import type { ReadingZone } from './readingZones.ts';
 import { profilePayloadKey, profileSyncStep } from './stats.ts';
 
 // Keeps the published profile in step with the library from any page.
@@ -35,6 +36,8 @@ export interface ProfileInputs {
   books: readonly ProfileBookView[] | undefined;
   sessions: readonly BookUpdateView[] | undefined;
   authors: readonly Author[] | undefined;
+  // Which clock each day is read on (readingZones.ts), in order.
+  zones: readonly ReadingZone[] | undefined;
   // null: this reader has no profile to publish.
   profile: PublishedProfile | null | undefined;
   // Every listener's latest snapshot came from the server
@@ -111,8 +114,11 @@ export function createProfilePublisher(deps: ProfilePublisherDeps): ProfilePubli
         return;
       }
       if (latest === null || !latest.confirmed) return;
-      const { books, sessions, authors, profile } = latest;
-      if (books === undefined || sessions === undefined || authors === undefined || profile === undefined) return;
+      const { books, sessions, authors, zones, profile } = latest;
+      if (
+        books === undefined || sessions === undefined || authors === undefined
+        || zones === undefined || profile === undefined
+      ) return;
       // This look reads everything written up to the mark now in place.
       covered = deps.mark();
       // A write in flight runs on its own deadline, and looks again when
@@ -121,7 +127,7 @@ export function createProfilePublisher(deps: ProfilePublisherDeps): ProfilePubli
       deps.clearTimer(timer);
       timer = deps.setTimer(() => finish(), SETTLE_MS);
       if (profile === null) return;
-      const payload = libraryProfilePayload(books, sessions, authors, deps.now());
+      const payload = libraryProfilePayload(books, sessions, authors, zones, deps.now());
       const step = profileSyncStep(profile, payload, settled);
       settled = step.settled;
       if (!step.write) return;

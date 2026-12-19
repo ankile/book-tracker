@@ -5,6 +5,7 @@ import type { Author } from '../src/lib/interfaces/author.ts';
 import type { TimestampLike } from '../src/lib/interfaces/common.ts';
 import type { ProfilePayload } from '../src/lib/interfaces/profile.ts';
 import type { ReadingUpdateView } from '../src/lib/interfaces/reading.ts';
+import { wallClock, type ReadingZone } from '../src/lib/utils/readingZones.ts';
 import { libraryProfilePayload, momentumOn, sessionsOfBooks, type ProfileBookView } from '../src/lib/utils/profilePayload.ts';
 import {
   CONFIRM_TIMEOUT_MS,
@@ -20,6 +21,7 @@ import {
   holdProfilePublishing,
   markProfileStale,
   markProfileStaleDaily,
+  markProfileStaleForZones,
   onProfileChangeLanded,
   onProfilePublishingReleased,
   profileChangeLanded,
@@ -60,7 +62,17 @@ const SESSIONS = [
   reading('b', '2026-03-10T08:00:00', 25, 30),
 ];
 const AUTHORS: Author[] = [];
+// No entries: days are read on this machine's clock, like the fixtures'
+// times. tests/reading-zones.test.ts covers the zones themselves.
+const NO_ZONES: ReadingZone[] = [];
 const NOON = new Date('2026-03-12T12:00:00');
+// One zone at least twelve hours from this machine's, whichever that is:
+// the evening sessions, or the morning one, then fall on another day.
+const hoursFrom = (timeZone: string) => (wallClock(NOON, timeZone).getTime() - NOON.getTime()) / 3_600_000;
+const FAR_ZONE: ReadingZone[] = [{
+  since: 0,
+  timeZone: Math.abs(hoursFrom('Pacific/Kiritimati')) >= 12 ? 'Pacific/Kiritimati' : 'Pacific/Pago_Pago',
+}];
 
 const profileOf = (payload: ProfilePayload): PublishedProfile => ({
   username: 'reader',
@@ -90,21 +102,21 @@ test('statistics that depend on the date are the same all reading day, and count
 
   // Two devices, hours apart on one day, publish one momentum: this is
   // what had two open devices rewriting the profile at each other.
-  const morning = momentumOn(SESSIONS, new Date('2026-03-12T08:00:00.123'));
-  const night = momentumOn(SESSIONS, new Date('2026-03-13T01:30:00.456'));
+  const morning = momentumOn(SESSIONS, NO_ZONES, new Date('2026-03-12T08:00:00.123'));
+  const night = momentumOn(SESSIONS, NO_ZONES, new Date('2026-03-13T01:30:00.456'));
   assert.deepEqual(morning, night);
-  assert.notDeepEqual(momentumOn(SESSIONS, new Date('2026-03-13T08:00:00')), morning, 'the next day moves it');
+  assert.notDeepEqual(momentumOn(SESSIONS, NO_ZONES, new Date('2026-03-13T08:00:00')), morning, 'the next day moves it');
 
   // A session logged an hour ago is inside the window.
   const today = [...SESSIONS, reading('b', '2026-03-12T11:00:00', 300, 60)];
-  const before = momentumOn(SESSIONS, NOON);
-  const after = momentumOn(today, NOON);
+  const before = momentumOn(SESSIONS, NO_ZONES, NOON);
+  const after = momentumOn(today, NO_ZONES, NOON);
   assert.ok(before !== null && after !== null);
   assert.equal(after.recentPagesPerDay - before.recentPagesPerDay, 300 / 30);
 });
 
 test('the publisher and /me build the published statistics from the same pieces', () => {
-  const payload = libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NOON);
+  const payload = libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, NOON);
   assert.deepEqual(payload.days.map((day) => [day.day, day.pagesRead, day.timeRead, day.sessions]), [
     ['2026-01-05', 30, 60, 1],
     ['2026-01-06', 40, 45, 1],
@@ -114,10 +126,10 @@ test('the publisher and /me build the published statistics from the same pieces'
   assert.equal(payload.stats.finishedBooks, 1);
   assert.equal(payload.stats.authors, 1);
   assert.deepEqual(payload.years.map((year) => [year.year, year.count]), [[2026, 1]]);
-  assert.deepEqual(payload.records?.momentum, momentumOn(SESSIONS, NOON));
+  assert.deepEqual(payload.records?.momentum, momentumOn(SESSIONS, NO_ZONES, NOON));
   assert.deepEqual(payload.records?.superlatives.biggestDay, { day: '2026-01-06', pages: 40 });
   assert.deepEqual(payload.records?.superlatives.longestSession, { minutes: 60 }, 'no title, no date');
-  assert.equal(libraryProfilePayload(BOOKS, [], AUTHORS, NOON).records, null);
+  assert.equal(libraryProfilePayload(BOOKS, [], AUTHORS, NO_ZONES, NOON).records, null);
 
   // Books a year is dated like momentum, by the end of the reading day
   // (13 March, 63.5 days after the first finish), not by the clock: 5.8 as
@@ -125,28 +137,74 @@ test('the publisher and /me build the published statistics from the same pieces'
   assert.equal(payload.stats.booksPerYear, 5.7);
   // So the whole payload is the same at any hour of the reading day, past
   // midnight too, and a second look writes nothing.
-  assert.deepEqual(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, new Date('2026-03-12T03:00:00')), payload);
-  assert.deepEqual(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, new Date('2026-03-13T02:59:00')), payload);
-  assert.ok(profilePayloadEqual(profileOf(payload), libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, new Date('2026-03-12T23:00:00'))));
+  assert.deepEqual(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, new Date('2026-03-12T03:00:00')), payload);
+  assert.deepEqual(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, new Date('2026-03-13T02:59:00')), payload);
+  assert.ok(profilePayloadEqual(profileOf(payload), libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, new Date('2026-03-12T23:00:00'))));
 
   // A deleted book's sessions are out of every statistic at once, before
   // the server removes them: the pass does not have to outlive that.
   const kept = [BOOKS[0]];
   assert.deepEqual(sessionsOfBooks(SESSIONS, kept), SESSIONS.slice(0, 2));
   assert.deepEqual(sessionsOfBooks(SESSIONS, []), []);
-  const deleted = libraryProfilePayload(kept, SESSIONS, AUTHORS, NOON);
-  assert.deepEqual(deleted, libraryProfilePayload(kept, SESSIONS.slice(0, 2), AUTHORS, NOON));
+  const deleted = libraryProfilePayload(kept, SESSIONS, AUTHORS, NO_ZONES, NOON);
+  assert.deepEqual(deleted, libraryProfilePayload(kept, SESSIONS.slice(0, 2), AUTHORS, NO_ZONES, NOON));
   assert.deepEqual(deleted.days.map((day) => day.day), ['2026-01-05', '2026-01-06']);
   assert.notDeepEqual(deleted.records?.momentum, payload.records?.momentum);
 
   const me = source('src/routes/me/+page.svelte');
-  assert.match(me, /const analyticsBooks = \$derived\(analyticsBooksOf\(allBooks \?\? \[\], authorList\)\);/);
+  assert.match(me, /const libraryBooks = \$derived\(analyticsBooksOf\(allBooks \?\? \[\], authorList\)\);\s*const analyticsBooks = \$derived\(booksInReadingTime\(libraryBooks, zones\)\);/);
   assert.match(me, /const librarySessions = \$derived\(sessionsOfBooks\(allSessions \?\? \[\], allBooks \?\? \[\]\)\);/);
-  assert.match(me, /const sessionDays = \$derived\(aggregateSessionsByDay\(librarySessions\)\);/);
-  assert.match(me, /const momentum = \$derived\(momentumOn\(librarySessions, new Date\(\)\)\);/);
-  assert.match(me, /const superlatives = \$derived\(computeSuperlatives\(librarySessions, analyticsBooks, timelines\)\);/);
+  // Days, weekdays, hours and months are read on the reading clock;
+  // momentum measures elapsed time and reads the sessions as they are.
+  assert.match(me, /const readingSessions = \$derived\(sessionsInReadingTime\(librarySessions, zones\)\);/);
+  assert.match(me, /const sessionDays = \$derived\(aggregateSessionsByDay\(readingSessions\)\);/);
+  assert.match(me, /const timelines = \$derived\(buildBookTimelines\(readingSessions\)\);/);
+  assert.match(me, /const months = \$derived\(monthlyAggregates\(readingSessions\)\);/);
+  assert.match(me, /const momentum = \$derived\(momentumOn\(librarySessions, zones, new Date\(\)\)\);/);
+  assert.match(me, /const superlatives = \$derived\(computeSuperlatives\(readingSessions, analyticsBooks, timelines\)\);/);
   assert.match(me, /const profileRecords = \$derived\(publishedRecords\(momentum, superlatives\)\);/);
-  assert.match(me, /return buildProfilePayload\(books, sessionDays, profileRecords, readingDayEnd\(new Date\(\)\)\);/);
+  assert.match(me, /return buildProfilePayload\(books, sessionDays, profileRecords, statisticsDate\(zones, new Date\(\)\)\);/);
+  assert.match(me, /const stats = \$derived\(computeStats\(analyticsBooks, statisticsDate\(zones, new Date\(\)\)\)\);/);
+  // The sections read the same clock, and the heatmap's today with them.
+  for (const section of ['SpeedSection', 'ClockSection']) {
+    assert.match(me, new RegExp(`<${section} sessions=\\{readingSessions\\}`));
+  }
+  assert.match(me, /<ReadingHeatmap days=\{sessionDays\} clock=\{\(\) => inReadingZone\(new Date\(\), zones\)\} \/>/);
+  // How long ago and how soon are elapsed time, measured between instants
+  // as they are; only the days a finished book took are counted on the
+  // reading clock.
+  assert.match(me, /const elapsedTimelines = \$derived\(buildBookTimelines\(librarySessions\)\);/);
+  assert.match(me, /<ProgressSection sessions=\{librarySessions\} books=\{libraryBooks\} timelines=\{elapsedTimelines\} calendar=\{timelines\} \/>/);
+  const progress = source('src/lib/components/ProgressSection.svelte');
+  assert.match(progress, /const projections = \$derived\(projectedFinishes\(books, timelines, sessions, now\)\);/);
+  assert.match(progress, /dustyShelf\(books, timelines, now\)/);
+  assert.match(progress, /const finishSummary = \$derived\(daysToFinishSummary\(books, calendar\)\);/);
+  assert.match(progress, /void sessions;\s*return new Date\(\);/);
+  // The heatmap takes "now" from the clock it is handed, and from the
+  // device only when handed none (the public profile page).
+  const heatmap = source('src/lib/components/ReadingHeatmap.svelte');
+  assert.match(heatmap, /let \{ days = \[\], clock = \(\) => new Date\(\) \}/);
+  assert.match(heatmap, /const today = clock\(\);\s*const endDate = new Date\(today\.getFullYear\(\), today\.getMonth\(\), today\.getDate\(\)\);/);
+  assert.match(heatmap, /const now = clock\(\);\s*now\.setHours\(now\.getHours\(\) - DAY_BOUNDARY_OFFSET_HOURS\);/);
+  assert.equal(heatmap.split('new Date()').length - 1, 1, 'only the default clock reads the device');
+  assert.match(me, /formatDateRange\(stats\.firstFinishedAt, inReadingZone\(new Date\(\), zones\)\)/);
+  // The finished list reads a finish date on the same clock: its years
+  // are the years /me counts.
+  const finishedPage = source('src/routes/finished/+page.svelte');
+  assert.match(finishedPage, /Database\.getReadingZones\(userId\)\.subscribe\(\(zones\) => \(readingZones = zones \?\? \[\]\)\);/);
+  assert.match(finishedPage, /const finishedYearOf = \(book: Book\) => inReadingZone\(finishedDateOf\(book\), readingZones\)\.getFullYear\(\);/);
+  assert.match(finishedPage, /new Set\(allBooks\.map\(finishedYearOf\)\)/);
+  assert.match(finishedPage, /searchedBooks\.filter\(\(book\) => finishedYearOf\(book\) === parseInt\(filterYear\)\)/);
+  assert.match(finishedPage, /<BookList finished=\{true\} userId=\{\$user\.uid\} books=\{sortedBooks\} zones=\{readingZones\}>/);
+  assert.equal(finishedPage.split('.getFullYear()').length - 1, 1);
+  assert.match(source('src/lib/components/BookList.svelte'), /\{inReadingZone\(finishedDateOf\(book\), zones\)\.toLocaleDateString\(/);
+  // The page waits for the zones like the rest of the library, and saves
+  // only what a confirmed list bucketed.
+  assert.match(me, /if \(userId\) return Database\.getReadingZones\(userId\)\.subscribe\(\(zones\) => \(readingZones = zones\)\);/);
+  assert.match(me, /const zones = \$derived\(readingZones \?\? \[\]\);/);
+  assert.equal(me.split('authorList === undefined || readingZones === undefined').length - 1, 4, 'every gate on the library');
+  assert.match(me, /profileInputsConfirmed\(\[booksState, sessionsState, authorsState, zonesState, profileState\]\)/);
+  assert.equal(me.split('librarySessions').length - 1, 5, 'defined, put on the reading clock, momentum, and the two elapsed-time uses');
   // Every statistic /me publishes goes through that one function, and
   // nothing on the page reads the unfiltered history.
   assert.equal(me.split('buildProfilePayload(').length - 1, 1);
@@ -155,10 +213,10 @@ test('the publisher and /me build the published statistics from the same pieces'
 });
 
 test('a device writes only statistics that changed since it last saw them published', () => {
-  const mine = libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NOON);
+  const mine = libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, NOON);
   // Another device's view of the same library: a day later, say, or in
   // another time zone.
-  const theirs = libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, new Date('2026-03-14T12:00:00'));
+  const theirs = libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, new Date('2026-03-14T12:00:00'));
   assert.notEqual(profilePayloadKey(mine), profilePayloadKey(theirs));
 
   // Nothing known yet and the copy differs: write.
@@ -169,7 +227,7 @@ test('a device writes only statistics that changed since it last saw them publis
   // The other device then writes its view. Mine has not changed: leave it.
   assert.deepEqual(profileSyncStep(profileOf(theirs), mine, inStep.settled), { write: false, settled: inStep.settled });
   // A session I log changes mine: write.
-  const more = libraryProfilePayload(BOOKS, [...SESSIONS, reading('b', '2026-03-12T09:00:00', 10, 10)], AUTHORS, NOON);
+  const more = libraryProfilePayload(BOOKS, [...SESSIONS, reading('b', '2026-03-12T09:00:00', 10, 10)], AUTHORS, NO_ZONES, NOON);
   assert.equal(profileSyncStep(profileOf(theirs), more, inStep.settled).write, true);
 
   // Two devices open on one profile, each answering the other's write:
@@ -230,14 +288,31 @@ test('the stale mark survives until a publish that covered it, per account', () 
   markProfileStaleDaily('someone-else', '2026-03-14T03:00', store);
   assert.ok(profileStaleMark('someone-else', store));
 
-  // Sign-out forgets every account's mark and day, and nothing else: the
-  // next sign-in is a first use again.
+  // So does a zone list this device has not marked for: the first one it
+  // sees (an empty one too), and each change after. The same list again
+  // does not, published or not.
+  clearProfileStale('owner', profileStaleMark('owner', store)!, store);
+  assert.equal(markProfileStaleForZones('owner', '[]', store), true);
+  const zoned = profileStaleMark('owner', store);
+  assert.ok(zoned);
+  assert.equal(markProfileStaleForZones('owner', '[]', store), false);
+  assert.equal(profileStaleMark('owner', store), zoned);
+  clearProfileStale('owner', zoned, store);
+  assert.equal(markProfileStaleForZones('owner', '[]', store), false);
+  assert.equal(profileStaleMark('owner', store), null);
+  assert.equal(markProfileStaleForZones('owner', '[{"since":0,"timeZone":"Europe/Oslo"}]', store), true);
+  assert.ok(profileStaleMark('owner', store));
+  assert.equal(markProfileStaleForZones('someone-else', '[]', store), true);
+
+  // Sign-out forgets every account's mark, day and zones, and nothing
+  // else: the next sign-in is a first use again.
   store.setItem('togglStuckReported:owner', '1');
-  assert.equal(store.values.size, 5);
+  assert.equal(store.values.size, 7);
   forgetProfileStaleMarks(store);
   assert.deepEqual([...store.values.keys()], ['togglStuckReported:owner']);
   markProfileStaleDaily('owner', '2026-03-14T03:00', store);
   assert.ok(profileStaleMark('owner', store));
+  assert.equal(markProfileStaleForZones('owner', '[]', store), true);
   assert.match(source('src/lib/firebase/db.ts'), /export async function clearLocalData\(\)[\s\S]{0,400}forgetProfileStaleMarks\(\);/);
 });
 
@@ -319,7 +394,8 @@ function harness(initial: Partial<ProfileInputs> & { profileConfirmed?: boolean 
     books: BOOKS,
     sessions: SESSIONS,
     authors: AUTHORS,
-    profile: profileOf(libraryProfilePayload(BOOKS, [], AUTHORS, NOON)),
+    zones: NO_ZONES,
+    profile: profileOf(libraryProfilePayload(BOOKS, [], AUTHORS, NO_ZONES, NOON)),
     confirmed: true,
     ...initial,
   };
@@ -419,15 +495,23 @@ test('a marked library is published once the server confirms it, and the mark is
   assert.equal(run.state.subscriptions, 1);
   assert.equal(run.state.published.length, 0);
   // Nor while the profile listener is restarting.
-  const profile = profileOf(libraryProfilePayload(BOOKS, [], AUTHORS, NOON));
+  const profile = profileOf(libraryProfilePayload(BOOKS, [], AUTHORS, NO_ZONES, NOON));
   run.emit({ confirmed: true, profile: undefined });
   assert.equal(run.state.published.length, 0);
 
-  run.emit({ profile });
+  // Nor before the reader's zones have loaded: without them the days
+  // would be read on this device's clock.
+  run.emit({ profile, zones: undefined });
+  assert.equal(run.state.published.length, 0);
+  assert.equal(run.timer().ms, CONFIRM_TIMEOUT_MS, 'still waiting on the first whole look');
+
+  run.emit({ zones: FAR_ZONE });
   assert.equal(run.state.subscriptions, 1);
   assert.equal(run.state.published.length, 1);
   assert.equal(run.state.published[0].username, 'reader');
-  assert.deepEqual(run.state.published[0].payload, libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NOON));
+  // The days are the zone list's, not this device's.
+  assert.deepEqual(run.state.published[0].payload, libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, FAR_ZONE, NOON));
+  assert.notDeepEqual(run.state.published[0].payload.days, libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, NOON).days);
   assert.equal(run.timer().ms, CONFIRM_TIMEOUT_MS, 'the write has its own deadline');
 
   // The listener echoes the write; nothing more is written.
@@ -449,7 +533,7 @@ test('a marked library is published once the server confirms it, and the mark is
 });
 
 test('a library already in step is not written, and a reader with no profile publishes nothing', () => {
-  const current = harness({ profile: profileOf(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NOON)) });
+  const current = harness({ profile: profileOf(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, NOON)) });
   current.publisher.request();
   assert.deepEqual(current.state.published, []);
   current.fire();
@@ -469,9 +553,9 @@ test('a library already in step is not written, and a reader with no profile pub
   assert.equal(cachedNone.state.mark, 'mark-1');
   assert.equal(cachedNone.state.profileWatchers, 1);
   // A profile deleted while its library is being watched is left alone.
-  const deleted = harness({ profile: profileOf(libraryProfilePayload(BOOKS, [], AUTHORS, NOON)), confirmed: false });
+  const deleted = harness({ profile: profileOf(libraryProfilePayload(BOOKS, [], AUTHORS, NO_ZONES, NOON)), confirmed: false });
   deleted.publisher.request();
-  deleted.emit({ confirmed: true, profile: profileOf(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NOON)) });
+  deleted.emit({ confirmed: true, profile: profileOf(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, NOON)) });
   deleted.emit({ profile: null, sessions: SESSIONS.slice(0, 1) });
   assert.deepEqual(deleted.state.published, []);
   deleted.fire();
@@ -511,7 +595,7 @@ test('changes that arrive during a pass are published by it', async () => {
   assert.equal(run.state.published.length, 1, 'one write at a time');
   await run.acknowledge();
   assert.equal(run.state.published.length, 2, 'the latest library is looked at when the write lands');
-  assert.deepEqual(run.state.published[1].payload, libraryProfilePayload(BOOKS, fewer, AUTHORS, NOON));
+  assert.deepEqual(run.state.published[1].payload, libraryProfilePayload(BOOKS, fewer, AUTHORS, NO_ZONES, NOON));
   await run.acknowledge();
 
   // Each look restarts the settle window.
@@ -526,7 +610,7 @@ test('changes that arrive during a pass are published by it', async () => {
 });
 
 test('a mark left after the last look starts another pass', () => {
-  const run = harness({ profile: profileOf(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NOON)) });
+  const run = harness({ profile: profileOf(libraryProfilePayload(BOOKS, SESSIONS, AUTHORS, NO_ZONES, NOON)) });
   run.publisher.request();
   // Marked, but its write has not reached the listeners yet.
   run.state.mark = 'mark-2';
@@ -616,7 +700,7 @@ test('every write that changes the statistics marks the profile, and the app pub
   ]);
   // Every reported writer is on one list or the other, so a new one has to
   // be placed: these change no published statistic (the profile's own
-  // writes, and the reading plan).
+  // writes, the reading plan, and the zone entry the others leave).
   const writers = [...db.matchAll(/^Database\.(\w+) = reportWriteFailures\(/gm)].map((match) => match[1]);
   assert.deepEqual(writers.filter((name) => !wrapped.includes(name)).sort(), [
     'addPlannedEntry',
@@ -624,6 +708,7 @@ test('every write that changes the statistics marks the profile, and the app pub
     'deleteProfile',
     'disableProfileDiscovery',
     'enableProfileDiscovery',
+    'recordReadingZone',
     'removePlannedEntry',
     'setReadingPlanScenario',
     'updatePlannedEntry',
@@ -634,7 +719,23 @@ test('every write that changes the statistics marks the profile, and the app pub
   // Marked before the write is queued, announced once it is acknowledged,
   // and a write that throws before it is queued still throws synchronously.
   const wrapper = db.slice(db.indexOf('function refreshesProfile'), db.indexOf('Database.addPageUpdate = refreshesProfile'));
-  assert.match(wrapper, /markProfileStale\(uid\);\s*const completion = method\(\.\.\.args\);\s*void completion\.then\(\(\) => profileChangeLanded\(uid\), \(\) => \{\}\);\s*return completion;/);
+  // The zone is noted as of before the write stamps its own time, so the
+  // entry is in effect for the session it accompanies; the session's own
+  // write is queued first, so nothing about the zone can prevent it.
+  assert.match(wrapper, /const at = Date\.now\(\);\s*markProfileStale\(uid\);\s*const completion = method\(\.\.\.args\);\s*zoneLedger\.note\(uid, at, deviceTimeZone\(\)\);\s*void completion\.then\(\(\) => profileChangeLanded\(uid\), \(\) => \{\}\);\s*return completion;/);
+  // What the ledger decides to record is its own write: a refused entry
+  // leaves the session's write alone (tests/reading-zones.test.ts covers
+  // the deciding).
+  assert.match(db, /const zoneLedger = readingZoneLedger\(\(uid, \{ since, timeZone \}\) => \{[\s\S]*?void Database\.recordReadingZone\(\{ userId: uid, since, timeZone \}\)\.then\(undefined, \(\) => \{\}\);\s*\}\);/);
+  // An append, which also creates the document; the list the write path
+  // compares with is the listener's latest, and goes when it stops.
+  assert.match(db, /static recordReadingZone\(\{ userId, since, timeZone \}: RecordReadingZoneInput\): Promise<void> \{\s*return setDoc\(\s*doc\(db, 'users', userId, 'settings', 'readingZones'\),\s*\{ zones: arrayUnion\(\{ since: Timestamp\.fromMillis\(since\), timeZone \}\) \},\s*\{ merge: true \},\s*\);/);
+  const zonesStore = db.slice(db.indexOf('static getReadingZones('), db.indexOf('static getReadingZonesState('));
+  assert.match(zonesStore, /diagnosticSnapshot\('reading-zones', doc\(db, 'users', userId, 'settings', 'readingZones'\)/);
+  assert.match(zonesStore, /readingZonesStates\.recordDecode\(userId, snapshot\.metadata, \(\) => \(snapshot\.exists\(\)\s*\? decodeStored\(\(\) => decodeReadingZones\(snapshot\.data\(\), snapshot\.ref\.path\)\)\s*: \[\]\)\);\s*zoneLedger\.loaded\(userId, zones\);/);
+  assert.match(zonesStore, /if \(key === delivered\) return;\s*delivered = key;\s*set\(zones\);/);
+  assert.match(zonesStore, /listenErrorWithState\('load your reading time zones', readingZonesStates, userId\), \{ includeMetadataChanges: true \}\);/);
+  assert.match(zonesStore, /stop\(\);\s*zoneLedger\.stopped\(userId\);\s*readingZonesStates\.stop\(userId\);/);
   assert.doesNotMatch(wrapper, /async/);
   // The wrappers go on after the failure reporting, so they see its result.
   assert.ok(db.lastIndexOf('= reportWriteFailures(') < db.indexOf('= refreshesProfile('));
@@ -648,10 +749,12 @@ test('every write that changes the statistics marks the profile, and the app pub
     'Database.getAllBooks(uid)',
     'Database.getAllReadingSessions(uid)',
     'Database.getAuthors()',
+    'Database.getReadingZones(uid)',
     'Database.getMyProfile(uid)',
     'Database.getAllBooksState(uid)',
     'Database.getReadingHistoryState(uid)',
     'Database.getAuthorsState()',
+    'Database.getReadingZonesState(uid)',
     'Database.getMyProfileState(uid)',
   ]) {
     assert.ok(wiring.includes(input), input);
@@ -662,14 +765,19 @@ test('every write that changes the statistics marks the profile, and the app pub
   // Stats only: no names, links or visibility ride along.
   assert.match(wiring, /Database\.updateProfile\(\{ userId: uid, username, edits: \{\}, payload \}\)/);
   // Own account, online; the day's first use is a mark of its own.
-  assert.match(wiring, /const request = \(\) => \{\s*if \(!navigator\.onLine \|\| auth\.currentUser\?\.uid !== uid\) return;\s*markProfileStaleDaily\(uid, readingDayEnd\(new Date\(\)\)\.toISOString\(\)\);\s*publisher\.request\(\);\s*\};/);
+  assert.match(wiring, /const request = \(\) => \{\s*if \(!navigator\.onLine \|\| auth\.currentUser\?\.uid !== uid\) return;[\s\S]*?if \(zones !== undefined\) markProfileStaleDaily\(uid, readingDayEndIn\(new Date\(\), zones\)\.toISOString\(\)\);\s*publisher\.request\(\);\s*\};/);
   assert.match(wiring, /window\.addEventListener\('online', request\);/);
   // A phone resumes the app far more often than it launches it.
   assert.match(wiring, /const resumed = \(\) => \{\s*if \(document\.visibilityState === 'visible'\) request\(\);\s*\};/);
   assert.match(wiring, /document\.addEventListener\('visibilitychange', resumed\);/);
   assert.match(wiring, /document\.removeEventListener\('visibilitychange', resumed\);/);
-  assert.match(wiring, /const launch = setTimeout\(request, LAUNCH_DELAY_MS\);/);
+  assert.match(wiring, /const launch = setTimeout\(\(\) => \{\s*launched = true;\s*request\(\);\s*\}, LAUNCH_DELAY_MS\);/);
   assert.match(wiring, /onProfilePublishingReleased\(request\)/);
+  // The zone list is watched on every page, for the write path.
+  // A list this device has not published with is a mark, served at once;
+  // one that arrives or changes after the launch re-dates the day's mark.
+  assert.match(wiring, /const stopZones = Database\.getReadingZones\(uid\)\.subscribe\(\(list\) => \{\s*zones = list;\s*if \(list === undefined\) return;\s*if \(markProfileStaleForZones\(uid, JSON\.stringify\(list\)\) \|\| launched\) request\(\);\s*\}\);/);
+  assert.match(wiring, /window\.removeEventListener\('online', request\);\s*stopZones\(\);/);
   assert.match(wiring, /if \(changed === uid\) request\(\);/);
 
   // /me stands the publisher down for as long as it is mounted.

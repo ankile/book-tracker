@@ -8,16 +8,17 @@ import test from 'node:test';
 
 const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
-test('/me publishes its profile only from server-confirmed books, sessions, authors and profile', () => {
+test('/me publishes its profile only from server-confirmed books, sessions, authors, zones and profile', () => {
   const me = source('src/routes/me/+page.svelte');
   assert.match(
     me,
-    /profileInputsConfirmed\(\[booksState, sessionsState, authorsState, profileState\]\)/,
+    /profileInputsConfirmed\(\[booksState, sessionsState, authorsState, zonesState, profileState\]\)/,
   );
   for (const [state, getter] of [
     ['booksState', /Database\.getAllBooksState\(userId\)/],
     ['sessionsState', /Database\.getReadingHistoryState\(userId\)/],
     ['authorsState', /Database\.getAuthorsState\(\)/],
+    ['zonesState', /Database\.getReadingZonesState\(userId\)/],
     ['profileState', /Database\.getMyProfileState\(userId\)/],
   ] as const) {
     assert.match(me, new RegExp(`${getter.source}\\.subscribe\\(\\(state\\) => \\(${state} = state\\)\\)`));

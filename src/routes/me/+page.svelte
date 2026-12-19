@@ -19,7 +19,8 @@
   import { formatTime, formatDateRange, formatMonthYear } from '$lib/utils/format.ts';
   import { countIsbnProblems } from '$lib/utils/metadataHealth.ts';
   import { selectableAuthors } from '$lib/utils/authors.ts';
-  import { analyticsBooksOf, momentumOn, publishedRecords, sessionsOfBooks } from '$lib/utils/profilePayload.ts';
+  import { analyticsBooksOf, momentumOn, publishedRecords, sessionsOfBooks, statisticsDate } from '$lib/utils/profilePayload.ts';
+  import { booksInReadingTime, inReadingZone, sessionsInReadingTime, type ReadingZone } from '$lib/utils/readingZones.ts';
   import { holdProfilePublishing, markProfileStale } from '$lib/utils/profileStale.ts';
   import {
     computeStats,
@@ -30,7 +31,6 @@
     profileInputsConfirmed,
     profilePayloadKey,
     profileSyncStep,
-    readingDayEnd,
     USERNAME_PATTERN,
   } from '$lib/utils/stats.ts';
   import {
@@ -91,8 +91,20 @@
     }
   });
 
-  // Books with a total authorIds array (analyticsBooksOf).
-  const analyticsBooks = $derived(analyticsBooksOf(allBooks ?? [], authorList));
+  // Which clock each reading day is read on (utils/readingZones.ts);
+  // undefined until the first snapshot, like the library itself.
+  let readingZones = $state<ReadingZone[] | undefined>(undefined);
+  $effect(() => {
+    if (userId) return Database.getReadingZones(userId).subscribe((zones) => (readingZones = zones));
+  });
+  const zones = $derived(readingZones ?? []);
+
+  // Books with a total authorIds array (analyticsBooksOf), and the same
+  // with their dates on the reading clock: every statistic below reads a
+  // finish by its day. What measures elapsed time (the dusty shelf, the
+  // finish projections) reads the books as they are.
+  const libraryBooks = $derived(analyticsBooksOf(allBooks ?? [], authorList));
+  const analyticsBooks = $derived(booksInReadingTime(libraryBooks, zones));
 
   // Word Counter estimates for the editions of timed books.
   const wordEstimates = wordEstimatesFor(() => speedEditionIds(analyticsBooks));
@@ -114,21 +126,27 @@
   // What the statistics read: a deleted book's sessions are left out at
   // once, before the server removes them (sessionsOfBooks).
   const librarySessions = $derived(sessionsOfBooks(allSessions ?? [], allBooks ?? []));
+  // The same sessions on the reading clock, for everything that reads a
+  // session by its day, weekday, hour or month. Momentum measures elapsed
+  // time and reads them as they are.
+  const readingSessions = $derived(sessionsInReadingTime(librarySessions, zones));
   // aggregateSessionsByDay filters to reading-only itself, so the heatmap
   // and published day totals ignore the page-only 'update' docs the
   // widened listener now carries.
-  const sessionDays = $derived(aggregateSessionsByDay(librarySessions));
+  const sessionDays = $derived(aggregateSessionsByDay(readingSessions));
 
   // Finish dates come from each book's own finishedAt stamp (finishedDateOf
   // in utils/stats.ts), never from its sessions. timelines and months are
   // computed once here and passed to the sections — each is a full pass
   // over ~3.5k session docs.
-  const timelines = $derived(buildBookTimelines(librarySessions));
-  const months = $derived(monthlyAggregates(librarySessions));
+  const timelines = $derived(buildBookTimelines(readingSessions));
+  // The same on the instants as they are, for what measures elapsed time.
+  const elapsedTimelines = $derived(buildBookTimelines(librarySessions));
+  const months = $derived(monthlyAggregates(readingSessions));
   // Computed once here: the records tiles and the published profile both
   // read them.
-  const momentum = $derived(momentumOn(librarySessions, new Date()));
-  const superlatives = $derived(computeSuperlatives(librarySessions, analyticsBooks, timelines));
+  const momentum = $derived(momentumOn(librarySessions, zones, new Date()));
+  const superlatives = $derived(computeSuperlatives(readingSessions, analyticsBooks, timelines));
   const profileRecords = $derived(publishedRecords(momentum, superlatives));
 
   // Books whose metadata cannot be filled in without a human: no ISBN, or
@@ -160,7 +178,7 @@
   });
 
   // Statistics (shared with the public-profile payload, see utils/stats.ts)
-  const stats = $derived(computeStats(analyticsBooks, readingDayEnd(new Date())));
+  const stats = $derived(computeStats(analyticsBooks, statisticsDate(zones, new Date())));
   const booksByYear = $derived(computeBooksByYear(analyticsBooks));
 
   // Extract username from email
@@ -281,7 +299,7 @@
     const books = analyticsBooks;
     if (
       currentUser === null || currentUser === undefined ||
-      allBooks === undefined || allSessions === undefined || authorList === undefined
+      allBooks === undefined || allSessions === undefined || authorList === undefined || readingZones === undefined
     ) {
       throw new Error('Profile saving requires an authenticated user and loaded library data.');
     }
@@ -374,7 +392,7 @@
   // The published statistics, dated like the publisher's
   // (libraryProfilePayload): as of the end of the reading day.
   function statisticsOf(books: typeof analyticsBooks): ProfilePayload {
-    return buildProfilePayload(books, sessionDays, profileRecords, readingDayEnd(new Date()));
+    return buildProfilePayload(books, sessionDays, profileRecords, statisticsDate(zones, new Date()));
   }
 
   // The stats an explicit edit of an existing profile writes: fresh from
@@ -393,7 +411,7 @@
     const books = analyticsBooks;
     if (
       currentUser === null || currentUser === undefined || !myProfile ||
-      allBooks === undefined || allSessions === undefined || authorList === undefined
+      allBooks === undefined || allSessions === undefined || authorList === undefined || readingZones === undefined
     ) {
       throw new Error('Profile persistence requires an authenticated user, profile, and loaded library data.');
     }
@@ -568,8 +586,13 @@
     if (!userId) return;
     return Database.getMyProfileState(userId).subscribe((state) => (profileState = state));
   });
+  let zonesState = $state<ListenerState>(undefined);
+  $effect(() => {
+    if (!userId) return;
+    return Database.getReadingZonesState(userId).subscribe((state) => (zonesState = state));
+  });
   const syncInputsConfirmed = $derived(
-    profileInputsConfirmed([booksState, sessionsState, authorsState, profileState]),
+    profileInputsConfirmed([booksState, sessionsState, authorsState, zonesState, profileState]),
   );
 
   // Keep the published doc in step with live stats: whenever this page's
@@ -587,7 +610,7 @@
   let settledPayload: string | null = null;
   $effect(() => {
     if (!userId || !syncInputsConfirmed) return;
-    if (!myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined) return;
+    if (!myProfile || allBooks === undefined || allSessions === undefined || authorList === undefined || readingZones === undefined) return;
     const payload = statisticsOf(analyticsBooks);
     const step = profileSyncStep(myProfile, payload, settledPayload);
     settledPayload = step.settled;
@@ -1298,7 +1321,7 @@
                 autocomplete="off"
                 bind:value={profileSlug} />
             </div>
-            <button class="primary-button" type="submit" disabled={savingProfile || !profileSlug || allBooks === undefined || allSessions === undefined || authorList === undefined || (myProfile !== null && profileDiscovery === undefined)}>
+            <button class="primary-button" type="submit" disabled={savingProfile || !profileSlug || allBooks === undefined || allSessions === undefined || authorList === undefined || readingZones === undefined || (myProfile !== null && profileDiscovery === undefined)}>
               {myProfile ? (profileSaved ? 'Saved!' : 'Save') : 'Create Profile'}
             </button>
           </form>
@@ -1440,18 +1463,18 @@
       <StatCard label="Total Time Read" value={`${stats.totalTimeReadHours} hrs`}
         subtext={`${stats.totalPagesRead.toLocaleString()} pages${stats.firstBookAddedAt ? ` since ${formatMonthYear(stats.firstBookAddedAt)}` : ' read'}`} />
       <StatCard label="Books Per Year" value={stats.booksPerYear}
-        subtext={stats.firstFinishedAt ? formatDateRange(stats.firstFinishedAt, new Date()) : 'Average rate'} />
+        subtext={stats.firstFinishedAt ? formatDateRange(stats.firstFinishedAt, inReadingZone(new Date(), zones)) : 'Average rate'} />
       <StatCard label="Avg. Time Per Book" value={formatTime(stats.avgTimePerBook)} subtext={`Across ${stats.finishedBooks} finished books`} />
       <StatCard label="Total Books" value={stats.totalBooks}
         subtext={stats.firstBookAddedAt ? `First added ${formatMonthYear(stats.firstBookAddedAt)}` : 'In your library'} />
     </StatGrid>
 
-    <ReadingHeatmap days={sessionDays} />
+    <ReadingHeatmap days={sessionDays} clock={() => inReadingZone(new Date(), zones)} />
     <SuperlativesRow {momentum} {superlatives} />
-    <SpeedSection sessions={librarySessions} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
-    <ClockSection sessions={librarySessions} />
+    <SpeedSection sessions={readingSessions} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
+    <ClockSection sessions={readingSessions} />
     <CadenceSection {months} />
-    <ProgressSection sessions={librarySessions} books={analyticsBooks} {timelines} />
+    <ProgressSection sessions={librarySessions} books={libraryBooks} timelines={elapsedTimelines} calendar={timelines} />
     <AuthorLeaderboardSection books={analyticsBooks} authors={selectableAuthors(authorList ?? [])} />
 
     {#if booksByYear.length > 0}

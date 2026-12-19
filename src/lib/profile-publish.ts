@@ -5,14 +5,16 @@ import { createProfilePublisher, wholeSnapshots, type ProfileInputs } from './ut
 import {
   clearProfileStale,
   markProfileStaleDaily,
+  markProfileStaleForZones,
   onProfileChangeLanded,
   onProfilePublishingReleased,
   profilePublishingHeld,
   profileStaleMark,
 } from './utils/profileStale.ts';
-import { profileInputsConfirmed, readingDayEnd } from './utils/stats.ts';
+import { readingDayEndIn, type ReadingZone } from './utils/readingZones.ts';
+import { profileInputsConfirmed } from './utils/stats.ts';
 
-// The publisher (utils/profilePublisher.ts) bound to the app: the same four
+// The publisher (utils/profilePublisher.ts) bound to the app: the same
 // listeners /me publishes from, held open only for the length of a pass.
 
 // A mark left by an earlier visit is published once the launch is over.
@@ -27,16 +29,19 @@ export function startProfilePublishing(uid: string): () => void {
       Database.getAllBooks(uid),
       Database.getAllReadingSessions(uid),
       Database.getAuthors(),
+      Database.getReadingZones(uid),
       Database.getMyProfile(uid),
       Database.getAllBooksState(uid),
       Database.getReadingHistoryState(uid),
       Database.getAuthorsState(),
+      Database.getReadingZonesState(uid),
       Database.getMyProfileState(uid),
     ],
-    ([books, sessions, authors, profile, ...states]): ProfileInputs => ({
+    ([books, sessions, authors, zones, profile, ...states]): ProfileInputs => ({
       books,
       sessions,
       authors,
+      zones,
       profile,
       confirmed: profileInputsConfirmed(states),
     }),
@@ -61,9 +66,14 @@ export function startProfilePublishing(uid: string): () => void {
     clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
   });
 
+  // The reader's zone list, once it has loaded.
+  let zones: ReadingZone[] | undefined;
+  let launched = false;
   const request = () => {
     if (!navigator.onLine || auth.currentUser?.uid !== uid) return;
-    markProfileStaleDaily(uid, readingDayEnd(new Date()).toISOString());
+    // The reader's reading day, not this device's: the mark rolls over
+    // when the statistics it stands for do.
+    if (zones !== undefined) markProfileStaleDaily(uid, readingDayEndIn(new Date(), zones).toISOString());
     publisher.request();
   };
   // A phone keeps the app in memory for days: coming back to it is a
@@ -75,14 +85,28 @@ export function startProfilePublishing(uid: string): () => void {
     if (changed === uid) request();
   });
   const stopReleased = onProfilePublishingReleased(request);
+  // The reader's zone list, watched on every page: a write that changes
+  // the statistics compares this device's zone with it (the zone ledger in
+  // db.ts), and the day's mark is dated by it. A list this device has not
+  // published with moves the days, so it is a mark of its own, served at
+  // once; one that arrives or changes after the launch re-dates the day's.
+  const stopZones = Database.getReadingZones(uid).subscribe((list) => {
+    zones = list;
+    if (list === undefined) return;
+    if (markProfileStaleForZones(uid, JSON.stringify(list)) || launched) request();
+  });
   window.addEventListener('online', request);
   document.addEventListener('visibilitychange', resumed);
-  const launch = setTimeout(request, LAUNCH_DELAY_MS);
+  const launch = setTimeout(() => {
+    launched = true;
+    request();
+  }, LAUNCH_DELAY_MS);
 
   return () => {
     clearTimeout(launch);
     document.removeEventListener('visibilitychange', resumed);
     window.removeEventListener('online', request);
+    stopZones();
     stopReleased();
     stopLanded();
     publisher.stop();

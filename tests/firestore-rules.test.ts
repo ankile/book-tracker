@@ -1514,6 +1514,105 @@ test('book sharing settings are owner-only, typed, and independent of profiles',
   await assertFails(setDoc(settingRef, { enabled: true, createdAt: Timestamp.now(), updatedAt: Timestamp.now() }));
 });
 
+// The reader's time zones (src/lib/utils/readingZones.ts): the owner's app
+// appends, and nothing a client sends can change which day an old session
+// fell on.
+test('reading zones are owner-only and append-only', async () => {
+  const uid = 'zones-owner';
+  await seedAccount(uid);
+  const db = verified(uid);
+  const zonesRef = doc(db, 'users', uid, 'settings', 'readingZones');
+  const DAY = 24 * 60 * 60 * 1000;
+  const started = Date.now();
+  const california = { since: Timestamp.fromMillis(started - 20 * DAY), timeZone: 'America/Los_Angeles' };
+  const oslo = { since: Timestamp.fromMillis(started - DAY), timeZone: 'Europe/Oslo' };
+  const earlier = { since: Timestamp.fromMillis(started - 10 * DAY), timeZone: 'America/New_York' };
+  const later = { since: Timestamp.fromMillis(started), timeZone: 'Etc/GMT+8' };
+  const stored = async () => (await getDoc(zonesRef)).get('zones') as Array<{ timeZone: string }>;
+
+  // The app's own write (Database.recordReadingZone) creates the document
+  // with its first entry and appends each later one.
+  await assertFails(setDoc(zonesRef, { zones: [] }));
+  await assertFails(setDoc(zonesRef, { zones: [california, oslo] }));
+  await assertFails(setDoc(zonesRef, { zones: [{ ...california, note: 'x' }] }));
+  await assertFails(setDoc(zonesRef, { zones: [{ ...california, timeZone: 'Los Angeles' }] }));
+  await assertFails(setDoc(zonesRef, { zones: [california], updatedAt: Timestamp.now() }));
+  // The first entry begins about now, like every other: a clock years
+  // wrong, or set ahead, starts no list.
+  await assertFails(setDoc(zonesRef, { zones: [{ ...california, since: Timestamp.fromMillis(started - 31 * DAY) }] }));
+  await assertFails(setDoc(zonesRef, { zones: [{ ...california, since: Timestamp.fromMillis(started + 2 * DAY) }] }));
+  await assertSucceeds(setDoc(zonesRef, { zones: arrayUnion(california) }, { merge: true }));
+  await assertSucceeds(getDoc(zonesRef));
+  await assertSucceeds(setDoc(zonesRef, { zones: arrayUnion(oslo) }, { merge: true }));
+  // An entry already there changes nothing and is not an error.
+  await assertSucceeds(setDoc(zonesRef, { zones: arrayUnion(oslo) }, { merge: true }));
+  // A device that was offline appends an entry that began earlier.
+  await assertSucceeds(setDoc(zonesRef, { zones: arrayUnion(earlier) }, { merge: true }));
+  assert.deepEqual((await stored()).map((zone) => zone.timeZone), ['America/Los_Angeles', 'Europe/Oslo', 'America/New_York']);
+
+  // Nothing but an append of one valid entry.
+  const now = [california, oslo, earlier];
+  await assertFails(setDoc(zonesRef, { zones: [oslo, california, earlier, later] }));
+  await assertFails(setDoc(zonesRef, { zones: [california, oslo] }));
+  await assertFails(setDoc(zonesRef, { zones: [california, { ...oslo, timeZone: 'Asia/Tokyo' }, earlier, later] }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, later, { ...later, timeZone: 'Asia/Tokyo' }] }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, { ...later, note: 'x' }] }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, { since: later.since }] }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, { since: started, timeZone: 'Asia/Tokyo' }] }));
+  // Nor an entry that begins long ago, which would move the days of every
+  // session since, or one that begins later than a day from now.
+  await assertFails(setDoc(zonesRef, { zones: arrayUnion({ ...later, since: Timestamp.fromMillis(started - 31 * DAY) }) }, { merge: true }));
+  await assertFails(setDoc(zonesRef, { zones: arrayUnion({ ...later, since: Timestamp.fromMillis(0) }) }, { merge: true }));
+  await assertFails(setDoc(zonesRef, { zones: arrayUnion({ ...later, since: Timestamp.fromMillis(started + 2 * DAY) }) }, { merge: true }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, { since: later.since, timeZone: 7 }] }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, { since: later.since, timeZone: '' }] }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, { since: later.since, timeZone: 'Europe/Oslo; x' }] }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, { since: later.since, timeZone: 'x'.repeat(65) }] }));
+  await assertFails(setDoc(zonesRef, { zones: [...now, later], updatedAt: Timestamp.now() }));
+  await assertFails(setDoc(zonesRef, { zones: 'Europe/Oslo' }));
+  await assertFails(deleteDoc(zonesRef));
+  assert.deepEqual((await stored()).map((zone) => zone.timeZone), ['America/Los_Angeles', 'Europe/Oslo', 'America/New_York']);
+  await assertSucceeds(setDoc(zonesRef, { zones: [...now, later] }));
+  // Within a month back (a device that was offline) and a day ahead (a
+  // clock a little fast) is about now.
+  await assertSucceeds(setDoc(zonesRef, { zones: arrayUnion({ ...later, since: Timestamp.fromMillis(started + DAY / 2) }) }, { merge: true }));
+  await assertSucceeds(setDoc(zonesRef, { zones: arrayUnion({ ...later, since: Timestamp.fromMillis(started - 29 * DAY) }) }, { merge: true }));
+  assert.equal((await stored()).length, 6);
+
+  // The list is bounded: two thousand moves is a lifetime of travel.
+  const many = (count: number) => Array.from({ length: count }, (_, index) => (
+    { since: Timestamp.fromMillis(index * 1_000), timeZone: index % 2 === 0 ? 'Europe/Oslo' : 'America/Los_Angeles' }
+  ));
+  const fullRef = doc(db, 'users', uid, 'settings', 'readingZones');
+  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
+    await setDoc(doc(context.firestore(), 'users', uid, 'settings', 'readingZones'), { zones: many(1_999) });
+  });
+  await assertSucceeds(setDoc(fullRef, { zones: arrayUnion(later) }, { merge: true }));
+  await assertFails(setDoc(fullRef, { zones: arrayUnion(california) }, { merge: true }));
+  assert.equal((await stored()).length, 2_000);
+
+  // A list whose last entry is old, as the operator seeds one: a repeat
+  // of that entry changes nothing and passes; a new old entry does not.
+  const seeded = { since: Timestamp.fromMillis(0), timeZone: 'Europe/Oslo' };
+  await environment.withSecurityRulesDisabled(async (context: RulesTestContext) => {
+    await setDoc(doc(context.firestore(), 'users', uid, 'settings', 'readingZones'), { zones: [seeded] });
+  });
+  await assertSucceeds(setDoc(fullRef, { zones: arrayUnion(seeded) }, { merge: true }));
+  await assertFails(setDoc(fullRef, { zones: arrayUnion({ ...seeded, timeZone: 'Asia/Tokyo' }) }, { merge: true }));
+  await assertSucceeds(setDoc(fullRef, { zones: arrayUnion(later) }, { merge: true }));
+  assert.deepEqual((await stored()).map((zone) => zone.timeZone), ['Europe/Oslo', 'Etc/GMT+8']);
+
+  const stranger = environment.authenticatedContext('zones-stranger').firestore();
+  await assertFails(getDoc(doc(stranger, 'users', uid, 'settings', 'readingZones')));
+  await assertFails(setDoc(doc(stranger, 'users', uid, 'settings', 'readingZones'), { zones: arrayUnion(later) }, { merge: true }));
+  const anonymous = environment.unauthenticatedContext().firestore();
+  await assertFails(getDoc(doc(anonymous, 'users', uid, 'settings', 'readingZones')));
+  // The settings rule names its two documents: no other, and no listing.
+  await assertFails(getDoc(doc(db, 'users', uid, 'settings', 'other')));
+  await assertFails(setDoc(doc(db, 'users', uid, 'settings', 'other'), { zones: [california] }));
+  await assertFails(getDocs(collection(db, 'users', uid, 'settings')));
+});
+
 test('book creation requires complete, consistent, JS-safe page state', async () => {
   const uid = 'book-create-page-state';
   const db = environment.authenticatedContext(uid).firestore();
