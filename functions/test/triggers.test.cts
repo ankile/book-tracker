@@ -1176,6 +1176,7 @@ test("FUNCTION_TARGET loads only the invoked export group", () => {
     ["timetracking-accept", ["timetracking"]],
     ["timetracking.syncqueue", ["timetracking"]],
     ["syncbooksharingprojection", ["syncbooksharingprojection"]],
+    ["unexpected-future-target", Object.keys(functions).sort()],
   ] as const) {
     const result = spawnSync(
       process.execPath,

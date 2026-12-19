@@ -26,14 +26,14 @@ enum JavaScriptDialog {
         return alert
     }
 
+    private static let maxTransitionRetries = 100
+    private static let transitionRetryDelay: TimeInterval = 0.05
+
     /// Shows the dialog over whatever `base` is presenting. Before the page's
     /// view is in a window (it stays in one while the app is in the
     /// background) nothing can be shown: the dialog is answered false at
     /// once, as WebKit would answer it without a dialog, rather than left
     /// waiting. For `alert()` that drops the message.
-    private static let maxTransitionRetries = 100
-    private static let transitionRetryDelay: TimeInterval = 0.05
-
     @MainActor
     static func present(
         message: String,
@@ -41,7 +41,13 @@ enum JavaScriptDialog {
         over base: UIViewController,
         answer: @escaping (Bool) -> Void
     ) {
-        present(message: message, cancellable: cancellable, over: base, retriesRemaining: maxTransitionRetries, answer: answer)
+        var answered = false
+        let answerOnce: (Bool) -> Void = { value in
+            guard !answered else { return }
+            answered = true
+            answer(value)
+        }
+        present(message: message, cancellable: cancellable, over: base, retriesRemaining: maxTransitionRetries, answer: answerOnce)
     }
 
     @MainActor
@@ -69,7 +75,10 @@ enum JavaScriptDialog {
                 answer(false)
                 return
             }
+            var retried = false
             let retry = {
+                guard !retried else { return }
+                retried = true
                 present(
                     message: message,
                     cancellable: cancellable,

@@ -238,12 +238,15 @@ const zoneLedger = readingZoneLedger((uid, { since, timeZone }) => {
 const CATALOG_AUTHORS_KEY = 'catalog';
 const HISTORY_LISTENER_GRACE_MS = 30_000;
 const MAX_BOOK_UPDATE_STORES = 10;
+const storedDecoder = <T>(decode: (id: string, data: DocumentData, path: string) => T) =>
+  snapshotDecoder((docSnap: QueryDocumentSnapshot<DocumentData>) =>
+    decodeStored(() => decode(docSnap.id, docSnap.data(), docSnap.ref.path)),
+  );
+
 const catalogAuthorsStore: Readable<Author[] | undefined> = cachedReadable<Author[] | undefined>(
   undefined,
   (set) => {
-    const decode = snapshotDecoder((authorDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
-      () => decodeCatalogAuthor(authorDoc.id, authorDoc.data(), authorDoc.ref.path),
-    ));
+    const decode = storedDecoder(decodeCatalogAuthor);
     // Metadata changes are delivered so /me can tell when the catalog is
     // server-confirmed; such a snapshot updates only the state.
     const stop = diagnosticSnapshot('authors', query(collection(db, 'catalogAuthors')), (snapshot) => {
@@ -264,11 +267,6 @@ const catalogAuthorMapStore: Readable<ReadonlyMap<string, Author> | null> = deri
 );
 
 type StoreStart<T> = (set: (value: T) => void) => Unsubscriber;
-
-const bookUpdateDecoder = () =>
-  snapshotDecoder((updateDoc: QueryDocumentSnapshot<DocumentData>) =>
-    decodeStored(() => decodeBookUpdate(updateDoc.id, updateDoc.data(), updateDoc.ref.path)),
-  );
 
 function cachedStore<T>(
   cache: Map<string, Readable<T>>,
@@ -577,9 +575,7 @@ class Database {
   static getAllBooks(userId: string): Readable<Book[] | undefined> {
     return cachedStore(allBooksStores, userId, undefined, (set) => {
       const q = query(collection(db, 'users', userId, 'books'));
-      const decode = snapshotDecoder((bookDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
-        () => decodeBook(bookDoc.id, bookDoc.data(), bookDoc.ref.path),
-      ));
+      const decode = storedDecoder(decodeBook);
 
       const stop = diagnosticSnapshot('books', q, (snapshot) => {
         const books = allBooksStates.recordDecode(userId, snapshot.metadata, () => decode(snapshot));
@@ -1104,7 +1100,7 @@ class Database {
   static getBookUpdates(userId: string, bookId: string): Readable<BookUpdate[]> {
     const key = `${userId}:${bookId}`;
     const store = cachedStore(bookUpdatesStores, key, [], (set) => {
-      const decode = bookUpdateDecoder();
+      const decode = storedDecoder(decodeBookUpdate);
       return diagnosticSnapshot('book-updates', query(collection(db, 'users', userId, 'books', bookId, 'updates')), (snapshot) => {
         const decoded = decode(snapshot);
         if (decoded === null) return;
@@ -1138,7 +1134,7 @@ class Database {
         where('type', 'in', ['reading', 'update'])
       );
 
-      const decode = bookUpdateDecoder();
+      const decode = storedDecoder(decodeBookUpdate);
 
       // Metadata changes are delivered too: a pending session's server
       // acknowledgement changes no document, but the state reports it. Such
@@ -1177,7 +1173,7 @@ class Database {
     }
     return cachedStore(recentReadingStores, key, undefined, (set) => {
       const q = recentReadingQuery(collectionGroup(db, 'updates'), doc(db, 'users', userId), since);
-      const decode = bookUpdateDecoder();
+      const decode = storedDecoder(decodeBookUpdate);
       const stop = diagnosticSnapshot('recent-history', q, (snapshot) => {
         const sessions = recentReadingStates.recordDecode(key, snapshot.metadata, () => decode(snapshot));
         if (sessions !== null) set(sessions);
@@ -1200,9 +1196,7 @@ class Database {
 
   static getReadingPlan(userId: string): Readable<PlanSnapshot<PlanEntry[]> | undefined> {
     return cachedStore(readingPlanStores, userId, undefined, (set) => {
-      const decode = snapshotDecoder((entryDoc: QueryDocumentSnapshot<DocumentData>) => decodeStored(
-        () => decodePlanEntry(entryDoc.id, entryDoc.data(), entryDoc.ref.path),
-      ));
+      const decode = storedDecoder(decodePlanEntry);
       let last: PlanSnapshot<PlanEntry[]> | undefined;
       return diagnosticSnapshot('plan', query(collection(db, 'users', userId, 'readingPlanEntries')), (snapshot) => {
         const decoded = decode(snapshot);

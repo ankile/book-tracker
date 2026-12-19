@@ -242,6 +242,7 @@ extension WebViewController: WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         pageListening = false
+        hasLoadedPage = false
         appleSignIn.cancel()
         if UIApplication.shared.applicationState == .background {
             needsReloadAfterTermination = true
@@ -260,9 +261,10 @@ extension WebViewController: WKNavigationDelegate {
             retryView.isHidden = false
             return
         }
-        if webView.url != nil {
-            webView.reload()
-        } else {
+        // WebKit clears `webView.url` after the termination callback returns,
+        // so use `reload()` directly to restore the current back-forward item,
+        // falling back to a fresh load only when WebKit has nothing to reload.
+        if webView.reload() == nil {
             load(resetTerminationHistory: false)
         }
     }

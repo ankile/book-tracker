@@ -999,7 +999,8 @@ export async function setWordEstimate(
 
 const dayPartFormatters = new Map<string, Intl.DateTimeFormat>();
 function dayPartFormatter(timeZone: string): Intl.DateTimeFormat {
-  let formatter = dayPartFormatters.get(timeZone);
+  const key = timeZone.toLowerCase();
+  let formatter = dayPartFormatters.get(key);
   if (formatter === undefined) {
     formatter = new Intl.DateTimeFormat("en-US", {
       timeZone,
@@ -1009,7 +1010,7 @@ function dayPartFormatter(timeZone: string): Intl.DateTimeFormat {
       hour: "2-digit",
       hourCycle: "h23",
     });
-    dayPartFormatters.set(timeZone, formatter);
+    dayPartFormatters.set(key, formatter);
   }
   return formatter;
 }

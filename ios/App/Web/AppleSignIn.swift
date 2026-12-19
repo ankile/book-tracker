@@ -32,22 +32,29 @@ final class AppleSignIn: NSObject, WKScriptMessageHandlerWithReply,
         flow.performRequests()
     }
 
-    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor { anchor! }
+    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        guard controller === self.controller, let anchor else { return UIWindow() }
+        return anchor
+    }
 
     func authorizationController(controller: ASAuthorizationController, didCompleteWithAuthorization authorization: ASAuthorization) {
+        guard controller === self.controller else { return }
         guard let account = authorization.credential as? ASAuthorizationAppleIDCredential,
               let token = account.identityToken else { return finish(nil, "Apple returned no credential") }
         finish(String(decoding: token, as: UTF8.self), nil)
     }
 
     func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: Error) {
+        guard controller === self.controller else { return }
         if (error as? ASAuthorizationError)?.code == .canceled { finish("", nil) }
         else { finish(nil, "Apple sign-in failed") }
     }
 
     func cancel() {
-        guard reply != nil else { return }
+        guard reply != nil || controller != nil else { return }
+        let active = controller
         finish(nil, "Apple sign-in cancelled")
+        active?.cancel()
     }
 
     private func finish(_ value: String?, _ error: String?) {

@@ -63,6 +63,11 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
       const { deviceId } = await helloOnce(shell);
       const { secret } = (await registerLiveActivityDevice({ deviceId })).data;
       if (!stopped) await post(shell, { type: 'register', uid, secret });
+    } catch (error) {
+      // Allow the next timer snapshot to retry registration if it failed while
+      // an earlier timer publish was suppressed or already marked published.
+      lastPublishedPayload = undefined;
+      throw error;
     } finally {
       registering = false;
     }
@@ -112,7 +117,13 @@ export function startBridge(shell: ShellHandler, uid: string): () => void {
     if (key === lastPublishedPayload) return;
     lastPublishedPayload = key;
     void post(shell, { type: 'timer', uid, timer: payload })
-      .then((reply) => ensureRegistered(decodeTimerReply(reply).registeredUid))
+      .then((reply) => {
+        const { registeredUid } = decodeTimerReply(reply);
+        if (registeredUid !== uid && lastPublishedPayload === key) {
+          lastPublishedPayload = undefined;
+        }
+        return ensureRegistered(registeredUid);
+      })
       .catch((error: unknown) => {
         if (lastPublishedPayload === key) lastPublishedPayload = undefined;
         failed(error);

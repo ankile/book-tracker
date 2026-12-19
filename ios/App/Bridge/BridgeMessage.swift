@@ -14,10 +14,15 @@ struct BridgeDecodingError: Error, CustomStringConvertible {
 }
 
 extension BridgeMessage {
+    private static let minInt64Number = NSNumber(value: Int64.min)
+    private static let maxInt64Number = NSNumber(value: Int64.max)
+
     private static func exactInt64(_ value: Any?) -> Int64? {
         guard let number = value as? NSNumber,
               CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         if !CFNumberIsFloatType(number) {
+            guard number.compare(minInt64Number) != .orderedAscending,
+                  number.compare(maxInt64Number) != .orderedDescending else { return nil }
             return number.int64Value
         }
         let d = number.doubleValue

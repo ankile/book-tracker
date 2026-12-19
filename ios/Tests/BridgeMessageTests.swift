@@ -63,6 +63,11 @@ final class BridgeMessageTests: XCTestCase {
             "v": 1, "type": "timer", "uid": "u1",
             "timer": "not-an-object",
         ]), "non-object timer")
+        XCTAssertThrowsError(try BridgeMessage.decode([
+            "v": 1, "type": "timer", "uid": "u1",
+            "timer": ["timerId": "t1", "bookId": "b1", "title": "Dune",
+                      "currentPage": 1, "pageCount": 2, "startedAtMs": NSNumber(value: UInt64.max)] as [String: Any],
+        ]), "uint64 overflow")
     }
 
     func testOnlyTheAppOriginMayUseTheBridge() {

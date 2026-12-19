@@ -10,11 +10,33 @@ initializeApp();
 
 // During deploy discovery and tests FUNCTION_TARGET is unset, so every export
 // group loads. In Cloud Functions runtime only the invoked target's module is
-// required, cutting cold-start parse and initialization work.
+// required, cutting cold-start parse and initialization work. If an unfamiliar
+// FUNCTION_TARGET format ever appears, fall back to exporting everything.
+const EXPORT_GROUPS = [
+  "deletebookupdates",
+  "createUserDocument",
+  "deleteUserDocument",
+  "syncbooksharingprojection",
+  "syncsharingsettingprojection",
+  "syncsharingaccountprojection",
+  "admin",
+  "auth",
+  "booksapi",
+  "catalog",
+  "telemetry",
+  "toggl",
+  "timetracking",
+  "liveactivity",
+  "publicweb",
+] as const;
 const target = env.FUNCTION_TARGET;
-function shouldExport(name: string): boolean {
+function matchesTarget(name: string): boolean {
   if (!target) return true;
   return target === name || target.startsWith(`${name}-`) || target.startsWith(`${name}.`);
+}
+const targetKnown = !target || EXPORT_GROUPS.some(matchesTarget);
+function shouldExport(name: string): boolean {
+  return !targetKnown || matchesTarget(name);
 }
 
 // No trigger touches book content: the client maintains finished in the
