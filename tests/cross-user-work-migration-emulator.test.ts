@@ -105,7 +105,7 @@ test('db-audit passes clean catalog state and reports catalog, projection, updat
     }),
     db.doc(`works/${workId}`).set(validWork('Left Hand of Darkness', 'left hand of darkness', [leGuinAuthorId], now)),
     db.doc(`workTitleIndex/${deterministicTitleIndexId(workId, 'left hand of darkness')}`).set({
-      workId, titleKey: 'left hand of darkness', status: 'active', updatedAt: now,
+      workId, title: 'Left Hand of Darkness', titleKey: 'left hand of darkness', status: 'active',
     }),
     db.doc(`editions/${editionId}`).set({
       workId, isbn13: isbn, title: 'Left Hand of Darkness', publisher: '', publishedDate: '',
@@ -113,11 +113,11 @@ test('db-audit passes clean catalog state and reports catalog, projection, updat
       externalIds: {}, createdBy: sharingUid, status: 'active', mergedFrom: [],
       createdAt: now, updatedAt: now,
     }),
-    db.doc(`isbnIndex/${isbn}`).set({ workId, editionId, updatedAt: now }),
+    db.doc(`isbnIndex/${isbn}`).set({ workId, editionId }),
     db.doc(`sharedWorkOwners/${projectionId}`).set({ workId, uid: sharingUid, updatedAt: now }),
     db.doc(`works/${conflictWorkId}`).set(validWork('Different Book', conflictTitleKey, [leGuinAuthorId], now)),
     db.doc(`workTitleIndex/${deterministicTitleIndexId(conflictWorkId, conflictTitleKey)}`).set({
-      workId: conflictWorkId, titleKey: conflictTitleKey, status: 'active', updatedAt: now,
+      workId: conflictWorkId, title: 'Different Book', titleKey: conflictTitleKey, status: 'active',
     }),
     db.doc(`editions/${conflictEditionId}`).set({
       workId: conflictWorkId, isbn13: null, title: 'Different Book', publisher: '', publishedDate: '',
