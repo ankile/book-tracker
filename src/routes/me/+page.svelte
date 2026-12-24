@@ -226,7 +226,7 @@
   let bookSharingSeeded = false;
   $effect(() => {
     const uid = userId;
-    if (!uid || !settingsMounted) {
+    if (!uid) {
       bookSharing = undefined;
       return;
     }

@@ -3,13 +3,8 @@ import Security
 
 protocol SecretStore {
     func read(_ account: String) -> String?
-    func readAll() -> [String: String]?
     func write(_ account: String, _ value: String)
     func delete(_ account: String)
-}
-
-extension SecretStore {
-    func readAll() -> [String: String]? { nil }
 }
 
 /// Generic-password items, readable after first unlock so a background launch
@@ -34,55 +29,6 @@ struct Keychain: SecretStore {
         if status == errSecItemNotFound { return nil }
         precondition(status == errSecSuccess, "Keychain read \(account) failed: \(status)")
         return String(data: result as! Data, encoding: .utf8)!
-    }
-
-    /// Loads every item under this service in a single Keychain XPC round trip.
-    func readAll() -> [String: String]? {
-        let q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecReturnAttributes as String: true,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitAll,
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &result)
-        if status == errSecItemNotFound { return [:] }
-        precondition(status == errSecSuccess, "Keychain readAll failed: \(status)")
-        return Self.decodeAll(result)
-    }
-
-    /// Probes readability AND loads every item under this service in one XPC
-    /// round trip: returns `nil` while the phone has not yet been unlocked
-    /// since restart (`errSecInteractionNotAllowed`), or the loaded items once
-    /// the Keychain is open.
-    func loadAllIfOpen() -> [String: String]? {
-        let q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecReturnAttributes as String: true,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitAll,
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &result)
-        if status == errSecInteractionNotAllowed { return nil }
-        if status == errSecItemNotFound { return [:] }
-        precondition(status == errSecSuccess, "Keychain probe/load failed: \(status)")
-        return Self.decodeAll(result)
-    }
-
-    private static func decodeAll(_ result: CFTypeRef?) -> [String: String] {
-        guard let rows = result as? [[String: Any]] else { return [:] }
-        var items: [String: String] = [:]
-        items.reserveCapacity(rows.count)
-        for row in rows {
-            guard let account = row[kSecAttrAccount as String] as? String,
-                  let data = row[kSecValueData as String] as? Data,
-                  let value = String(data: data, encoding: .utf8) else { continue }
-            items[account] = value
-        }
-        return items
     }
 
     /// Whether items can be read: false from a restart of the phone until its
@@ -139,44 +85,16 @@ final class DeviceIdentity {
     private static let decoder = JSONDecoder()
 
     private let store: SecretStore
-    private var preloadedAll = false
     private var cachedDeviceId: String?
     private var cachedRegistration: Registration??
     private var cachedRetired: [Registration]?
 
-    init(store: SecretStore, preloaded: [String: String]? = nil) {
+    init(store: SecretStore) {
         self.store = store
-        if let preloaded {
-            hydrate(from: preloaded)
-        }
-    }
-
-    private func hydrate(from items: [String: String]) {
-        preloadedAll = true
-        if let id = items["deviceId"] {
-            cachedDeviceId = id
-        }
-        if let uid = items["registeredUid"] {
-            cachedRegistration = .some(Registration(uid: uid, secret: items["secret"]!))
-        } else {
-            cachedRegistration = .some(nil)
-        }
-        cachedRetired = items["retired"].map {
-            try! Self.decoder.decode([Registration].self, from: Data($0.utf8))
-        } ?? []
-    }
-
-    private func preloadIfNeeded() {
-        guard !preloadedAll else { return }
-        preloadedAll = true
-        if let items = store.readAll() {
-            hydrate(from: items)
-        }
     }
 
     /// A UUID generated once and kept in the Keychain.
     var deviceId: String {
-        preloadIfNeeded()
         if let cachedDeviceId { return cachedDeviceId }
         if let id = store.read("deviceId") {
             cachedDeviceId = id
@@ -189,7 +107,6 @@ final class DeviceIdentity {
     }
 
     var registration: Registration? {
-        preloadIfNeeded()
         if let cachedRegistration { return cachedRegistration }
         let loaded: Registration?
         if let uid = store.read("registeredUid") {
@@ -218,7 +135,6 @@ final class DeviceIdentity {
     /// survives the app being terminated before it is delivered.
     private(set) var retired: [Registration] {
         get {
-            preloadIfNeeded()
             if let cachedRetired { return cachedRetired }
             let loaded = store.read("retired").map {
                 try! Self.decoder.decode([Registration].self, from: Data($0.utf8))

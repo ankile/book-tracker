@@ -1,4 +1,6 @@
 const {join}: typeof import("node:path") = require("node:path");
+const http: typeof import("node:http") = require("node:http");
+const https: typeof import("node:https") = require("node:https");
 
 const UNIT_TEST_PROJECT = "demo-book-tracker-test";
 const DEAD_EMULATOR_HOST = "127.0.0.1:1";
@@ -24,6 +26,45 @@ process.env.GOOGLE_APPLICATION_CREDENTIALS = MISSING_CREDENTIALS_PATH;
 // fetch with t.mock.method(global, "fetch", ...) replaces this guard for
 // its own duration only.
 const unmockedFetches: string[] = [];
+(globalThis as {__functionsNetworkDisabled?: boolean}).__functionsNetworkDisabled = true;
+
+function isLoopbackHost(host: string): boolean {
+  return host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "localhost";
+}
+
+function requestHost(input: unknown): string | null {
+  if (typeof input === "string") {
+    try { return new URL(input).hostname; } catch { return null; }
+  }
+  if (input instanceof URL) return input.hostname;
+  if (typeof input === "object" && input !== null) {
+    const opts = input as {hostname?: string; host?: string};
+    const raw = opts.hostname ?? opts.host ?? null;
+    return raw === null ? null : raw.replace(/:\d+$/, "");
+  }
+  return null;
+}
+
+// Also guard raw node:http and node:https against non-loopback hosts so
+// keep-alive transports cannot accidentally reach external endpoints in tests.
+function guardRawHttp(mod: typeof http | typeof https, name: string): void {
+  const originalRequest = mod.request;
+  Object.defineProperty(mod, "request", {
+    configurable: true,
+    writable: true,
+    value: function guardedRequest(this: unknown, ...args: unknown[]) {
+      const host = requestHost(args[0]);
+      if (host !== null && !isLoopbackHost(host)) {
+        const target = `${name}://${host}`;
+        unmockedFetches.push(target);
+        throw new Error(`Network access is disabled in Functions unit tests (${name}.request ${target}).`);
+      }
+      return Reflect.apply(originalRequest, this, args);
+    },
+  });
+}
+guardRawHttp(http, "http");
+guardRawHttp(https, "https");
 function fetchTarget(input: unknown): string {
   if (input instanceof Request) return input.url;
   return String(input);

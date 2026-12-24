@@ -42,7 +42,10 @@ const UNREACHABLE = [
   'functions/resource-exhausted',
 ];
 export function unreachable(error: unknown): boolean {
-  return error instanceof FirebaseError && UNREACHABLE.includes(error.code);
+  if (error instanceof FirebaseError) return UNREACHABLE.includes(error.code);
+  // Dynamic import('./functions.ts') rejects with a TypeError when the chunk
+  // cannot be fetched (offline or transient network failure).
+  return error instanceof TypeError;
 }
 
 type ContextFetch = {

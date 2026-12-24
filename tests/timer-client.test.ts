@@ -822,7 +822,8 @@ test('only admin code imports the admin callables and their decoders', () => {
 
 test('the finished list opens no timer-controls listener and renders in pages', () => {
   const source = readFileSync('src/lib/components/BookList.svelte', 'utf8');
-  assert.match(source, /if \(finished \|\| connection\.provider !== "threeggle"\) return; \/\/ timer controls only gate Threeggle starts\n\s*return watchTimerControls\(/);
+  assert.match(source, /let isThreeggle = \$derived\(connection\.provider === "threeggle"\);/);
+  assert.match(source, /if \(finished \|\| !isThreeggle\) return; \/\/ timer controls only gate Threeggle starts\n\s*return watchTimerControls\(/);
   assert.match(source, /\{#each shownBooks as book \(book\.id\)\}/);
   assert.match(source, /let shownBooks = \$derived\(finished \? books\.slice\(0, finishedShown\) : books\);/);
 });

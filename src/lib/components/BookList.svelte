@@ -157,10 +157,11 @@
   });
   let userLoaded = $derived(userDoc !== undefined && userDoc !== null);
   let connection = $derived(userDoc ? effectiveConnection(userDoc) : {provider: "none" as const, revision: "legacy"});
+  let isThreeggle = $derived(connection.provider === "threeggle");
   // null until loaded; only Threeggle starts wait on it (timerStartBlock).
   let timerControls = $state<TimerControls | null>(null);
   $effect(() => {
-    if (finished || connection.provider !== "threeggle") return; // timer controls only gate Threeggle starts
+    if (finished || !isThreeggle) return; // timer controls only gate Threeggle starts
     return watchTimerControls(value => {timerControls=value;},error => alert(error.message));
   });
   let startBlock = $derived(timerStartBlock(connection.provider, timerControls));

@@ -623,114 +623,119 @@ export function scanCatalog(input: CatalogScanInput): CatalogScan {
     return { ...row, anomaly };
   }
 
-  // Pre-index active works by exact titleKey and by title token once so
-  // unmatched-book lookup avoids scanning every work for every unmatched book.
-  // Jaccard titleScore >= 0.5 requires at least one shared title token, so the
-  // token inverted index yields the exact same candidate set.
-  const workTokens = new Map<string, {titles: Set<string>[]; authors: Set<string>[]}>();
-  const activeWorksByTitleKey = new Map<string, Array<[string, ScanWork]>>();
-  const activeWorksByTitleToken = new Map<string, string[]>();
-  for (const [id, work] of workById) {
-    if (work.status !== 'active') continue;
-    const titleTokenSets = work.titleKeys.map(identityTokens);
-    const seenWorkTokens = new Set<string>();
-    for (const titleKey of work.titleKeys) {
-      let list = activeWorksByTitleKey.get(titleKey);
-      if (list === undefined) {
-        list = [];
-        activeWorksByTitleKey.set(titleKey, list);
-      }
-      list.push([id, work]);
-    }
-    for (const set of titleTokenSets) {
-      for (const token of set) {
-        if (seenWorkTokens.has(token)) continue;
-        seenWorkTokens.add(token);
-        let posting = activeWorksByTitleToken.get(token);
-        if (posting === undefined) {
-          posting = [];
-          activeWorksByTitleToken.set(token, posting);
+  // Build active-work lookup indexes lazily only when at least one unmatched
+  // book exists (0 ms overhead on fully matched catalogs). Jaccard
+  // titleScore >= 0.5 requires at least one shared title token, and orderIndex
+  // preserves exact workById iteration tie-breaking.
+  const unmatchedBooks = books.filter((book) => book.anomaly === null && book.workId === null);
+  if (unmatchedBooks.length > 0) {
+    const workTokens = new Map<string, {orderIndex: number; titles: Set<string>[]; authors: Set<string>[]}>();
+    const activeWorksByTitleKey = new Map<string, Array<[string, ScanWork]>>();
+    const activeWorksByTitleToken = new Map<string, string[]>();
+    let orderIndex = 0;
+    for (const [id, work] of workById) {
+      if (work.status !== 'active') continue;
+      const uniqueTitleKeys = new Set(work.titleKeys);
+      const titleTokenSets = work.titleKeys.map(identityTokens);
+      const seenWorkTokens = new Set<string>();
+      for (const titleKey of uniqueTitleKeys) {
+        let list = activeWorksByTitleKey.get(titleKey);
+        if (list === undefined) {
+          list = [];
+          activeWorksByTitleKey.set(titleKey, list);
         }
-        posting.push(id);
+        list.push([id, work]);
       }
-    }
-    workTokens.set(id, {
-      titles: titleTokenSets,
-      authors: catalogAuthorNames(work.authorIds).map(identityTokens),
-    });
-  }
-  for (const book of books) {
-    if (book.anomaly !== null || book.workId !== null) continue;
-    const mapping = book.isbn13 === null ? undefined : isbnMappings.get(book.isbn13);
-    if (mapping !== undefined && resolvedWorkId(mapping.workId) !== null) {
-      findings.push({
-        code: 'unmatched-isbn-candidate',
-        severity: 'warning',
-        message: 'Unmatched book has an exact catalog ISBN candidate.',
-        workIds: [resolvedWorkId(mapping.workId) ?? mapping.workId],
-        editionIds: [mapping.editionId],
-        books: [{ uid: book.uid, bookId: book.bookId }],
-      });
-      continue;
-    }
-    const key = normalizeCatalogTitle(book.title);
-    const normalizedAuthors = new Set(book.authorNames.map(normalizeCatalogIdentity));
-    const exactKeyMatches = activeWorksByTitleKey.get(key);
-    const candidates = exactKeyMatches === undefined
-      ? []
-      : exactKeyMatches.filter(([, work]) => exactAuthorSet(work, normalizedAuthors));
-    if (candidates.length > 0) {
-      findings.push({
-        code: 'unmatched-title-author-candidate',
-        severity: 'warning',
-        message: 'Unmatched book has an exact normalized title and author candidate.',
-        workIds: candidates.map(([id]) => id),
-        editionIds: [],
-        books: [{ uid: book.uid, bookId: book.bookId }],
-      });
-      continue;
-    }
-    const titleTokens = identityTokens(key);
-    const candidateWorkIds = new Set<string>();
-    for (const token of titleTokens) {
-      const posting = activeWorksByTitleToken.get(token);
-      if (posting !== undefined) {
-        for (const id of posting) candidateWorkIds.add(id);
-      }
-    }
-    if (candidateWorkIds.size === 0) continue;
-    const authorTokens = book.authorNames.map(identityTokens);
-    const likely: Array<{ id: string; score: number }> = [];
-    for (const id of candidateWorkIds) {
-      const tokens = workTokens.get(id)!;
-      let titleScore = 0;
-      for (const titleKey of tokens.titles) {
-        const s = tokenAgreement(titleTokens, titleKey);
-        if (s > titleScore) titleScore = s;
-      }
-      if (titleScore < 0.5) continue;
-      let authorScore = 0;
-      for (const bookAuthor of authorTokens) {
-        for (const workAuthor of tokens.authors) {
-          const s = tokenAgreement(bookAuthor, workAuthor);
-          if (s > authorScore) authorScore = s;
+      for (const set of titleTokenSets) {
+        for (const token of set) {
+          if (seenWorkTokens.has(token)) continue;
+          seenWorkTokens.add(token);
+          let posting = activeWorksByTitleToken.get(token);
+          if (posting === undefined) {
+            posting = [];
+            activeWorksByTitleToken.set(token, posting);
+          }
+          posting.push(id);
         }
       }
-      if (authorScore < 0.5) continue;
-      const score = titleScore * 0.75 + authorScore * 0.25;
-      if (score >= 0.6) likely.push({ id, score });
-    }
-    likely.sort((left, right) => right.score - left.score);
-    const topLikely = likely.slice(0, 5);
-    if (topLikely.length > 0) {
-      findings.push({
-        code: 'likely-title-author-candidate',
-        severity: 'warning',
-        message: 'Unmatched book has a similar normalized title and author candidate; confirm manually.',
-        workIds: topLikely.map(({ id }) => id),
-        editionIds: [],
-        books: [{ uid: book.uid, bookId: book.bookId }],
+      workTokens.set(id, {
+        orderIndex: orderIndex++,
+        titles: titleTokenSets,
+        authors: catalogAuthorNames(work.authorIds).map(identityTokens),
       });
+    }
+    for (const book of unmatchedBooks) {
+      const mapping = book.isbn13 === null ? undefined : isbnMappings.get(book.isbn13);
+      if (mapping !== undefined && resolvedWorkId(mapping.workId) !== null) {
+        findings.push({
+          code: 'unmatched-isbn-candidate',
+          severity: 'warning',
+          message: 'Unmatched book has an exact catalog ISBN candidate.',
+          workIds: [resolvedWorkId(mapping.workId) ?? mapping.workId],
+          editionIds: [mapping.editionId],
+          books: [{ uid: book.uid, bookId: book.bookId }],
+        });
+        continue;
+      }
+      const key = normalizeCatalogTitle(book.title);
+      const normalizedAuthors = new Set(book.authorNames.map(normalizeCatalogIdentity));
+      const exactKeyMatches = activeWorksByTitleKey.get(key);
+      const candidates = exactKeyMatches === undefined
+        ? []
+        : exactKeyMatches.filter(([, work]) => exactAuthorSet(work, normalizedAuthors));
+      if (candidates.length > 0) {
+        findings.push({
+          code: 'unmatched-title-author-candidate',
+          severity: 'warning',
+          message: 'Unmatched book has an exact normalized title and author candidate.',
+          workIds: candidates.map(([id]) => id),
+          editionIds: [],
+          books: [{ uid: book.uid, bookId: book.bookId }],
+        });
+        continue;
+      }
+      const titleTokens = identityTokens(key);
+      const candidateWorkIds = new Set<string>();
+      for (const token of titleTokens) {
+        const posting = activeWorksByTitleToken.get(token);
+        if (posting !== undefined) {
+          for (const id of posting) candidateWorkIds.add(id);
+        }
+      }
+      if (candidateWorkIds.size === 0) continue;
+      const authorTokens = book.authorNames.map(identityTokens);
+      const likely: Array<{ id: string; score: number; orderIndex: number }> = [];
+      for (const id of candidateWorkIds) {
+        const tokens = workTokens.get(id)!;
+        let titleScore = 0;
+        for (const titleKey of tokens.titles) {
+          const s = tokenAgreement(titleTokens, titleKey);
+          if (s > titleScore) titleScore = s;
+        }
+        if (titleScore < 0.5) continue;
+        let authorScore = 0;
+        for (const bookAuthor of authorTokens) {
+          for (const workAuthor of tokens.authors) {
+            const s = tokenAgreement(bookAuthor, workAuthor);
+            if (s > authorScore) authorScore = s;
+          }
+        }
+        if (authorScore < 0.5) continue;
+        const score = titleScore * 0.75 + authorScore * 0.25;
+        if (score >= 0.6) likely.push({ id, score, orderIndex: tokens.orderIndex });
+      }
+      likely.sort((left, right) => (right.score - left.score) || (left.orderIndex - right.orderIndex));
+      const topLikely = likely.slice(0, 5);
+      if (topLikely.length > 0) {
+        findings.push({
+          code: 'likely-title-author-candidate',
+          severity: 'warning',
+          message: 'Unmatched book has a similar normalized title and author candidate; confirm manually.',
+          workIds: topLikely.map(({ id }) => id),
+          editionIds: [],
+          books: [{ uid: book.uid, bookId: book.bookId }],
+        });
+      }
     }
   }
 

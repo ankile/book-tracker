@@ -345,18 +345,4 @@ final class ReporterTests: XCTestCase {
             QueuedReport(uid: "u1", change: replacement),
         ])
     }
-
-    func testDeviceIdentityHydratesFromPreloadedBatchWithZeroFurtherReads() {
-        let batchStore = MemoryStore()
-        let preloaded = [
-            "deviceId": "dev-123",
-            "registeredUid": "u1",
-            "secret": "sec-456",
-        ]
-        let preloadedIdentity = DeviceIdentity(store: batchStore, preloaded: preloaded)
-        XCTAssertEqual(preloadedIdentity.deviceId, "dev-123")
-        XCTAssertEqual(preloadedIdentity.registration, Registration(uid: "u1", secret: "sec-456"))
-        XCTAssertEqual(preloadedIdentity.retired, [])
-        XCTAssertEqual(batchStore.reads, 0, "preloaded batch avoids per-account Keychain reads")
-    }
 }

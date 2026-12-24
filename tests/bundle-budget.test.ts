@@ -238,3 +238,26 @@ test('signed-out / loads neither Firestore nor Functions, and /finished loads no
     assert.ok(!contains(finishedFiles, marker), `/finished statically loads ${marker}`);
   }
 });
+
+test('service worker precache keeps every app route closure and excludes admin/profile-only chunks', () => {
+  const swSource = readFileSync('public/service-worker.js', 'utf8');
+  assert.doesNotMatch(swSource, /__SW_EXCLUDED_BUILD_ASSETS__/, 'SW exclusion sentinel was replaced at build time');
+  // Parse the excluded set emitted into the built service worker.
+  const excludedMatch = /=\[("\/_app\/immutable\/[^\]]*)\],\w+=new Set\(/.exec(swSource);
+  assert.ok(excludedMatch, 'service worker defines an excluded build asset set');
+  const excludedPaths = new Set<string>(JSON.parse(`[${excludedMatch[1]}]`));
+  assert.ok(excludedPaths.size >= 10, `expected admin/profile chunks excluded, got ${excludedPaths.size}`);
+
+  // Every non-admin, non-profile route closure must remain precached.
+  for (const [route, nodeKey] of Object.entries(routeNodes)) {
+    if (route === '/admin' || route.startsWith('/admin/') || route.startsWith('/profiles/')) continue;
+    for (const key of staticClosureKeys([...entryKeys, rootLayout, nodeKey])) {
+      const assetPath = `/${manifest[key].file}`;
+      assert.equal(excludedPaths.has(assetPath), false, `app route ${route} chunk ${assetPath} was excluded from SW precache`);
+    }
+  }
+  // Admin routes must be excluded from precache.
+  const adminNode = routeNodes['/admin'];
+  assert.ok(adminNode, 'admin route node not found');
+  assert.equal(excludedPaths.has(`/${manifest[adminNode].file}`), true, '/admin node must be excluded from SW precache');
+});

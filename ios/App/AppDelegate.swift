@@ -36,7 +36,6 @@ final class AppServices {
     private static let pathMonitor = NWPathMonitor()
     private static let pathQueue = DispatchQueue(label: "com.ankile.booktracker.network", qos: .utility)
     private static let keychain = Keychain(service: "com.ankile.booktracker")
-    private static var preloadedKeychain: [String: String]?
 
     let identity: DeviceIdentity
     let reporter: Reporter
@@ -50,19 +49,15 @@ final class AppServices {
         self.inbox = inbox
     }
 
-    /// Whether the Keychain can be read yet; probes and loads every item under
-    /// this service in one XPC round trip so `start()` does zero further reads.
+    /// Whether the Keychain can be read yet; the device id is the item every
+    /// installed copy that has loaded the page holds.
     static func keychainIsOpen() -> Bool {
-        guard let items = keychain.loadAllIfOpen() else { return false }
-        preloadedKeychain = items
-        return true
+        keychain.isOpen(probing: "deviceId")
     }
 
     static func start() {
         precondition(shared == nil)
-        let preloaded = preloadedKeychain
-        preloadedKeychain = nil
-        let identity = DeviceIdentity(store: keychain, preloaded: preloaded)
+        let identity = DeviceIdentity(store: keychain)
         let reportConfiguration = URLSessionConfiguration.ephemeral
         reportConfiguration.timeoutIntervalForRequest = 10
         reportConfiguration.timeoutIntervalForResource = 15

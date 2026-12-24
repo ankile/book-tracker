@@ -1163,6 +1163,7 @@ test("FUNCTION_TARGET loads only the invoked export group and skips unrelated fi
   const entry = join(__dirname, "..", "lib", "functions", "src", "index.js");
   const setup = join(__dirname, "setup.cts");
   for (const [target, expectedKeys, forbiddenPaths] of [
+    ["", Object.keys(functions).sort(), []],
     ["publicweb", ["publicweb"], ["firebase-functions/lib/v1/", "firebase-functions/lib/v2/providers/firestore"]],
     ["catalog-search", ["catalog"], ["firebase-functions/lib/v2/providers/"]],
     ["timetracking-accept", ["timetracking"], ["firebase-functions/lib/v2/providers/"]],

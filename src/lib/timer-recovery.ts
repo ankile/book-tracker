@@ -85,6 +85,8 @@ export function startTimerRecovery(uid: string): () => void {
             throw error;
         });
         lastSweepAt = Date.now();
+      }
+      if (!stopped && navigator.onLine && auth.currentUser?.uid === uid) {
         await surfaceRefusedStarts(uid);
       }
     } catch {
@@ -107,7 +109,7 @@ export function startTimerRecovery(uid: string): () => void {
     void recover(true);
   };
   const periodic = () => {
-    void recover(false);
+    void recover(true);
   };
   const stopUser = Database.getUser(uid).subscribe((value) => {
     const first = user === undefined && value !== undefined;

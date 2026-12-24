@@ -24,7 +24,7 @@ const EXPORT_GROUPS = [
   "liveactivity",
   "publicweb",
 ] as const;
-const target = env.FUNCTION_TARGET;
+const target = env.FUNCTION_TARGET || undefined;
 function matchesTarget(name: string): boolean {
   if (!target) return true;
   return target === name || target.startsWith(`${name}-`) || target.startsWith(`${name}.`);

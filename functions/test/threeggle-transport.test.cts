@@ -232,10 +232,10 @@ test("inspect maps a throttled or failing Threeggle context or projects call to 
   }
 });
 
-test("keep-alive transport reuses sockets, retries once on a stale reused socket, refuses redirects and bounds bodies", async (t) => {
+test("keep-alive transport reuses sockets, retries once on a stale reused socket, enforces absolute deadlines, refuses redirects and bounds bodies", async (t) => {
   const http: typeof import("node:http") = require("node:http");
   const sockets = new Set<unknown>();
-  let mode: "ok" | "drop-once" | "redirect" | "oversize" = "ok";
+  let mode: "ok" | "drop-once" | "redirect" | "oversize" | "trickle" = "ok";
   let dropped = false;
   const okPayload = JSON.stringify({
     apiVersion: 1,
@@ -265,6 +265,15 @@ test("keep-alive transport reuses sockets, retries once on a stale reused socket
     if (mode === "oversize") {
       res.writeHead(200, {"Content-Type": "application/json"});
       res.end("x".repeat(262145));
+      return;
+    }
+    if (mode === "trickle") {
+      res.writeHead(200, {"Content-Type": "application/json"});
+      res.write("{");
+      const iv = setInterval(() => {
+        if (!res.destroyed) res.write(" ");
+      }, 20);
+      res.on("close", () => clearInterval(iv));
       return;
     }
     res.writeHead(200, {"Content-Type": "application/json", Connection: "keep-alive"});
@@ -298,5 +307,11 @@ test("keep-alive transport reuses sockets, retries once on a stale reused socket
   await assert.rejects(
     sendKeepAlivePost(url, "synthetic", payload, true),
     /size limit/,
+  );
+
+  mode = "trickle";
+  await assert.rejects(
+    sendKeepAlivePost(url, "synthetic", payload, true, 90),
+    /timed out/i,
   );
 });

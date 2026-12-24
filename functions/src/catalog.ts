@@ -1393,15 +1393,15 @@ async function workReaders(resolved: ResolvedWork, cursor: string | null): Promi
     ownersQuery.limit(SHARED_OWNER_LIMIT + 1).get(),
     db.collection("editions").where("workId", "==", resolved.id).limit(EDITION_LIMIT + 1).get(),
   ]);
-  // Overlap workSummary (author reads) with owner consent and book history queries.
-  const summaryPromise = workSummary(resolved);
-  summaryPromise.catch(() => undefined);
   if (editionSnapshot.size > EDITION_LIMIT) {
     throw new functions.https.HttpsError(
       "resource-exhausted",
       "This work is too large to summarize safely.",
     );
   }
+  // Overlap workSummary (author reads) with owner consent and book history queries.
+  const summaryPromise = workSummary(resolved);
+  summaryPromise.catch(() => undefined);
   const ownerPage = ownersSnapshot.docs.slice(0, SHARED_OWNER_LIMIT);
   const nextCursor = ownersSnapshot.size > SHARED_OWNER_LIMIT
     ? ownerPage.at(-1)?.id ?? null

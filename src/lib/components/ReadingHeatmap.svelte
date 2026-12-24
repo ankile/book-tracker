@@ -1,21 +1,9 @@
 <script module lang="ts">
-  let cachedTz: string | undefined;
-  let tooltipDateFormat: Intl.DateTimeFormat | undefined;
-  let monthShortFormat: Intl.DateTimeFormat | undefined;
+  const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
-  function dateFormats(): { tooltip: Intl.DateTimeFormat; monthShort: Intl.DateTimeFormat } {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz !== cachedTz || tooltipDateFormat === undefined || monthShortFormat === undefined) {
-      cachedTz = tz;
-      tooltipDateFormat = new Intl.DateTimeFormat('en-US', {
-        weekday: 'short',
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      });
-      monthShortFormat = new Intl.DateTimeFormat('en-US', { month: 'short' });
-    }
-    return { tooltip: tooltipDateFormat, monthShort: monthShortFormat };
+  function formatReadableDate(date: Date): string {
+    return `${WEEKDAYS[date.getDay()]}, ${MONTHS[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;
   }
 
   const DAY_OFFSETS = new Map<string, number>([
@@ -136,16 +124,17 @@
   }
 
   function formatTooltip(day: HeatmapDay): string {
-    const dateStr = dateFormats().tooltip.format(day.date);
+    const dateStr = formatReadableDate(day.date);
     return day.pagesRead === 0
       ? `${dateStr}\nNo reading activity`
       : `${dateStr}\n${day.pagesRead} pages\n${formatTime(day.timeRead)}\n${day.sessions} session${day.sessions !== 1 ? 's' : ''}`;
   }
 
   function ariaLabelFor(day: HeatmapDay): string {
+    const dateStr = formatReadableDate(day.date);
     return day.pagesRead === 0
-      ? `${day.dayKey}, No reading activity`
-      : `${day.dayKey}, ${day.pagesRead} pages, ${formatTime(day.timeRead)}, ${day.sessions} session${day.sessions !== 1 ? 's' : ''}`;
+      ? `${dateStr}, No reading activity`
+      : `${dateStr}, ${day.pagesRead} pages, ${formatTime(day.timeRead)}, ${day.sessions} session${day.sessions !== 1 ? 's' : ''}`;
   }
 
   function buildWeeks({ startDate, endDate }: DateRange): HeatmapDay[][] {
@@ -185,25 +174,23 @@
   function buildGrid(
     label: string | null,
     range: DateRange,
-    formats: { tooltip: Intl.DateTimeFormat; monthShort: Intl.DateTimeFormat },
   ) {
     const weeks = buildWeeks(range);
     const byKey = new Map<string, HeatmapDay>();
     for (const week of weeks) {
       for (const day of week) byKey.set(day.dayKey, day);
     }
-    return { label, weeks, monthLabels: buildMonthLabels(weeks, formats.monthShort), byKey };
+    return { label, weeks, monthLabels: buildMonthLabels(weeks), byKey };
   }
 
   let grids = $derived.by(() => {
-    const formats = dateFormats();
     if (selectedYear === 'all') {
-      return availableYears.map((year) => buildGrid(String(year), yearRange(year), formats));
+      return availableYears.map((year) => buildGrid(String(year), yearRange(year)));
     }
     const range = selectedYear === 'last12months'
       ? last12MonthsRange()
       : yearRange(parseInt(selectedYear));
-    return [buildGrid(null, range, formats)];
+    return [buildGrid(null, range)];
   });
 
   $effect(() => {
@@ -312,7 +299,7 @@
   }
 
   // Get month labels for one grid's weeks
-  function buildMonthLabels(weeks: HeatmapDay[][], monthShortFormat: Intl.DateTimeFormat): MonthLabel[] {
+  function buildMonthLabels(weeks: HeatmapDay[][]): MonthLabel[] {
     const labels: MonthLabel[] = [];
     let lastMonth = -1;
 
@@ -337,7 +324,7 @@
           if (labels.length === 0 || (weekIndex - labels[labels.length - 1].weekIndex >= 2)) {
             labels.push({
               weekIndex,
-              month: monthShortFormat.format(firstDay.date)
+              month: MONTHS[month]
             });
           }
         }

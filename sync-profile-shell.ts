@@ -39,7 +39,9 @@ interface ManifestChunk {
 }
 const manifest: Record<string, ManifestChunk> = JSON.parse(await readFile(manifestUrl, 'utf8'));
 const appRouter = await readFile(appRouterUrl, 'utf8');
-const routeMatches = [...appRouter.matchAll(/"([^"]+)": \[([^\]]+)\]/g)];
+// Match full route lines including nested layout node lists such as
+// `"/admin": [4,[2]]` so every layout and page node index is extracted.
+const routeMatches = [...appRouter.matchAll(/"([^"]+)": \[([^\n]+)\],?/g)];
 
 const keptRouteKeys = new Set<string>();
 const excludedRouteKeys = new Set<string>();
@@ -54,7 +56,7 @@ for (const sharedNode of ['0', '1']) {
 for (const [, route, rawNodes] of routeMatches) {
   const isExcludedRoute = route === '/admin' || route.startsWith('/admin/') || route.startsWith('/profiles/');
   const target = isExcludedRoute ? excludedRouteKeys : keptRouteKeys;
-  for (const node of rawNodes.split(',').map((n) => n.trim()).filter(Boolean)) {
+  for (const [, node] of rawNodes.matchAll(/\b(\d+)\b/g)) {
     const key = `.svelte-kit/generated/client-optimized/nodes/${node}.js`;
     if (manifest[key]) target.add(key);
   }

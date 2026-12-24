@@ -59,7 +59,7 @@ final class LiveActivityController {
     /// The page's desired state, from a `timer` message.
     func setDesired(_ timer: ReadingActivityAttributes?) {
         let next = DesiredTimer.known(timer)
-        guard next != desired else { return }
+        if next == desired && next == .known(nil) && order.isEmpty { return }
         desired = next
         apply()
     }
@@ -89,13 +89,22 @@ final class LiveActivityController {
 
     /// Everything the backend should know, sent after a new registration.
     /// `live()` holds one activity per timer here: `apply` has already begun
-    /// ending any duplicate.
+    /// ending any duplicate. Any pending initial-nil grace report for a kept
+    /// activity is cancelled and recorded as reported so registration does not
+    /// trigger a duplicate nil report when the grace window expires.
     func snapshot() -> ReportChange {
-        ReportChange(
+        let kept = live()
+        var reported: [ReportedActivity] = []
+        reported.reserveCapacity(kept.count)
+        for activity in kept {
+            let hex = activity.pushToken?.hex
+            pendingNilReports.removeValue(forKey: activity.id)?.cancel()
+            lastReportedToken[activity.id] = hex
+            reported.append(ReportedActivity(timerId: activity.attributes.timerId, updateToken: hex))
+        }
+        return ReportChange(
             pushToStartToken: pushToStartToken,
-            activities: live().map {
-                ReportedActivity(timerId: $0.attributes.timerId, updateToken: $0.pushToken?.hex)
-            }
+            activities: reported
         )
     }
 

@@ -170,6 +170,7 @@ const appleSession: AppleSession = {
 };
 
 export async function finishApple(token: AppleToken, linkTo?: string): Promise<void> {
+  ensureAppCheck();
   await completeApple(token, linkTo, appleSession);
   if (linkTo !== undefined) user.reemit();
 }

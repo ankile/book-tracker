@@ -128,9 +128,10 @@ export const adminCatalogProgress: Readable<CatalogSourceProgress[]> = derived(
   ],
 );
 
-// undefined until every source has delivered its first snapshot. Coalesce
-// bursts across the seven listeners (such as initial cache hydration or a
-// multi-collection admin transaction) into one microtask scan.
+// undefined until every source has delivered its first snapshot. Firestore
+// delivers each listener callback in its own macrotask, so coalesce bursts
+// across the seven listeners (such as initial hydration or multi-collection
+// admin transactions) within one 16 ms frame into a single scanCatalog pass.
 export const adminCatalogScan: Readable<CatalogScan | undefined> = derived(
   [authors, works, editions, isbnIndex, externalIdIndex, books, liveUserIds],
   ([$authors, $works, $editions, $isbnIndex, $externalIdIndex, $books, $liveUserIds], set: (value: CatalogScan | undefined) => void) => {
@@ -142,9 +143,7 @@ export const adminCatalogScan: Readable<CatalogScan | undefined> = derived(
       set(undefined);
       return;
     }
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled) return;
+    const timer = setTimeout(() => {
       set(scanCatalog({
         authors: $authors,
         works: $works,
@@ -154,9 +153,9 @@ export const adminCatalogScan: Readable<CatalogScan | undefined> = derived(
         books: $books,
         liveUserIds: $liveUserIds,
       }));
-    });
+    }, 16);
     return () => {
-      cancelled = true;
+      clearTimeout(timer);
     };
   },
   undefined as CatalogScan | undefined,

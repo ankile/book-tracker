@@ -57,7 +57,10 @@ test('App Check initializes synchronously before Firestore and Functions clients
   const fnsInit = fnsSource.indexOf('getFunctions(app');
   assert.ok(fnsEnsure !== -1 && fnsEnsure < fnsInit, 'functions.ts must call ensureAppCheck() before getFunctions');
 
-  assert.match(authSource, /ensureAppCheck\(\);/, 'auth.ts warms App Check on sign-in / restored user');
+  assert.match(authSource, /if \(u !== null\) ensureAppCheck\(\);/, 'auth.ts warms App Check on restored user');
+  assert.match(authSource, /export async function signIn\([^)]*\)[^{]*\{\s*ensureAppCheck\(\);/, 'signIn warms App Check');
+  assert.match(authSource, /export async function signUp\([^)]*\)[^{]*\{\s*ensureAppCheck\(\);/, 'signUp warms App Check');
+  assert.match(authSource, /export async function finishApple\([^)]*\)[^{]*\{\s*ensureAppCheck\(\);/, 'finishApple warms App Check before web Apple sign-in');
   assert.match(shellSource, /if \(resumingSession\) ensureAppCheck\(\);/, 'AppShell warms App Check for returning sessions');
 });
 

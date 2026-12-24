@@ -2,6 +2,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { Buffer } from "node:buffer";
 import { env } from "node:process";
+import { clearTimeout, setTimeout } from "node:timers";
 import { logger } from "firebase-functions/logger";
 import {
   decodeTimeTrackingRequest,
@@ -110,25 +111,27 @@ const MAX_RESPONSE_BYTES = 262144;
 const REQUEST_TIMEOUT_MS = 30000;
 
 // Node's default undici fetch pool drops idle connections after 4 s, forcing a
-// fresh TCP+TLS handshake (~200 ms) between warm timer taps. Keep-alive agents
-// hold sockets open for 55 s across warm invocations; stale-socket drops on a
-// reused socket retry once before any response headers arrive (every Threeggle
-// action is read-only or carries an idempotent requestId).
+// fresh TCP+TLS handshake (~200 ms) between warm timer taps. Persistent
+// http/https keep-alive agents reuse sockets across warm invocations (with
+// keepAliveMsecs setting the TCP keep-alive probe interval); stale-socket
+// drops on a reused socket retry once before any response headers arrive
+// (every Threeggle action is read-only or carries an idempotent requestId).
 //
-// In unit tests (setup.cts containment guard or t.mock.method(globalThis, "fetch")),
-// globalThis.fetch is replaced by a non-native function (name !== "fetch"), so
-// threeggleRequest routes through fetch to honor test containment and mocks.
-function usesNativeFetch(): boolean {
-  return typeof globalThis.fetch === "function" && globalThis.fetch.name === "fetch";
+// In unit tests (functions/test/setup.cts sets __functionsNetworkDisabled),
+// threeggleRequest routes through globalThis.fetch so test containment and
+// fetch mocks apply unconditionally.
+function useKeepAliveTransport(): boolean {
+  return (globalThis as { __functionsNetworkDisabled?: boolean }).__functionsNetworkDisabled !== true;
 }
+
 const httpsAgent = new https.Agent({
   keepAlive: true,
-  keepAliveMsecs: 55_000,
+  keepAliveMsecs: 30_000,
   maxSockets: 4,
 });
 const httpAgent = new http.Agent({
   keepAlive: true,
-  keepAliveMsecs: 55_000,
+  keepAliveMsecs: 30_000,
   maxSockets: 4,
 });
 
@@ -150,16 +153,20 @@ function isStaleSocketError(error: unknown): boolean {
   );
 }
 
-export function sendKeepAlivePost(
+function sendKeepAliveAttempt(
   url: URL,
   token: string,
-  payload: string,
+  bodyBuffer: Buffer,
+  signal: AbortSignal,
   allowRetry: boolean,
 ): Promise<RawHttpReply> {
   return new Promise<RawHttpReply>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("Threeggle request timed out."));
+      return;
+    }
     const isHttps = url.protocol === "https:";
     const transport = isHttps ? https : http;
-    const bodyBuffer = Buffer.from(payload, "utf8");
     let headersReceived = false;
     let settled = false;
     const finish = (fn: () => void) => {
@@ -172,7 +179,7 @@ export function sendKeepAlivePost(
       {
         method: "POST",
         agent: isHttps ? httpsAgent : httpAgent,
-        timeout: REQUEST_TIMEOUT_MS,
+        signal,
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
@@ -219,20 +226,55 @@ export function sendKeepAlivePost(
         res.on("error", (err) => finish(() => reject(err)));
       },
     );
-    req.on("timeout", () => {
-      req.destroy(new Error("Threeggle request timed out."));
-    });
     req.on("error", (err) => {
-      if (allowRetry && !headersReceived && req.reusedSocket && isStaleSocketError(err)) {
+      if (
+        allowRetry &&
+        !signal.aborted &&
+        !headersReceived &&
+        req.reusedSocket &&
+        isStaleSocketError(err)
+      ) {
         finish(() => {
-          sendKeepAlivePost(url, token, payload, false).then(resolve, reject);
+          sendKeepAliveAttempt(url, token, bodyBuffer, signal, false).then(resolve, reject);
         });
         return;
       }
-      finish(() => reject(err));
+      finish(() =>
+        reject(
+          signal.aborted && signal.reason instanceof Error
+            ? signal.reason
+            : err,
+        ),
+      );
     });
     req.end(bodyBuffer);
   });
+}
+
+// Single absolute deadline covering socket queueing, connection, response
+// streaming, and any single reused-socket retry.
+export async function sendKeepAlivePost(
+  url: URL,
+  token: string,
+  payload: string,
+  allowRetry: boolean,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+): Promise<RawHttpReply> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error("Threeggle request timed out."));
+  }, timeoutMs);
+  try {
+    return await sendKeepAliveAttempt(
+      url,
+      token,
+      Buffer.from(payload, "utf8"),
+      controller.signal,
+      allowRetry,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function sendViaFetch(
@@ -286,7 +328,7 @@ export async function threeggleRequest(
   if (url === null) return stub(request);
   const started = Date.now();
   const payload = JSON.stringify(decodeTimeTrackingRequest(request));
-  const reply = usesNativeFetch()
+  const reply = useKeepAliveTransport()
     ? await sendKeepAlivePost(url, token, payload, true)
     : await sendViaFetch(url, token, payload);
   logger.info("threeggle.request", {
