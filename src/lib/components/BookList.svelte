@@ -31,7 +31,7 @@
     finished, userId, books: booksProp = null, header, zones = [],
   }: { finished: boolean; userId: string; books?: Book[] | null; header?: Snippet; zones?: readonly ReadingZone[] } = $props();
 
-  let screenWidth = $state(0);
+  let screenWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1024);
 
   type ModalType = 'addReading' | 'updatePage' | 'editBook';
   let currentBook = $state<Book | null>(null);
@@ -160,7 +160,7 @@
   // null until loaded; only Threeggle starts wait on it (timerStartBlock).
   let timerControls = $state<TimerControls | null>(null);
   $effect(() => {
-    if (finished) return; // timer UI never renders on the finished list
+    if (finished || connection.provider !== "threeggle") return; // timer controls only gate Threeggle starts
     return watchTimerControls(value => {timerControls=value;},error => alert(error.message));
   });
   let startBlock = $derived(timerStartBlock(connection.provider, timerControls));
@@ -178,7 +178,8 @@
   $effect(() => {
     if (finished || !userLoaded || startBlock === "loading" || connection.provider === "none") return;
     const prefetchContext = connection.provider === "threeggle" && startBlock === null && !anyTimerRunning;
-    const warm = () => { if (document.visibilityState === "visible") warmTimerCallables(prefetchContext); };
+    const revision = connection.provider === "threeggle" ? connection.revision : undefined;
+    const warm = () => { if (document.visibilityState === "visible") warmTimerCallables(prefetchContext, Date.now(), revision); };
     warm();
     document.addEventListener("visibilitychange", warm);
     window.addEventListener("online", warm);
@@ -687,7 +688,7 @@
   {#if header}
     <div class="list-summary">{@render header()}</div>
   {:else if !finished && books.length > 0}
-    <div class="list-summary"><ReadingSummary {books} {library} estimates={wordEstimates.current} /></div>
+    <div class="list-summary"><ReadingSummary {books} {library} estimates={wordEstimates.current} {paces} /></div>
   {/if}
   {#each shownBooks as book (book.id)}
     {@const pace = indexedPace(book, paces)}

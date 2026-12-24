@@ -1,6 +1,5 @@
 import { FirebaseError } from 'firebase/app';
 import { addError } from '../stores/errors.ts';
-import { timerAccept, timerContext } from './functions.ts';
 import { clockProbe, clockRequest, knownClockOffset, rememberClockSample } from './timerClock.ts';
 
 // A cold timer callable adds about two seconds to a tap. Warming the
@@ -58,11 +57,18 @@ type ContextFetch = {
 };
 let context: ContextFetch | null = null;
 
-function fetchContext(now: number): ContextFetch {
+function fetchContext(now: number, revision?: string): ContextFetch {
   const entry: ContextFetch = {
     startedAt: now,
     failure: null,
-    request: timerContext({ includeProjects: false }).then((result) => result.data),
+    request: import('./functions.ts')
+      .then(({ timerContext }) =>
+        timerContext({
+          includeProjects: false,
+          ...(revision ? { revision } : {}),
+        }),
+      )
+      .then((result) => result.data),
   };
   // Observed here so an unused prefetch never reports an unhandled
   // rejection; a start that uses it still receives the failure.
@@ -80,16 +86,19 @@ function prefetchDue(entry: ContextFetch | null, now: number): boolean {
   return entry === null || entry.failure === 'unreachable' || now - entry.startedAt >= CONTEXT_FRESH_MS;
 }
 
-export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): void {
+export function warmTimerCallables(prefetchContext: boolean, now = Date.now(), revision?: string): void {
   if (!navigator.onLine) return;
   if (now - acceptWarmedAt >= ACCEPT_INTERVAL_MS) {
     acceptWarmedAt = now;
     // The warm-up also measures this device's clock for offline stops
-    // (timerClock.ts).
-    const probe = clockProbe();
-    const call = timerAccept({
-      warmup: true,
-      ...clockRequest(probe, knownClockOffset()),
+    // (timerClock.ts). Measure probe after the dynamic chunk loads so
+    // chunk transfer time is not folded into RPC round-trip latency.
+    const call = import('./functions.ts').then(({ timerAccept }) => {
+      const probe = clockProbe();
+      return timerAccept({
+        warmup: true,
+        ...clockRequest(probe, knownClockOffset()),
+      }).then((reply) => ({ reply, probe }));
     });
     // The wait needs only the call settled. A malformed clock in the reply
     // is a server bug: it throws on its own chain, which shows it in the
@@ -101,7 +110,7 @@ export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): 
     );
     void call
       .then(
-        (reply) => rememberClockSample(reply.data, probe),
+        ({ reply, probe }) => rememberClockSample(reply.data, probe),
         () => {},
       )
       .catch((error: unknown) =>
@@ -109,7 +118,7 @@ export function warmTimerCallables(prefetchContext: boolean, now = Date.now()): 
       );
   }
   // The real context call also boots and warms its instance.
-  if (prefetchContext && prefetchDue(context, now)) context = fetchContext(now);
+  if (prefetchContext && prefetchDue(context, now)) context = fetchContext(now, revision);
 }
 
 // Settles when the latest accept warm-up has, or after WARMUP_WAIT_MS;
@@ -126,11 +135,11 @@ export function acceptWarmupSettled(): Promise<void> {
 // flight is asked once more on the tap: it often went out on
 // visibilitychange over sockets iOS had already dropped, and its failure
 // says nothing about whether Threeggle is reachable now.
-export function timerContextForStart(now = Date.now()): Promise<unknown> {
+export function timerContextForStart(now = Date.now(), revision?: string): Promise<unknown> {
   const cached = context;
   context = null;
-  if (!usable(cached, now)) return fetchContext(now).request;
-  return cached.request.catch(() => fetchContext(Date.now()).request);
+  if (!usable(cached, now)) return fetchContext(now, revision).request;
+  return cached.request.catch(() => fetchContext(Date.now(), revision).request);
 }
 
 export function forgetTimerContext(): void {

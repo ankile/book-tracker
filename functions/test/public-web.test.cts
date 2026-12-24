@@ -1311,4 +1311,7 @@ test("cache hits are not logged; misses, refusals and failures still are", async
     ["publicweb.cache", "cooldown"],
     ["publicweb.cache", "miss-budget"],
   ]);
+  for (const [, fields] of lines) {
+    assert.equal(typeof (fields as {coldStart?: unknown}).coldStart, "boolean");
+  }
 });

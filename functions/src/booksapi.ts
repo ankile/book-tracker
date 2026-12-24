@@ -1,5 +1,5 @@
 import * as functions from "firebase-functions/v1";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 import {defineJsonSecret} from "firebase-functions/params";
 import {takeColdStart} from "./phaseTiming";
 import {env} from "node:process";
@@ -99,6 +99,7 @@ exports.lookupisbn = functions
     serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
     maxInstances: CALLABLE_MAX_INSTANCES,
     enforceAppCheck: true,
+    memory: "1GB",
   })
   .region("europe-west1")
   .https.onCall(async (

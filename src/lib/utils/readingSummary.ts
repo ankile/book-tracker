@@ -11,9 +11,10 @@ export function readingSummary(
   books: readonly SummaryBook[],
   library: readonly PaceBook[] = books,
   estimates?: WordEstimates,
+  precomputed?: PaceIndex,
 ) {
   let pages = 0, progress = 0, minutesRead = 0, minutesLeft = 0, unknownBooks = 0, borrowedBooks = 0;
-  let index: PaceIndex | undefined;
+  let index: PaceIndex | undefined = precomputed;
   for (const book of books) {
     const read = Math.min(book.pageCount, Math.max(0, book.currentPage));
     pages += book.pageCount;

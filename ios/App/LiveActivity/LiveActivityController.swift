@@ -9,6 +9,7 @@ final class LiveActivityController {
     typealias ReadingActivity = any ReadingActivityHandle
 
     private let system: any ReadingActivitySystem
+    private let initialTokenGrace: Duration
     private let report: (ReportChange) -> Void
     private var desired: DesiredTimer = .unknown
     /// Activity ids in the order this process first saw them; later is newer.
@@ -18,10 +19,18 @@ final class LiveActivityController {
     /// Last reported updateToken per observed activity id (`nil` hex stored as `.some(nil)`).
     private var lastReportedToken: [String: String?] = [:]
     private var tokenTasks: [String: Task<Void, Never>] = [:]
+    /// Delayed `updateToken: nil` reports waiting briefly for ActivityKit's
+    /// initial `pushTokenUpdates` yield so normal starts send one report instead of two.
+    private var pendingNilReports: [String: Task<Void, Never>] = [:]
 
     /// `report` receives every change the backend should hear about.
-    init(system: any ReadingActivitySystem, report: @escaping (ReportChange) -> Void) {
+    init(
+        system: any ReadingActivitySystem,
+        initialTokenGrace: Duration = .milliseconds(450),
+        report: @escaping (ReportChange) -> Void
+    ) {
         self.system = system
+        self.initialTokenGrace = initialTokenGrace
         self.report = report
     }
 
@@ -49,7 +58,9 @@ final class LiveActivityController {
 
     /// The page's desired state, from a `timer` message.
     func setDesired(_ timer: ReadingActivityAttributes?) {
-        desired = .known(timer)
+        let next = DesiredTimer.known(timer)
+        guard next != desired else { return }
+        desired = next
         apply()
     }
 
@@ -93,9 +104,10 @@ final class LiveActivityController {
     /// Observed activities on screen, oldest first. One the system has not yet
     /// handed to `activityUpdates` is left out until it is observed.
     private func live() -> [ReadingActivity] {
-        system.activities
-            .filter { order.contains($0.id) && $0.activityState.isShowing && !ending.contains($0.id) }
-            .sorted { order.firstIndex(of: $0.id)! < order.firstIndex(of: $1.id)! }
+        let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+        return system.activities
+            .filter { rank[$0.id] != nil && $0.activityState.isShowing && !ending.contains($0.id) }
+            .sorted { rank[$0.id]! < rank[$1.id]! }
     }
 
     /// The oldest live activity for its timer: the one whose token the
@@ -138,6 +150,7 @@ final class LiveActivityController {
 
     private func end(_ activity: ReadingActivity) {
         ending.insert(activity.id)
+        pendingNilReports.removeValue(forKey: activity.id)?.cancel()
         let state = activity.content.state.phase == .stopped
             ? activity.content.state
             : .stopped(atMs: Date().epochMs)
@@ -150,20 +163,44 @@ final class LiveActivityController {
         guard activity.activityState.isShowing, !order.contains(activity.id) else { return }
         order.append(activity.id)
         let timerId = activity.attributes.timerId
-        reportShown(activity, token: activity.pushToken)
-        tokenTasks[activity.id] = Task {
-            for await token in activity.pushTokenUpdates {
-                reportShown(activity, token: token)
+        let activityId = activity.id
+        if let token = activity.pushToken {
+            reportShown(activity, token: token)
+        } else if initialTokenGrace == .zero {
+            reportShown(activity, token: nil)
+        } else {
+            // ActivityKit typically delivers the real push token within a few
+            // hundred milliseconds. Deferring the fallback `nil` report avoids
+            // a duplicate POST while staying well inside the server's 6 s
+            // start-push delay.
+            let grace = initialTokenGrace
+            pendingNilReports[activityId] = Task { [weak self] in
+                try? await Task.sleep(for: grace)
+                guard let self, !Task.isCancelled else { return }
+                self.pendingNilReports.removeValue(forKey: activityId)
+                guard self.lastReportedToken[activityId] == nil,
+                      self.order.contains(activityId),
+                      !self.ending.contains(activityId) else { return }
+                self.reportShown(activity, token: nil)
             }
         }
-        Task {
+        tokenTasks[activityId] = Task { [weak self] in
+            for await token in activity.pushTokenUpdates {
+                guard let self else { return }
+                self.pendingNilReports.removeValue(forKey: activityId)?.cancel()
+                self.reportShown(activity, token: token)
+            }
+        }
+        Task { [weak self] in
             for await state in activity.activityStateUpdates where !state.isShowing {
-                tokenTasks.removeValue(forKey: activity.id)?.cancel()
-                lastReportedToken.removeValue(forKey: activity.id)
-                ending.remove(activity.id)
-                order.removeAll { $0 == activity.id }
-                if !live().contains(where: { $0.attributes.timerId == timerId }) {
-                    report(ReportChange(ended: [timerId]))
+                guard let self else { return }
+                self.pendingNilReports.removeValue(forKey: activityId)?.cancel()
+                self.tokenTasks.removeValue(forKey: activityId)?.cancel()
+                self.lastReportedToken.removeValue(forKey: activityId)
+                self.ending.remove(activityId)
+                self.order.removeAll { $0 == activityId }
+                if !self.live().contains(where: { $0.attributes.timerId == timerId }) {
+                    self.report(ReportChange(ended: [timerId]))
                 }
                 break
             }

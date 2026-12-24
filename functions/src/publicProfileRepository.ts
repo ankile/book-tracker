@@ -2,7 +2,7 @@ import {env} from "node:process";
 import {credentials} from "@grpc/grpc-js";
 import {performance} from "node:perf_hooks";
 import {Timestamp, v1} from "@google-cloud/firestore";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 
 export const PROFILE_RPC_DEADLINE_MS = 3000;
 

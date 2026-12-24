@@ -152,9 +152,14 @@ test('the production JavaScript bundle stays within its transfer budget', () => 
   // word-estimates and history-listener lifecycle instrumentation; build
   // measures 420.3 KiB across all chunks). Per-route entry and
   // public-profile budgets are unchanged; no dependency was added.
+  // Total raised 422 -> 426 KiB for the signed-out / split (Wave 2 perf
+  // pass): separating firebase-core from firebase-firestore, lazily loading
+  // ReadingHome on /, and dynamically importing functions.ts from timer code
+  // adds ~3 KiB of per-chunk gzip framing across all chunks (measured 423.3
+  // KiB) while cutting signed-out / from ~290+ KiB gz to 84.8 KiB gz.
   assert.ok(
-    totalBytes <= 422 * 1024,
-    `Expected at most 422 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
+    totalBytes <= 426 * 1024,
+    `Expected at most 426 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
   );
   assert.ok(
     largestChunk.bytes <= 170 * 1024,
@@ -211,4 +216,25 @@ test('the public profile route can reach only its known dynamic imports', () => 
     assert.match(imported, /^\.svelte-kit\/generated\/(?:client-optimized\/nodes\/\d+|shared\/error-template)\.js$/);
   }
   assert.deepEqual([...fromApp].sort(), ['chunk:db', 'src/lib/components/AppShell.svelte']);
+});
+
+test('signed-out / loads neither Firestore nor Functions, and /finished loads no Functions', () => {
+  const homeNode = routeNodes['/'];
+  const finishedNode = routeNodes['/finished'];
+  const appShellKey = Object.keys(manifest).find((key) => manifest[key].src === 'src/lib/components/AppShell.svelte');
+  assert.ok(homeNode, 'home route node not found');
+  assert.ok(finishedNode, 'finished route node not found');
+  assert.ok(appShellKey, 'AppShell chunk not found');
+
+  const signedOutHomeFiles = staticClosure([...entryKeys, rootLayout, homeNode, appShellKey]);
+  for (const marker of ['firestore.googleapis.com', 'cloudfunctions.net', 'timetracking-accept']) {
+    assert.ok(!contains(signedOutHomeFiles, marker), `signed-out / statically loads ${marker}`);
+  }
+  const signedOutBytes = gzipTotal(signedOutHomeFiles);
+  assert.ok(signedOutBytes <= 95 * 1024, `Signed-out / static closure is ${(signedOutBytes / 1024).toFixed(1)} KiB`);
+
+  const finishedFiles = staticClosure([...entryKeys, rootLayout, finishedNode]);
+  for (const marker of ['cloudfunctions.net', 'timetracking-accept']) {
+    assert.ok(!contains(finishedFiles, marker), `/finished statically loads ${marker}`);
+  }
 });

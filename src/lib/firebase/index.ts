@@ -29,13 +29,23 @@ export const app = initializeApp(firebaseConfig);
 // prints it to the console, and every request is refused until that
 // token is registered too. Never commit a debug token — this repo is
 // public and a registered token bypasses attestation for whoever holds it.
-if (browser && !(import.meta.env.DEV && import.meta.env.VITE_EMULATOR)) {
-  if (import.meta.env.DEV) {
-    (globalThis as { FIREBASE_APPCHECK_DEBUG_TOKEN?: boolean | string }).FIREBASE_APPCHECK_DEBUG_TOKEN =
-      import.meta.env.VITE_APPCHECK_DEBUG_TOKEN ?? true;
+//
+// Initialized lazily via ensureAppCheck() right before Firestore, Functions,
+// or a signed-in/resuming session starts so signed-out landing visits do not
+// download ~1.8 MiB of reCAPTCHA Enterprise before the login form renders.
+let appCheckInitialized = false;
+
+export function ensureAppCheck(): void {
+  if (appCheckInitialized) return;
+  appCheckInitialized = true;
+  if (browser && !(import.meta.env.DEV && import.meta.env.VITE_EMULATOR)) {
+    if (import.meta.env.DEV) {
+      (globalThis as { FIREBASE_APPCHECK_DEBUG_TOKEN?: boolean | string }).FIREBASE_APPCHECK_DEBUG_TOKEN =
+        import.meta.env.VITE_APPCHECK_DEBUG_TOKEN ?? true;
+    }
+    initializeAppCheck(app, {
+      provider: new ReCaptchaEnterpriseProvider('6Ldbm58tAAAAAGj4KhxJlm4yagS848O6dBg47p8_'),
+      isTokenAutoRefreshEnabled: true,
+    });
   }
-  initializeAppCheck(app, {
-    provider: new ReCaptchaEnterpriseProvider('6Ldbm58tAAAAAGj4KhxJlm4yagS848O6dBg47p8_'),
-    isTokenAutoRefreshEnabled: true,
-  });
 }

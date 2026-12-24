@@ -1,5 +1,5 @@
 import { clearTimeout, setTimeout } from "node:timers";
-import { logger } from "firebase-functions";
+import { logger } from "firebase-functions/logger";
 import { logIssue } from "./logging";
 import { phaseTimer, takeColdStart } from "./phaseTiming";
 import { wireRecord } from "../../shared/time-tracking-api";
@@ -181,14 +181,28 @@ export async function acceptTimerIntent(
   return db.runTransaction(async (tx) => {
     // One getAll: a lazily started transaction sends its first read alone
     // and queues the rest behind it, so parallel tx.get calls cost two
-    // read round trips before the commit.
-    const [ack, bookSnap, claimSnap, controlsSnap, user] = await tx.getAll(
-      p.acks.doc(intent.operationId),
-      book,
-      p.claim,
-      db.doc("configuration/timeTracking"),
-      p.user,
-    );
+    // read round trips before the commit. Stops never consult the start
+    // kill switch, so omit configuration/timeTracking on the stop path.
+    const needsControls = intent.action === "start";
+    const snaps = needsControls
+      ? await tx.getAll(
+          p.acks.doc(intent.operationId),
+          book,
+          p.claim,
+          db.doc("configuration/timeTracking"),
+          p.user,
+        )
+      : await tx.getAll(
+          p.acks.doc(intent.operationId),
+          book,
+          p.claim,
+          p.user,
+        );
+    const ack = snaps[0];
+    const bookSnap = snaps[1];
+    const claimSnap = snaps[2];
+    const controlsSnap = needsControls ? snaps[3] : null;
+    const user = needsControls ? snaps[4] : snaps[3];
     assertLiveAccount(user.exists, user.get("deletedAt"));
     if (ack.exists) {
       if (
@@ -207,14 +221,14 @@ export async function acceptTimerIntent(
         "The time tracking connection changed. Reload before continuing.",
       );
     if (!bookSnap.exists) throw new HttpsError("not-found", "Book not found.");
-    const controls = decodeTimerControls(controlsSnap.data());
+    const controls = controlsSnap === null ? null : decodeTimerControls(controlsSnap.data());
     const now = Date.now();
     let queue: QueueV2 | null = null;
     let stopClock: StopClock = NO_CLOCK;
     if (intent.action === "start") {
       if (
         intent.connection.provider === "threeggle" &&
-        !controls.threeggleEnabled
+        !controls?.threeggleEnabled
       )
         throw new HttpsError(
           "failed-precondition",

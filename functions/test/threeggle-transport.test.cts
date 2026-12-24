@@ -3,6 +3,7 @@ const assert: typeof import("node:assert/strict") = require("node:assert/strict"
 const { test, afterEach }: typeof import("node:test") = require("node:test");
 const {
   THREEGGLE_PRODUCTION_URL,
+  sendKeepAlivePost,
   threeggleEndpoint,
   threeggleRequest,
 }: typeof import("../src/threeggleTransport") = require("../lib/functions/src/threeggleTransport");
@@ -229,4 +230,73 @@ test("inspect maps a throttled or failing Threeggle context or projects call to 
       t.mock.restoreAll();
     }
   }
+});
+
+test("keep-alive transport reuses sockets, retries once on a stale reused socket, refuses redirects and bounds bodies", async (t) => {
+  const http: typeof import("node:http") = require("node:http");
+  const sockets = new Set<unknown>();
+  let mode: "ok" | "drop-once" | "redirect" | "oversize" = "ok";
+  let dropped = false;
+  const okPayload = JSON.stringify({
+    apiVersion: 1,
+    ok: true,
+    result: {
+      serviceId: "service",
+      accountId: "account",
+      actions: ["context", "projects", "entry", "operation", "start", "stop", "create_interval"],
+      serverTime: Date.now(),
+      current: null,
+      readiness: "ready",
+      limits: {maxIntervalDurationMs: 2678400000, maxOverlapReadDocuments: 256},
+    },
+  });
+  const server = http.createServer((req, res) => {
+    sockets.add(req.socket);
+    if (mode === "drop-once" && !dropped) {
+      dropped = true;
+      req.socket.destroy();
+      return;
+    }
+    if (mode === "redirect") {
+      res.writeHead(302, {Location: "http://127.0.0.1/other"});
+      res.end();
+      return;
+    }
+    if (mode === "oversize") {
+      res.writeHead(200, {"Content-Type": "application/json"});
+      res.end("x".repeat(262145));
+      return;
+    }
+    res.writeHead(200, {"Content-Type": "application/json", Connection: "keep-alive"});
+    res.end(okPayload);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const url = new URL(`http://127.0.0.1:${address.port}/api/time-tracking/v1`);
+  const payload = JSON.stringify({client: "book-tracker", action: "context"});
+
+  const first = await sendKeepAlivePost(url, "synthetic", payload, true);
+  assert.equal(first.status, 200);
+  const second = await sendKeepAlivePost(url, "synthetic", payload, true);
+  assert.equal(second.status, 200);
+  assert.equal(sockets.size, 1, "two back-to-back calls reuse one keep-alive socket");
+
+  mode = "drop-once";
+  const recovered = await sendKeepAlivePost(url, "synthetic", payload, true);
+  assert.equal(recovered.status, 200);
+  assert.equal(dropped, true, "reused socket drop was retried once transparently");
+
+  mode = "redirect";
+  await assert.rejects(
+    sendKeepAlivePost(url, "synthetic", payload, true),
+    /redirect/i,
+  );
+
+  mode = "oversize";
+  await assert.rejects(
+    sendKeepAlivePost(url, "synthetic", payload, true),
+    /size limit/,
+  );
 });

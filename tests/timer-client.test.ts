@@ -294,6 +294,18 @@ test('recovery waits while hidden and runs when the app returns to the foregroun
     documentTarget.dispatchEvent(new Event('visibilitychange'));
     await settle();
     assert.equal(callsNamed('sweep').length, 1, 'returning to the foreground recovers at once');
+
+    // Rapid foreground resumes within the throttle window skip idle sweeps,
+    // while an online reconnect still sweeps immediately.
+    documentTarget.visibilityState = 'hidden';
+    documentTarget.visibilityState = 'visible';
+    documentTarget.dispatchEvent(new Event('visibilitychange'));
+    await settle();
+    assert.equal(callsNamed('sweep').length, 1, 'idle resume inside the throttle window skips duplicate sweep');
+
+    windowTarget.dispatchEvent(new Event('online'));
+    await settle();
+    assert.equal(callsNamed('sweep').length, 2, 'online reconnect forces a sweep immediately');
   });
 });
 
@@ -342,6 +354,7 @@ test('an unreachable prefetch is fetched again on the next warm', async () => {
   warmTimerCallables(true);
   await settle();
   warmTimerCallables(true);
+  await settle();
   assert.equal(callsNamed('context').length, 2);
 });
 
@@ -353,10 +366,11 @@ test('a refused prefetch is held for the window, though a tap asks again', async
   warmTimerCallables(true, now);
   await settle();
   warmTimerCallables(true, now + 1_000);
+  await settle();
   assert.equal(callsNamed('context').length, 1, 'no second prefetch inside the window');
   warmTimerCallables(true, now + CONTEXT_FRESH_MS);
-  assert.equal(callsNamed('context').length, 2, 'the window ending sends a new one');
   await settle();
+  assert.equal(callsNamed('context').length, 2, 'the window ending sends a new one');
   await assert.rejects(start(threeggle).done, /Repair your Threeggle credential/);
   assert.equal(callsNamed('context').length, 3, 'the tap asked the server itself');
 });
@@ -489,6 +503,7 @@ test('a warm-up answered with a malformed clock still settles the wait, and show
   warmTimerCallables(false, Date.now() + 10_800_000);
   await settle();
   await start(toggl).done;
+  await settle();
   assert.equal(accepts().length, 1, 'the accept after the bad warm-up was sent');
   assert.equal(knownClockOffset(), null, 'the malformed sample was not kept');
   assert.deepEqual(get(errors).map((error: { message: string }) => error.message),
@@ -807,7 +822,7 @@ test('only admin code imports the admin callables and their decoders', () => {
 
 test('the finished list opens no timer-controls listener and renders in pages', () => {
   const source = readFileSync('src/lib/components/BookList.svelte', 'utf8');
-  assert.match(source, /if \(finished\) return; \/\/ timer UI never renders on the finished list\n\s*return watchTimerControls\(/);
+  assert.match(source, /if \(finished \|\| connection\.provider !== "threeggle"\) return; \/\/ timer controls only gate Threeggle starts\n\s*return watchTimerControls\(/);
   assert.match(source, /\{#each shownBooks as book \(book\.id\)\}/);
   assert.match(source, /let shownBooks = \$derived\(finished \? books\.slice\(0, finishedShown\) : books\);/);
 });

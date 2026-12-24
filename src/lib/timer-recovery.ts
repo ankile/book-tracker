@@ -2,7 +2,6 @@ import { FirebaseError } from "firebase/app";
 import { auth } from "./firebase/auth.ts";
 import { Database } from "./firebase/db.ts";
 import type { UserDocument } from "./firebase/decoders.ts";
-import { timerSweep } from "./firebase/functions.ts";
 import {
   isTimerV2,
   reconcileTimerOutbox,
@@ -32,12 +31,19 @@ export function recoveryNeeded(
   );
 }
 
+// Minimum interval between idle foreground sweeps when no local outbox rows
+// or active v2 timers exist. Launch, reconnects, and the 5-minute interval
+// still sweep immediately; rapid tab/app switches within the window avoid
+// cold-starting timetracking-sweep on an empty queue.
+export const SWEEP_MIN_INTERVAL_MS = 300_000;
+
 export function startTimerRecovery(uid: string): () => void {
   let stopped = false;
   let running = false;
+  let lastSweepAt = 0;
   let user: UserDocument | null | undefined;
   let books: Book[] | undefined;
-  const recover = async () => {
+  const recover = async (forceSweep = false) => {
     if (
       stopped ||
       running ||
@@ -60,9 +66,17 @@ export function startTimerRecovery(uid: string): () => void {
       )
         return;
       await reconcileTimerOutbox(uid);
-      if (!stopped && navigator.onLine && auth.currentUser?.uid === uid) {
+      const hasActiveV2 = books?.some((book) => isTimerV2(book.activeTimer)) ?? false;
+      const sweepDue =
+        forceSweep ||
+        saved > 0 ||
+        hasActiveV2 ||
+        lastSweepAt === 0 ||
+        Date.now() - lastSweepAt >= SWEEP_MIN_INTERVAL_MS;
+      if (sweepDue && !stopped && navigator.onLine && auth.currentUser?.uid === uid) {
         // The sweep runs on the server whether or not this client waits for
         // it; at its deadline the next pass picks up whatever is left.
+        const { timerSweep } = await import("./firebase/functions.ts");
         await timerSweep({}).catch((error: unknown) => {
           if (
             !(error instanceof FirebaseError) ||
@@ -70,6 +84,7 @@ export function startTimerRecovery(uid: string): () => void {
           )
             throw error;
         });
+        lastSweepAt = Date.now();
         await surfaceRefusedStarts(uid);
       }
     } catch {
@@ -86,27 +101,33 @@ export function startTimerRecovery(uid: string): () => void {
   // the app returns to the foreground (an iOS home-screen app resumes
   // without reloading).
   const foreground = () => {
-    if (document.visibilityState === "visible") void recover();
+    if (document.visibilityState === "visible") void recover(false);
+  };
+  const online = () => {
+    void recover(true);
+  };
+  const periodic = () => {
+    void recover(false);
   };
   const stopUser = Database.getUser(uid).subscribe((value) => {
     const first = user === undefined && value !== undefined;
     user = value;
-    if (first) void recover();
+    if (first) void recover(false);
   });
   const stopBooks = Database.getAllBooks(uid).subscribe((value) => {
     const first = books === undefined && value !== undefined;
     books = value;
-    if (first) void recover();
+    if (first) void recover(false);
   });
-  void recover();
-  window.addEventListener("online", recover);
+  void recover(false);
+  window.addEventListener("online", online);
   document.addEventListener("visibilitychange", foreground);
-  const interval = window.setInterval(recover, 300_000);
+  const interval = window.setInterval(periodic, SWEEP_MIN_INTERVAL_MS);
   return () => {
     stopped = true;
     stopUser();
     stopBooks();
-    window.removeEventListener("online", recover);
+    window.removeEventListener("online", online);
     document.removeEventListener("visibilitychange", foreground);
     window.clearInterval(interval);
   };

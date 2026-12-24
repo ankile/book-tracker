@@ -43,6 +43,24 @@ test('only dev builds use the App Check debug token, sourced from the environmen
   );
 });
 
+test('App Check initializes synchronously before Firestore and Functions clients', () => {
+  const dbSource = readFileSync('src/lib/firebase/db.ts', 'utf8');
+  const fnsSource = readFileSync('src/lib/firebase/functions.ts', 'utf8');
+  const authSource = readFileSync('src/lib/firebase/auth.ts', 'utf8');
+  const shellSource = readFileSync('src/lib/components/AppShell.svelte', 'utf8');
+
+  const dbEnsure = dbSource.indexOf('ensureAppCheck();');
+  const dbInit = dbSource.indexOf('initializeFirestore(app');
+  assert.ok(dbEnsure !== -1 && dbEnsure < dbInit, 'db.ts must call ensureAppCheck() before initializeFirestore');
+
+  const fnsEnsure = fnsSource.indexOf('ensureAppCheck();');
+  const fnsInit = fnsSource.indexOf('getFunctions(app');
+  assert.ok(fnsEnsure !== -1 && fnsEnsure < fnsInit, 'functions.ts must call ensureAppCheck() before getFunctions');
+
+  assert.match(authSource, /ensureAppCheck\(\);/, 'auth.ts warms App Check on sign-in / restored user');
+  assert.match(shellSource, /if \(resumingSession\) ensureAppCheck\(\);/, 'AppShell warms App Check for returning sessions');
+});
+
 // Server side of the same flip: every callable refuses an unattested call
 // before its handler runs. A callable declared without `enforceAppCheck:
 // true` compiles, deploys and bills the handler for anonymous traffic

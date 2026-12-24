@@ -169,7 +169,8 @@ test('the publisher and /me build the published statistics from the same pieces'
   for (const section of ['SpeedSection', 'ClockSection']) {
     assert.match(me, new RegExp(`<${section} sessions=\\{readingSessions\\}`));
   }
-  assert.match(me, /<ReadingHeatmap days=\{sessionDays\} clock=\{\(\) => inReadingZone\(new Date\(\), zones\)\} \/>/);
+  assert.match(me, /const readingClock = \$derived\(\(\) => inReadingZone\(new Date\(\), zones\)\);/);
+  assert.match(me, /<ReadingHeatmap days=\{sessionDays\} clock=\{readingClock\} \/>/);
   // How long ago and how soon are elapsed time, measured between instants
   // as they are; only the days a finished book took are counted on the
   // reading clock.

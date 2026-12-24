@@ -68,9 +68,16 @@ function displayName(profile: PublicProfile): string {
     .join(" ") || profile.username;
 }
 
+const NUMBER_FORMAT = new Intl.NumberFormat("en-US");
+const YEAR_FORMAT = new Intl.NumberFormat("en-US", {useGrouping: false});
+
+function formatNumber(value: number): string {
+  return NUMBER_FORMAT.format(value);
+}
+
 function profileDescription(profile: PublicProfile): string {
   const name = displayName(profile);
-  return `${name} has finished ${profile.stats.finishedBooks.toLocaleString("en-US")} books and read ${profile.stats.totalPagesRead.toLocaleString("en-US")} pages.`;
+  return `${name} has finished ${formatNumber(profile.stats.finishedBooks)} books and read ${formatNumber(profile.stats.totalPagesRead)} pages.`;
 }
 
 function jsonForHtml(value: unknown): string {
@@ -105,13 +112,13 @@ function renderLinks(links: PublicProfileLink[]): string {
 
 function renderStats(profile: PublicProfile): string {
   const stats = [
-    ["Books read", profile.stats.finishedBooks.toLocaleString("en-US")],
-    ["Currently reading", profile.stats.readingBooks.toLocaleString("en-US")],
-    ["Authors", profile.stats.authors.toLocaleString("en-US")],
-    ["Reading time", `${profile.stats.totalTimeReadHours.toLocaleString("en-US")} hrs`],
-    ["Pages read", profile.stats.totalPagesRead.toLocaleString("en-US")],
-    ["Books per year", profile.stats.booksPerYear.toLocaleString("en-US")],
-    ["Total books", profile.stats.totalBooks.toLocaleString("en-US")],
+    ["Books read", formatNumber(profile.stats.finishedBooks)],
+    ["Currently reading", formatNumber(profile.stats.readingBooks)],
+    ["Authors", formatNumber(profile.stats.authors)],
+    ["Reading time", `${formatNumber(profile.stats.totalTimeReadHours)} hrs`],
+    ["Pages read", formatNumber(profile.stats.totalPagesRead)],
+    ["Books per year", formatNumber(profile.stats.booksPerYear)],
+    ["Total books", formatNumber(profile.stats.totalBooks)],
   ];
   return stats.map(([label, value]) => [
     '<div class="profile-snapshot-stat">',
@@ -125,10 +132,10 @@ function renderYears(profile: PublicProfile): string {
   if (profile.years.length === 0) return "";
   const rows = profile.years.map((year) => [
     "<tr>",
-    `<td>${year.year.toLocaleString("en-US", {useGrouping: false})}</td>`,
-    `<td>${year.count.toLocaleString("en-US")}</td>`,
-    `<td>${year.hours.toLocaleString("en-US")}</td>`,
-    `<td>${year.pages.toLocaleString("en-US")}</td>`,
+    `<td>${YEAR_FORMAT.format(year.year)}</td>`,
+    `<td>${formatNumber(year.count)}</td>`,
+    `<td>${formatNumber(year.hours)}</td>`,
+    `<td>${formatNumber(year.pages)}</td>`,
     "</tr>",
   ].join("")).join("");
   return [
@@ -147,7 +154,7 @@ function renderActivity(profile: PublicProfile): string {
   return [
     '<section class="profile-snapshot-activity">',
     "<h2>Reading activity</h2>",
-    `<p>${profile.days.length.toLocaleString("en-US")} active days, ${sessions.toLocaleString("en-US")} sessions, and ${pages.toLocaleString("en-US")} pages recorded.</p>`,
+    `<p>${formatNumber(profile.days.length)} active days, ${formatNumber(sessions)} sessions, and ${formatNumber(pages)} pages recorded.</p>`,
     "</section>",
   ].join("");
 }

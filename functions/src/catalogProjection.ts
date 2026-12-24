@@ -1,4 +1,3 @@
-import {createHash} from "node:crypto";
 import {
   DocumentData,
   DocumentSnapshot,
@@ -8,7 +7,10 @@ import {
 } from "firebase-admin/firestore";
 import {onDocumentWritten} from "firebase-functions/v2/firestore";
 import {EVENT_INGRESS, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} from "./runtime";
+import {sharedWorkOwnerId} from "./sharedWorkOwner";
 import {sharingConsent} from "../../shared/sharingConsent";
+
+export {sharedWorkOwnerId};
 
 // Page size only, not a bound on the owner: both directions page to the end
 // (see withdrawOwner and refreshOwner).
@@ -22,10 +24,6 @@ const TRIGGER_OPTIONS = {
   serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
   ingressSettings: EVENT_INGRESS,
 } as const;
-
-export function sharedWorkOwnerId(workId: string, uid: string): string {
-  return createHash("sha256").update(`${workId}\0${uid}`).digest("hex");
-}
 
 async function refreshSharedWorkOwner(uid: string, workId: string): Promise<void> {
   if (workId === "" || workId.includes("/")) return;

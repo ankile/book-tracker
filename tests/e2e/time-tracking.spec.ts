@@ -733,7 +733,7 @@ test("an idle visible reading list warms accept and prefetches context once per 
     if (
       (name === "timetracking-accept" && acceptWarmup(body)) ||
       (name === "timetracking-context" &&
-        body === JSON.stringify({ data: { includeProjects: false } }))
+        body === JSON.stringify({ data: { includeProjects: false, revision: connection.revision } }))
     )
       warmups.push(name);
   });

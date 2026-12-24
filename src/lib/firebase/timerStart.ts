@@ -1,5 +1,4 @@
 import type { Connection } from "../../../shared/timeTracking.ts";
-import { timerAcknowledge } from "./functions.ts";
 import {
   inspectResult,
   newTimerIntent,
@@ -49,7 +48,7 @@ export async function startTimerV2(input: {
   }
   let data: unknown;
   try {
-    data = await timerContextForStart();
+    data = await timerContextForStart(Date.now(), connection.revision);
   } catch (error) {
     if (!unreachable(error)) throw error;
     addError(
@@ -104,6 +103,7 @@ export async function startTimerV2(input: {
       // Nothing started remotely and the receipt says so, so there is no
       // remote outcome to check: settle the refused row instead of leaving it
       // in the recovery list.
+      const { timerAcknowledge } = await import("./functions.ts");
       await timerAcknowledge({ operationId: intent.operationId, remoteChecked: true });
       handled = true;
       if (receipt.current === null) {
