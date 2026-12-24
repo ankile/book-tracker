@@ -14,5 +14,3 @@ export interface BookLookupResult extends BookMetadata {
   authorNames: string[];
   pageCount: number | undefined;
 }
-
-export type BookMetadataPatch = Partial<BookMetadata>;

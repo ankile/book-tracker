@@ -293,10 +293,10 @@ per-account reading aggregates and the issue log, which only the Admin SDK
 can read. It is one callable, run when the page is opened and never
 prefetched.
 
-## Migration
+## Audit and retention
 
-`migrate-cross-user-works.ts` (planner: `cross-user-work-migration.ts`) creates
-the catalog and links personal books; `db-audit.ts` reports drift before and
-after.
-The rollout order, flags and retention policy are in
-[MIGRATIONS.md](../MIGRATIONS.md#shared-catalog-rollout).
+The initial shared-catalog migration and backfill scripts completed in
+September 2026 and are archived in Git history (`pre-cleanup-20261224-08544ff`).
+`db-audit.ts` verifies catalog integrity ongoing, using the deterministic ID
+helpers in `cross-user-work-migration.ts`. Migration history and the retained
+legacy-data policy are in [MIGRATIONS.md](../MIGRATIONS.md).

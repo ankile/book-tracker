@@ -201,10 +201,7 @@ tag `pre-cleanup-20261224-08544ff`.
 | `migrate-work-languages.ts` | Stamp default `language` on works and effective copy on books | Completed historical rollout (2026-09-02, retired from tree). |
 | `migrate-catalog-creation-dates.ts` | Redate catalog `createdAt` to each creator's earliest book | Completed historical rollout (2026-09-02, retired from tree). |
 | `migrate-retire-timer-write-version.ts` | Delete the retired `timerWriteVersion` field from `configuration/timeTracking`, keeping `threeggleEnabled` | Not run. Optional cleanup: current readers accept and ignore the field, but the released bundle at 66e0232 requires it and stops rendering timers without it. Run only after every device has loaded the release that stopped reading it (reload the app on each, as in step 3 of [the time-tracking release runbook](docs/time-tracking-release.md#coordinated-release)); a deploy alone is not enough, and no check can prove it because devices do not report their release. A rerun reports it already retired. |
-| `migrate-enrich-books.ts` | Fill gaps from the open catalog | Optional metadata maintenance |
-| `migrate-enrich-google.ts` | Fill remaining gaps from the metered catalog | Optional metadata maintenance; requires approved private credential handling |
-| `migrate-enrich-nb.ts` | Fill remaining gaps from the national catalog | Optional metadata maintenance |
-| `migrate-enrich-goodreads.ts` | Manual last-resort historical enrichment | Exceptional manual use only; never schedule |
+| `migrate-enrich-*.ts` | Optional batch metadata enrichment CLI scripts | Retired from tree (preserved at tag `pre-cleanup-20261224-08544ff`); live ISBN lookup remains in the app |
 | `migrate-purge-deleted-accounts.ts` | Finish bounded cleanup for a deleted account | Maintenance tool; use only through the private deletion runbook |
 
 The strict-TypeScript, timer-claim, progress-source, profile-publication, and

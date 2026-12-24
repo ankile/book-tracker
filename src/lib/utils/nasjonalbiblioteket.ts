@@ -35,13 +35,6 @@ export function nbModsUrl(itemId: string): string {
   return `https://api.nb.no/catalog/v1/metadata/${itemId}/mods`;
 }
 
-// The scanned cover page of a digitised book. Restricted for in-copyright
-// titles (403), so callers must verify before storing — nbCoverCandidate
-// only builds the URL.
-export function nbCoverCandidate(urn: string): string {
-  return urn ? `https://www.nb.no/services/image/resolver/${urn}_C1/full/0,400/0/native.jpg` : '';
-}
-
 export interface NbBookLookupResult extends BookLookupResult {
   urn: string;
 }

@@ -1,23 +1,19 @@
 // Google Books volume parsing. Google supplies the preferred cover and
 // fiction classification during interactive ISBN lookup. Open Library keeps
-// precedence for detailed subjects and bibliographic fields. The historical
-// enrichment migrations still use mergeMetadata below for gap-only writes.
+// precedence for detailed subjects and bibliographic fields.
 //
 // Its value over Open Library is the fiction/non-fiction axis: categories
 // are BISAC top-level headings ("Business & Economics", "Science"), which
 // classify a book even when Open Library's free-form subjects don't.
 import { normalizeLanguageCode } from '../../../shared/language.ts';
-import type { BookLookupResult, BookMetadata, BookMetadataPatch } from '../interfaces/metadata.ts';
+import type { BookLookupResult } from '../interfaces/metadata.ts';
 import {
-  METADATA_FIELDS,
   optionalPageCount,
   optionalRecord,
   optionalString,
   requireRecord,
   stringList,
 } from './bookMetadata.ts';
-
-export const GOOGLE_BOOKS_URL = 'https://books.googleapis.com/books/v1/volumes';
 
 // BISAC top-level headings that are non-fiction. A category outside this
 // list and not matching the fiction test leaves the verdict unknown rather
@@ -68,31 +64,4 @@ export function deriveFictionFromCategories(categories: readonly string[]): bool
     if (NONFICTION_CATEGORIES.has(lower.split('/')[0].trim())) sawNonfiction = true;
   }
   return sawNonfiction ? false : null;
-}
-
-// Gap-fill only: an existing non-empty value always wins, because Open
-// Library wrote it and it is the better source for that field. Returns the
-// patch (changed fields only), so an all-empty result means nothing to do.
-export function mergeMetadata(
-  existing: BookMetadata,
-  incoming: BookMetadata,
-): BookMetadataPatch {
-  const patch: BookMetadataPatch = {};
-  for (const field of METADATA_FIELDS) {
-    const current = existing[field];
-    const filled = Array.isArray(current) ? current.length > 0 : current !== '' && current !== null && current !== undefined;
-    if (filled) continue;
-    const next = incoming[field];
-    const hasValue = Array.isArray(next) ? next.length > 0 : next !== '' && next !== null && next !== undefined;
-    if (hasValue) setMetadataField(patch, field, next);
-  }
-  return patch;
-}
-
-function setMetadataField<K extends keyof BookMetadata>(
-  target: BookMetadataPatch,
-  field: K,
-  value: BookMetadata[K],
-): void {
-  target[field] = value;
 }
