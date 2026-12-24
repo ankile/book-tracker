@@ -314,4 +314,17 @@ test("keep-alive transport reuses sockets, retries once on a stale reused socket
     sendKeepAlivePost(url, "synthetic", payload, true, 90),
     /timed out/i,
   );
+
+  // Saturate all 4 agent sockets and confirm a 5th queued request rejects at its
+  // absolute deadline without waiting for an occupied socket to free up.
+  const blockers = Array.from({length: 4}, () =>
+    sendKeepAlivePost(url, "synthetic", payload, false, 400).catch(() => undefined),
+  );
+  const queuedStart = Date.now();
+  await assert.rejects(
+    sendKeepAlivePost(url, "synthetic", payload, false, 30),
+    /timed out/i,
+  );
+  assert.ok(Date.now() - queuedStart < 150, "queued request must abort at its deadline, not wait on saturated sockets");
+  await Promise.all(blockers);
 });

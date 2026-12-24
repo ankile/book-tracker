@@ -6,7 +6,7 @@ import { gzipSync } from 'node:zlib';
 
 // Vite's build manifest: every chunk with its static imports, so the code a
 // route loads before it can render is the static closure of its entries.
-interface ManifestChunk { file: string; imports?: string[]; dynamicImports?: string[]; isEntry?: boolean; name?: string; src?: string }
+interface ManifestChunk { file: string; imports?: string[]; dynamicImports?: string[]; css?: string[]; isEntry?: boolean; name?: string; src?: string }
 const manifest: Record<string, ManifestChunk> = JSON.parse(
   readFileSync('.svelte-kit/output/client/.vite/manifest.json', 'utf8')
 );
@@ -248,16 +248,47 @@ test('service worker precache keeps every app route closure and excludes admin/p
   const excludedPaths = new Set<string>(JSON.parse(`[${excludedMatch[1]}]`));
   assert.ok(excludedPaths.size >= 10, `expected admin/profile chunks excluded, got ${excludedPaths.size}`);
 
-  // Every non-admin, non-profile route closure must remain precached.
-  for (const [route, nodeKey] of Object.entries(routeNodes)) {
-    if (route === '/admin' || route.startsWith('/admin/') || route.startsWith('/profiles/')) continue;
-    for (const key of staticClosureKeys([...entryKeys, rootLayout, nodeKey])) {
-      const assetPath = `/${manifest[key].file}`;
-      assert.equal(excludedPaths.has(assetPath), false, `app route ${route} chunk ${assetPath} was excluded from SW precache`);
+  const appRouterPath = '.svelte-kit/generated/client-optimized/app.js';
+  const appRouter = readFileSync(appRouterPath, 'utf8');
+  const fullRoutes = [...appRouter.matchAll(/"([^"]+)": \[([^\n]+)\],?/g)];
+  const fullClosureAssets = (roots: Iterable<string>): Set<string> => {
+    const visited = new Set<string>();
+    const assets = new Set<string>();
+    const visit = (key: string) => {
+      if (visited.has(key)) return;
+      visited.add(key);
+      const chunk = manifest[key];
+      if (!chunk) return;
+      assets.add(`/${chunk.file}`);
+      for (const css of chunk.css ?? []) assets.add(`/${css}`);
+      for (const imp of chunk.imports ?? []) visit(imp);
+      if (key !== appRouterPath) {
+        for (const dyn of chunk.dynamicImports ?? []) visit(dyn);
+      }
+    };
+    for (const root of roots) visit(root);
+    return assets;
+  };
+
+  // Every non-admin, non-profile route closure (including nested layouts,
+  // dynamic imports, and CSS) must remain precached.
+  const keptRoots = new Set<string>([...entryKeys, rootLayout, '.svelte-kit/generated/client-optimized/nodes/1.js']);
+  const excludedRouteNodeFiles = new Set<string>();
+  for (const [, route, rawNodes] of fullRoutes) {
+    const isExcluded = route === '/admin' || route.startsWith('/admin/') || route.startsWith('/profiles/');
+    for (const [, node] of rawNodes.matchAll(/\b(\d+)\b/g)) {
+      const key = `.svelte-kit/generated/client-optimized/nodes/${node}.js`;
+      if (!manifest[key]) continue;
+      if (isExcluded) excludedRouteNodeFiles.add(`/${manifest[key].file}`);
+      else keptRoots.add(key);
     }
   }
-  // Admin routes must be excluded from precache.
-  const adminNode = routeNodes['/admin'];
-  assert.ok(adminNode, 'admin route node not found');
-  assert.equal(excludedPaths.has(`/${manifest[adminNode].file}`), true, '/admin node must be excluded from SW precache');
+  for (const assetPath of fullClosureAssets(keptRoots)) {
+    assert.equal(excludedPaths.has(assetPath), false, `app route asset ${assetPath} was excluded from SW precache`);
+  }
+  // Every /admin/** (including its layout node) and /profiles/** route node must be excluded.
+  assert.ok(excludedRouteNodeFiles.size >= 6, `expected admin/profile route nodes, got ${excludedRouteNodeFiles.size}`);
+  for (const nodeFile of excludedRouteNodeFiles) {
+    assert.equal(excludedPaths.has(nodeFile), true, `excluded route node ${nodeFile} was left in SW precache`);
+  }
 });

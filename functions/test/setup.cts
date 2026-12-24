@@ -45,6 +45,16 @@ function requestHost(input: unknown): string | null {
   return null;
 }
 
+function effectiveRequestHost(args: unknown[]): string | null {
+  const firstHost = requestHost(args[0]);
+  const second = args[1];
+  if (typeof second === "object" && second !== null && !(second instanceof URL)) {
+    const overrideHost = requestHost(second);
+    if (overrideHost !== null) return overrideHost;
+  }
+  return firstHost;
+}
+
 // Also guard raw node:http and node:https against non-loopback hosts so
 // keep-alive transports cannot accidentally reach external endpoints in tests.
 function guardRawHttp(mod: typeof http | typeof https, name: string): void {
@@ -53,7 +63,7 @@ function guardRawHttp(mod: typeof http | typeof https, name: string): void {
     configurable: true,
     writable: true,
     value: function guardedRequest(this: unknown, ...args: unknown[]) {
-      const host = requestHost(args[0]);
+      const host = effectiveRequestHost(args);
       if (host !== null && !isLoopbackHost(host)) {
         const target = `${name}://${host}`;
         unmockedFetches.push(target);

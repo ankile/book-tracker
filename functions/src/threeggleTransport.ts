@@ -169,12 +169,23 @@ function sendKeepAliveAttempt(
     const transport = isHttps ? https : http;
     let headersReceived = false;
     let settled = false;
+    let req: http.ClientRequest | undefined;
+    const onAbort = () => {
+      const reason =
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error("Threeggle request timed out.");
+      req?.destroy(reason);
+      finish(() => reject(reason));
+    };
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      signal.removeEventListener("abort", onAbort);
       fn();
     };
-    const req = transport.request(
+    signal.addEventListener("abort", onAbort, { once: true });
+    req = transport.request(
       url,
       {
         method: "POST",
