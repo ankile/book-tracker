@@ -24,7 +24,6 @@ const EXPORT_GROUPS = [
   "booksapi",
   "catalog",
   "telemetry",
-  "toggl",
   "timetracking",
   "liveactivity",
   "publicweb",
@@ -255,7 +254,6 @@ if (shouldExport("auth")) exports.auth = require("./appleAuth");
 if (shouldExport("booksapi")) exports.booksapi = require("./booksapi");
 if (shouldExport("catalog")) exports.catalog = require("./catalogEndpoints");
 if (shouldExport("telemetry")) exports.telemetry = require("./telemetry");
-if (shouldExport("toggl")) exports.toggl = require("./toggl");
 if (shouldExport("timetracking")) exports.timetracking = require("./timeTracking");
 if (shouldExport("liveactivity")) exports.liveactivity = require("./liveActivity");
 if (shouldExport("publicweb")) {

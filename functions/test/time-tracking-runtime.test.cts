@@ -11,7 +11,7 @@ const {randomUUID}: typeof import("node:crypto") = require("node:crypto");
 // lib/functions/src/index.js calls initializeApp, so it loads before any module that
 // opens Firestore at import time.
 const deployed: Deployed = require("../lib/functions/src");
-const {getFirestore}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
+const {FieldValue, getFirestore, Timestamp}: typeof import("firebase-admin/firestore") = require("firebase-admin/firestore");
 const {logger}: typeof import("firebase-functions") = require("firebase-functions");
 const {
   claimV2,
@@ -1293,4 +1293,188 @@ test("acceptAndDeliver propagates coldStart identically to accept_timing and que
     assert.equal(queueLog[1].coldStart, coldStart);
     t.mock.reset();
   }
+});
+
+// Connection activation & credential lifecycle tests ported from the retired
+// legacy toggl-savetoken/cleartoken suite onto the live timetracking-connect API.
+interface ConnectionRef {
+  path: string;
+  id: string;
+  get(): Promise<FakeSnapshot & {ref: ConnectionRef}>;
+  set(value: Data): Promise<void>;
+  delete(): Promise<void>;
+}
+
+function installConnectionStore(t: TestContext) {
+  const values = new Map<string, Data>([
+    [`users/${uid}`, {uid, email: "owner@example.test"}],
+    [`users/${uid}/timerLifecycle/current`, {version: 1, state: "idle", cleared: null}],
+  ]);
+  const credentials = new Map<string, Data>();
+  const writes: string[] = [];
+  let staged: () => void = () => {};
+  function reference(path: string, secret = false): ConnectionRef {
+    const map = secret ? credentials : values;
+    const ref: ConnectionRef = {
+      path,
+      id: path.split("/").at(-1) ?? path,
+      get: async () => {
+        const value = map.get(path);
+        return {
+          id: path.split("/").at(-1) ?? path,
+          exists: value !== undefined,
+          data: () => value,
+          get: (field: string) => value?.[field],
+          ref,
+        };
+      },
+      set: async (value) => {
+        map.set(path, value);
+        writes.push(`${secret ? "secret:" : ""}${path}`);
+        if (secret) staged();
+      },
+      delete: async () => {
+        map.delete(path);
+        writes.push(`delete:${secret ? "secret:" : ""}${path}`);
+      },
+    };
+    return ref;
+  }
+  t.mock.method(db, "doc", (path: string) => reference(path));
+  t.mock.method(secrets, "doc", (path: string) => reference(path, true));
+  t.mock.method(db, "collection", (path: string) => {
+    const queryRef = {
+      where: () => queryRef,
+      limit: () => queryRef,
+      get: async () => ({size: 0, empty: true, docs: []}),
+      path,
+    };
+    return queryRef;
+  });
+  t.mock.method(db, "runTransaction", async (work: (tx: unknown) => Promise<unknown>) => {
+    const changes: Array<() => void> = [];
+    const result = await work({
+      get: async (ref: {get(): Promise<unknown>}) => ref.get(),
+      set: (ref: ConnectionRef, value: Data) =>
+        changes.push(() => { values.set(ref.path, value); writes.push(ref.path); }),
+      update: (ref: ConnectionRef, patch: Data) =>
+        changes.push(() => {
+          const value = {...values.get(ref.path)};
+          for (const [key, next] of Object.entries(patch)) {
+            if (next instanceof FieldValue && next.isEqual(FieldValue.delete())) delete value[key];
+            else value[key] = next;
+          }
+          values.set(ref.path, value);
+          writes.push(ref.path);
+        }),
+    });
+    changes.forEach((apply) => apply());
+    return result;
+  });
+  return {values, credentials, writes, onStage(callback: () => void) { staged = callback; }};
+}
+
+function mockTogglConnectionResponses(t: TestContext) {
+  t.mock.method(global, "fetch", async (url: string | URL | Request) =>
+    String(url).endsWith("/me")
+      ? new Response(JSON.stringify({id: 9}), {status: 200})
+      : new Response(JSON.stringify([{id: 7, workspace_id: 6, name: "Reading"}]), {status: 200}));
+}
+
+function hasError(error: unknown, code: string, message?: RegExp): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === code &&
+    (message === undefined || ("message" in error && typeof error.message === "string" && message.test(error.message)));
+}
+
+test("connect stages credentials before activating a new Toggl revision and never writes the token to the user doc", async (t) => {
+  const store = installConnectionStore(t);
+  mockTogglConnectionResponses(t);
+  const result = await deployed.timetracking.connect.run(
+    {provider: "toggl", token: "valid-token", expectedRevision: "legacy"},
+    verified,
+  ) as {connection: Connection};
+  assert.equal(result.connection.provider, "toggl");
+  assert.equal(result.connection.accountId, "9");
+  assert.equal(result.connection.workspaceId, 6);
+  assert.equal(result.connection.projectId, 7);
+  const user = store.values.get(`users/${uid}`);
+  assert.ok(user);
+  assert.equal(store.credentials.get(`timeTrackingTokens/${uid}/revisions/${result.connection.revision}`)?.apiToken, "valid-token");
+  assert.ok(store.writes.findIndex((path) => path.startsWith("secret:")) < store.writes.lastIndexOf(`users/${uid}`));
+  assert.equal(JSON.stringify(user).includes("valid-token"), false);
+});
+
+test("connect refuses unverified accounts before touching credentials or quota", async (t) => {
+  const store = installConnectionStore(t);
+  await assert.rejects(
+    deployed.timetracking.connect.run({provider: "toggl", token: "valid-token", expectedRevision: "legacy"}, {auth: {uid, token: {}}}),
+    (error) => hasError(error, "failed-precondition", /Verify your email/),
+  );
+  assert.equal(store.writes.length, 0);
+});
+
+test("connect rate-limits connection validation before making outbound calls", async (t) => {
+  const store = installConnectionStore(t);
+  store.values.set(`users/${uid}/functionQuotas/timeTrackingConnection`, {windowStartedAt: Timestamp.now(), count: 10});
+  await assert.rejects(
+    deployed.timetracking.connect.run({provider: "toggl", token: "valid-token", expectedRevision: "legacy"}, verified),
+    (error) => hasError(error, "resource-exhausted"),
+  );
+  assert.equal(store.credentials.size, 0);
+});
+
+test("connect in the Functions emulator initializes a deterministic Toggl project without outbound fetch", async (t) => {
+  const previous = process.env.FUNCTIONS_EMULATOR;
+  process.env.FUNCTIONS_EMULATOR = "true";
+  t.after(() => {
+    if (previous === undefined) delete process.env.FUNCTIONS_EMULATOR;
+    else process.env.FUNCTIONS_EMULATOR = previous;
+  });
+  t.mock.method(global, "fetch", async () => { throw new Error("The Functions emulator must not make an outbound fetch."); });
+  const store = installConnectionStore(t);
+  const result = await deployed.timetracking.connect.run(
+    {provider: "toggl", token: "snapshot-token", expectedRevision: "legacy"},
+    verified,
+  ) as {connection: Connection};
+  assert.equal(result.connection.provider, "toggl");
+  assert.equal(result.connection.workspaceId, 900001);
+  assert.equal(result.connection.projectId, 900002);
+  assert.equal(store.credentials.size, 1);
+});
+
+test("disconnect changes the default database revision before removing the old credential", async (t) => {
+  const store = installConnectionStore(t);
+  store.values.set(`users/${uid}`, {
+    uid,
+    toggl: {workspaceId: 3, projectId: 4},
+    timeTracking: {provider: "toggl", revision: "old", accountId: "9", workspaceId: 3, projectId: 4},
+  });
+  store.credentials.set(`timeTrackingTokens/${uid}/revisions/old`, {apiToken: "token"});
+  const result = await deployed.timetracking.connect.run({provider: "none", expectedRevision: "old"}, verified) as {connection: Connection};
+  assert.equal(result.connection.provider, "none");
+  assert.equal(store.credentials.size, 0);
+  assert.ok(store.writes.indexOf(`users/${uid}`) < store.writes.indexOf(`delete:secret:timeTrackingTokens/${uid}/revisions/old`));
+});
+
+test("a token staged during account deletion is removed without activating it", async (t) => {
+  const store = installConnectionStore(t);
+  mockTogglConnectionResponses(t);
+  store.onStage(() => store.values.set(`users/${uid}`, {uid, deletedAt: Timestamp.now()}));
+  await assert.rejects(
+    deployed.timetracking.connect.run({provider: "toggl", token: "valid-token", expectedRevision: "legacy"}, verified),
+    (error) => hasError(error, "failed-precondition", /deleted/),
+  );
+  assert.equal(store.credentials.size, 0);
+});
+
+test("a running timer prevents disconnect and retains the credential", async (t) => {
+  const store = installConnectionStore(t);
+  store.values.set(`users/${uid}`, {uid, toggl: {workspaceId: 3, projectId: 4}});
+  store.values.set(`users/${uid}/timerLifecycle/current`, {version: 1, state: "starting"});
+  store.credentials.set(`togglTokens/${uid}`, {apiToken: "token"});
+  await assert.rejects(
+    deployed.timetracking.connect.run({provider: "none", expectedRevision: "legacy"}, verified),
+    (error) => hasError(error, "failed-precondition", /Stop your timer/),
+  );
+  assert.equal(store.credentials.size, 1);
 });

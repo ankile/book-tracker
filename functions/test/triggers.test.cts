@@ -77,10 +77,6 @@ interface FunctionsBundle {
     retry: DeployedFunction;
     syncqueue: DeployedFunction;
   };
-  toggl: {
-    cleartoken: DeployedFunction;
-    savetoken: DeployedFunction;
-  };
 }
 type Write = [
   ref: object,
@@ -114,7 +110,6 @@ test("preserves the deployed function export names", () => {
     "syncsharingsettingprojection",
     "telemetry",
     "timetracking",
-    "toggl",
   ]);
   assert.deepEqual(Object.keys(functions.liveactivity).sort(), ["registerdevice", "report", "sync"]);
   assert.deepEqual(Object.keys(functions.admin).sort(), [
@@ -133,12 +128,6 @@ test("preserves the deployed function export names", () => {
   ]);
   assert.deepEqual(Object.keys(functions.telemetry), ["reportissue"]);
   assert.deepEqual(Object.keys(functions.timetracking).sort(), ["accept","acknowledge","acknowledgelegacy","clear","connect","context","inspect","replace","retry","sweep","syncqueue"]);
-  // The v1 timer functions (start, stop, clearstopping, syncqueue) are
-  // retired; every timer runs through timetracking-*.
-  assert.deepEqual(Object.keys(functions.toggl).sort(), [
-    "cleartoken",
-    "savetoken",
-  ]);
 });
 
 test("keeps every function in europe-west1 on its required generation", () => {
@@ -158,8 +147,6 @@ test("keeps every function in europe-west1 on its required generation", () => {
     functions.catalog.setwordestimate,
     functions.catalog.workreaders,
     functions.telemetry.reportissue,
-    functions.toggl.savetoken,
-    functions.toggl.cleartoken,
   ];
   for (const deployedFunction of gen1Functions) {
     assert.equal(deployedFunction.__endpoint.platform, "gcfv1");
@@ -883,18 +870,6 @@ test("binds the migrated Runtime Config secret only to booksapi", () => {
     functions.booksapi.lookupisbn.__endpoint.httpsTrigger,
     undefined,
   );
-  for (const togglFunction of Object.values(functions.toggl)) {
-    assert.equal(
-      togglFunction.__endpoint.secretEnvironmentVariables,
-      undefined,
-    );
-  }
-  for (const callable of [
-    functions.toggl.savetoken,
-    functions.toggl.cleartoken,
-  ]) {
-    assert.notEqual(callable.__endpoint.callableTrigger, undefined);
-  }
 });
 
 test("the emulator fixture covers every bound secret with loopback-only data", () => {
@@ -941,7 +916,6 @@ test("the emulator fixture covers every bound secret with loopback-only data", (
     functions.syncsharingsettingprojection,
     functions.publicweb,
     functions.telemetry.reportissue,
-    ...Object.values(functions.toggl),
     ...Object.values(functions.liveactivity),
   ];
   const boundKeys = deployedFunctions.flatMap((deployedFunction) =>
@@ -1003,8 +977,6 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "catalog.ensureauthors": functions.catalog.ensureauthors,
     "catalog.workreaders": functions.catalog.workreaders,
     "telemetry.reportissue": functions.telemetry.reportissue,
-    "toggl.savetoken": functions.toggl.savetoken,
-    "toggl.cleartoken": functions.toggl.cleartoken,
     "timetracking.accept": functions.timetracking.accept,
     "timetracking.acknowledge": functions.timetracking.acknowledge,
     "timetracking.acknowledgelegacy": functions.timetracking.acknowledgelegacy,
@@ -1115,8 +1087,6 @@ test("runs every function as its dedicated least-privilege identity", () => {
     "functions.catalog.search": 10,
     "functions.catalog.workreaders": 10,
     "functions.telemetry.reportissue": 10,
-    "functions.toggl.savetoken": 10,
-    "functions.toggl.cleartoken": 10,
     "functions.createUserDocument": 10,
     "functions.deleteUserDocument": 10,
     "functions.timetracking.accept": 10,

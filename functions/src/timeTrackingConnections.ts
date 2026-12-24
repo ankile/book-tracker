@@ -184,7 +184,6 @@ export async function activateConnection(
     projectId?: string | number;
     expectedRevision: string;
     repair?: boolean;
-    legacyInitialize?: boolean;
   },
 ): Promise<Connection> {
   if (
@@ -273,11 +272,6 @@ export async function activateConnection(
       const user = await tx.get(db.doc(`users/${uid}`));
       assertLiveAccount(user.exists, user.get("deletedAt"));
       const current = effectiveConnection(user.data());
-      if (input.legacyInitialize && user.get("timeTracking") !== undefined)
-        throw new HttpsError(
-          "failed-precondition",
-          "Use the current settings page to change this connection.",
-        );
       if (current.revision !== input.expectedRevision)
         throw new HttpsError(
           "failed-precondition",

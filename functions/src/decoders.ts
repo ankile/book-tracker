@@ -171,19 +171,6 @@ export function decodeEmptyCallableRequest(
   exactKeys(decoded, [], "request data", fail);
 }
 
-export interface SaveTokenRequest {
-  token: string;
-}
-
-export function decodeSaveTokenRequest(
-  value: unknown,
-  fail: DecodeFailure = throwDecodeError,
-): SaveTokenRequest {
-  const decoded = record(value, "request data", fail);
-  exactKeys(decoded, ["token"], "request data", fail);
-  return {token: string(decoded.token, "token", fail, 500)};
-}
-
 export interface IsbnLookupRequest {
   isbn: string;
 }

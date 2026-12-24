@@ -9,8 +9,8 @@ interface Runnable {
 }
 interface Deployed {
   booksapi: {lookupisbn: Runnable};
-  toggl: {
-    savetoken: Runnable;
+  timetracking: {
+    connect: Runnable;
   };
 }
 
@@ -20,13 +20,6 @@ const deployed: Deployed = require("../lib/functions/src");
 const authContext = {auth: {uid: "owner", token: {email_verified: true}}};
 
 test("callable request decoders reject malformed and extra fields", () => {
-  assert.deepEqual(decoders.decodeSaveTokenRequest({token: "abc"}), {
-    token: "abc",
-  });
-  assert.throws(
-    () => decoders.decodeSaveTokenRequest({token: "abc", uid: "other"}),
-    /unexpected field "uid"/,
-  );
   assert.throws(
     () => decoders.decodeIsbnLookupRequest({isbn: "978000000000x"}),
     /checksum-valid ISBN-13/,
@@ -673,7 +666,7 @@ test("malformed callable data is rejected before external requests", async (t) =
   });
 
   await assert.rejects(
-    deployed.toggl.savetoken.run({token: ""}, authContext),
+    deployed.timetracking.connect.run({provider: "invalid"}, authContext),
     (error) => hasCode(error, "invalid-argument"),
   );
   await assert.rejects(

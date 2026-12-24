@@ -50,9 +50,9 @@ test('only dev builds use the App Check debug token, sourced from the environmen
 // checked for the option in its own runWith.
 // Eight on master plus catalog.search, catalog.create, catalog.ensureauthors,
 // catalog.workreaders and catalog.setwordestimate, which share one runWith
-// chain in catalog.ts. The v1 toggl start, stop and clearstopping
-// callables are retired; auth.applenative is the newest.
-const CALLABLE_COUNT = 23;
+// chain in catalog.ts. All v1 toggl callables are retired; auth.applenative
+// is the newest.
+const CALLABLE_COUNT = 21;
 
 function callableChains(): { file: string; chain: string }[] {
   const dir = 'functions/src';
