@@ -45,33 +45,45 @@ function requestHost(input: unknown): string | null {
   return null;
 }
 
-function effectiveRequestHost(args: unknown[]): string | null {
-  const firstHost = requestHost(args[0]);
-  const second = args[1];
-  if (typeof second === "object" && second !== null && !(second instanceof URL)) {
-    const overrideHost = requestHost(second);
-    if (overrideHost !== null) return overrideHost;
-  }
-  return firstHost;
+function stripPort(raw: string): string {
+  // Preserve bracketed IPv6 literals while stripping a trailing :port.
+  return raw.startsWith("[") ? raw.replace(/\]:\d+$/, "]") : raw.replace(/:\d+$/, "");
 }
 
-// Also guard raw node:http and node:https against non-loopback hosts so
-// keep-alive transports cannot accidentally reach external endpoints in tests.
+function effectiveRequestHost(args: unknown[]): string | null {
+  const first = args[0];
+  if (typeof first === "string" || first instanceof URL) {
+    const urlHost = requestHost(first);
+    const second = args[1];
+    if (typeof second === "object" && second !== null && !(second instanceof URL)) {
+      const override = (second as {hostname?: unknown}).hostname;
+      if (typeof override === "string" && override.length > 0) return stripPort(override);
+    }
+    return urlHost;
+  }
+  return requestHost(first);
+}
+
+// Also guard raw node:http and node:https (request and get) against
+// non-loopback hosts so keep-alive transports cannot accidentally reach
+// external endpoints in tests.
 function guardRawHttp(mod: typeof http | typeof https, name: string): void {
-  const originalRequest = mod.request;
-  Object.defineProperty(mod, "request", {
-    configurable: true,
-    writable: true,
-    value: function guardedRequest(this: unknown, ...args: unknown[]) {
-      const host = effectiveRequestHost(args);
-      if (host !== null && !isLoopbackHost(host)) {
-        const target = `${name}://${host}`;
-        unmockedFetches.push(target);
-        throw new Error(`Network access is disabled in Functions unit tests (${name}.request ${target}).`);
-      }
-      return Reflect.apply(originalRequest, this, args);
-    },
-  });
+  for (const method of ["request", "get"] as const) {
+    const original = mod[method];
+    Object.defineProperty(mod, method, {
+      configurable: true,
+      writable: true,
+      value: function guardedRequest(this: unknown, ...args: unknown[]) {
+        const host = effectiveRequestHost(args);
+        if (host !== null && !isLoopbackHost(host)) {
+          const target = `${name}://${host}`;
+          unmockedFetches.push(target);
+          throw new Error(`Network access is disabled in Functions unit tests (${name}.${method} ${target}).`);
+        }
+        return Reflect.apply(original, this, args);
+      },
+    });
+  }
 }
 guardRawHttp(http, "http");
 guardRawHttp(https, "https");

@@ -139,6 +139,24 @@ test("a fetch outside any test fails the run", () => {
   assert.match(result.output, /Unmocked network fetch: https:\/\/api\.track\.toggl\.com\/api\/v9\/me/);
 });
 
+test("raw http and https request/get block non-loopback destinations including host/hostname edge cases", () => {
+  const result = runUnderSetup(`
+    const assert = require("node:assert/strict");
+    const http = require("node:http");
+    const https = require("node:https");
+    const test = require("node:test");
+    test("blocks external raw requests", () => {
+      assert.throws(() => http.request("http://external.invalid/", {host: "127.0.0.1"}), /Network access is disabled/);
+      assert.throws(() => https.request(new URL("https://external.invalid/"), {host: "localhost"}), /Network access is disabled/);
+      assert.throws(() => http.request("http://127.0.0.1/", {hostname: "external.invalid"}), /Network access is disabled/);
+      assert.throws(() => http.get("http://external.invalid/"), /Network access is disabled/);
+      assert.throws(() => https.get("https://external.invalid/"), /Network access is disabled/);
+    });
+  `);
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Unmocked network fetch: http:\/\/external\.invalid, https:\/\/external\.invalid, http:\/\/external\.invalid, http:\/\/external\.invalid, https:\/\/external\.invalid/);
+});
+
 test("the preload replaces a hostile environment before bundle initialization", () => {
   const childScript = `
     const assert = require("node:assert/strict");
