@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BookUpdateView } from '../src/lib/interfaces/reading.ts';
+import { paceIndex } from '../src/lib/utils/paceEstimate.ts';
 import {
   budgetQueryStart,
   chunkPlanWrites,
   dailyBudget,
-  entryEffort,
+  entryEffortFromIndex,
   orderQueue,
   planMaterialize,
   planMove,
@@ -87,8 +88,8 @@ const NO_ESTIMATES = new Map();
 const paceBook = (id: string, pagesRead: number, timeRead: number) => ({ id, authorIds: [], fiction: null, pagesRead, timeRead });
 
 test('effort multiplies remaining pages by the manual pace, else the automatic one', () => {
-  const library = [paceBook('other', 100, 200)];
-  const automatic = entryEffort({ ...paceBook('a', 0, 0), pageCount: 300, currentPage: 100, manualMinutesPerPage: null }, library, NO_ESTIMATES);
+  const index = paceIndex([paceBook('other', 100, 200)], NO_ESTIMATES);
+  const automatic = entryEffortFromIndex({ ...paceBook('a', 0, 0), pageCount: 300, currentPage: 100, manualMinutesPerPage: null }, index);
   assert.deepEqual(automatic, {
     remainingPages: 200,
     automaticPace: { minutesPerPage: 2, source: 'library' },
@@ -96,7 +97,7 @@ test('effort multiplies remaining pages by the manual pace, else the automatic o
     source: 'library',
     remainingMinutes: 400,
   });
-  const manual = entryEffort({ ...paceBook('a', 0, 0), pageCount: 300, currentPage: 100, manualMinutesPerPage: 3.5 }, library, NO_ESTIMATES);
+  const manual = entryEffortFromIndex({ ...paceBook('a', 0, 0), pageCount: 300, currentPage: 100, manualMinutesPerPage: 3.5 }, index);
   assert.equal(manual.minutesPerPage, 3.5);
   assert.equal(manual.source, 'manual');
   assert.equal(manual.remainingMinutes, 700);
@@ -104,15 +105,16 @@ test('effort multiplies remaining pages by the manual pace, else the automatic o
 });
 
 test('effort is unknown without a page count or without any pace', () => {
-  const noPages = entryEffort({ ...paceBook('a', 0, 0), pageCount: null, currentPage: 0, manualMinutesPerPage: null }, [paceBook('o', 10, 10)], NO_ESTIMATES);
+  const noPages = entryEffortFromIndex({ ...paceBook('a', 0, 0), pageCount: null, currentPage: 0, manualMinutesPerPage: null }, paceIndex([paceBook('o', 10, 10)], NO_ESTIMATES));
   assert.equal(noPages.remainingPages, null);
   assert.equal(noPages.remainingMinutes, null);
-  const noPace = entryEffort({ ...paceBook('a', 0, 0), pageCount: 100, currentPage: 0, manualMinutesPerPage: null }, [], NO_ESTIMATES);
+  const emptyIndex = paceIndex([], NO_ESTIMATES);
+  const noPace = entryEffortFromIndex({ ...paceBook('a', 0, 0), pageCount: 100, currentPage: 0, manualMinutesPerPage: null }, emptyIndex);
   assert.equal(noPace.remainingPages, 100);
   assert.equal(noPace.minutesPerPage, null);
   assert.equal(noPace.remainingMinutes, null);
   // A manual estimate stands in for a missing automatic pace.
-  const manual = entryEffort({ ...paceBook('a', 0, 0), pageCount: 100, currentPage: 0, manualMinutesPerPage: 2 }, [], NO_ESTIMATES);
+  const manual = entryEffortFromIndex({ ...paceBook('a', 0, 0), pageCount: 100, currentPage: 0, manualMinutesPerPage: 2 }, emptyIndex);
   assert.equal(manual.remainingMinutes, 200);
 });
 

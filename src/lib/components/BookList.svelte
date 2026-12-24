@@ -610,9 +610,6 @@
     .text-right {
       margin: -0.2em;
     }
-
-    @media only screen and (max-width: 370px) {
-    }
   }
 </style>
 

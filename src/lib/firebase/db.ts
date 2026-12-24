@@ -13,7 +13,6 @@ import {
   deleteField,
   getDoc,
   getDocFromCache,
-  getDocsFromServer,
   runTransaction,
   writeBatch,
   arrayUnion,

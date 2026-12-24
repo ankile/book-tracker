@@ -9,7 +9,6 @@
     primaryAction?: () => void;
     primaryDisabled?: boolean;
     primaryText?: string;
-    secondaryText?: string;
     hideSecondary?: boolean;
     onclose: () => void;
     children: Snippet;
@@ -21,7 +20,6 @@
     primaryAction = undefined,
     primaryDisabled = false,
     primaryText = "Do it!",
-    secondaryText = "Close",
     hideSecondary = false,
     onclose,
     children
@@ -147,7 +145,7 @@
       <div class="divider"></div>
       <div class="buttons">
         {#if !hideSecondary}
-          <Button type="button" onclick={close}>{secondaryText}</Button>
+          <Button type="button" onclick={close}>Close</Button>
         {/if}
         {#if primaryAction}
           <Button primary type="submit" disabled={primaryDisabled}>{primaryText}</Button>

@@ -35,17 +35,6 @@ export function nbCoverCandidate(urn: string): string {
   return urn ? `https://www.nb.no/services/image/resolver/${urn}_C1/full/0,400/0/native.jpg` : '';
 }
 
-// MODS genres come from a separate request; pass [] when not fetched.
-export interface NbItem {
-  metadata?: {
-    title?: string;
-    creators?: string[];
-    pageCount?: number;
-    originInfo?: { publisher?: string; issued?: string };
-    identifiers?: { urn?: string };
-  };
-}
-
 export interface NbBookLookupResult extends BookLookupResult {
   urn: string;
 }

@@ -7,7 +7,6 @@
 
   interface Props {
     data?: BarDatum[];
-    plotHeight?: number;
     formatTick?: (value: number) => string;
     ariaLabel: string;
   }
@@ -21,7 +20,6 @@
   // (24 hours, 68 months); tooltip is the full readout for that bar.
   let {
     data = [],
-    plotHeight = 140,
     formatTick = (value) => value.toLocaleString(),
     ariaLabel,
   }: Props = $props();
@@ -175,7 +173,7 @@
        The bars themselves are out of the tab order (mouse/touch tooltips
        only) — the sr-only table below is the non-pointer channel, and ~99
        bar tab stops on the page would bury every real control. -->
-  <div class="plot" style="height: {plotHeight}px" role="group" aria-label={ariaLabel}>
+  <div class="plot" style="height: 140px" role="group" aria-label={ariaLabel}>
     {#each ticks as tick}
       <div class="gridline" style="bottom: {(tick / niceMax) * 100}%">
         <span class="tick">{formatTick(tick)}</span>

@@ -50,8 +50,6 @@ import type {
   TimerInterval,
 } from "../../shared/timeTracking";
 import type {
-  TimeTrackingEntry,
-  TimeTrackingFailure,
   TimeTrackingHttpResult,
   TimeTrackingWriteResponse,
   TimeTrackingResponse,
@@ -1077,13 +1075,6 @@ export function projectedQueueFailure(item: QueueV2): {
         ? [item.intent.remote.entryKey]
         : [],
   };
-}
-export function conflictEntries(
-  response: TimeTrackingFailure,
-): TimeTrackingEntry[] {
-  return response.error.details && "entries" in response.error.details
-    ? response.error.details.entries
-    : [];
 }
 
 // Which recorded outcomes are operational failures worth an issue. A start

@@ -137,14 +137,6 @@ export function entryEffortFromIndex(
   };
 }
 
-export function entryEffort(
-  book: EffortBook,
-  library: readonly PaceBook[],
-  estimates: WordEstimates,
-): PlanEffort {
-  return entryEffortFromIndex(book, paceIndex(library, estimates));
-}
-
 // ---------------------------------------------------------------------------
 // Schedule
 

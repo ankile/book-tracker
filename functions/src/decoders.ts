@@ -184,24 +184,6 @@ export function decodeSaveTokenRequest(
   return {token: string(decoded.token, "token", fail, 500)};
 }
 
-export interface BookCallableRequest {
-  bookId: string;
-}
-
-export function decodeBookCallableRequest(
-  value: unknown,
-  fail: DecodeFailure = throwDecodeError,
-): BookCallableRequest {
-  const decoded = record(value, "request data", fail);
-  exactKeys(decoded, ["bookId"], "request data", fail);
-  const bookId = string(decoded.bookId, "bookId", fail, 1500);
-  if (bookId === "." || bookId === ".." || bookId.includes("/") ||
-      Buffer.byteLength(bookId, "utf8") > 1500) {
-    fail("bookId must be one Firestore document id.");
-  }
-  return {bookId};
-}
-
 export interface IsbnLookupRequest {
   isbn: string;
 }
@@ -1368,51 +1350,6 @@ export function decodeProfileDiscoveryMarker(
   };
 }
 
-export interface TogglConfig {
-  apiToken: string;
-  workspaceId: number;
-  projectId: number;
-}
-
-export function decodeTogglConfig(
-  value: unknown,
-  fail: DecodeFailure = throwDecodeError,
-): TogglConfig {
-  const decoded = record(value, "Toggl configuration", fail);
-  return {
-    apiToken: string(decoded.apiToken, "Toggl API token", fail, 500),
-    workspaceId: positiveInteger(
-      decoded.workspaceId,
-      "Toggl workspace id",
-      fail,
-    ),
-    projectId: positiveInteger(decoded.projectId, "Toggl project id", fail),
-  };
-}
-
-export type ActiveTimer =
-  | {start: string; operationId?: string}
-  | {entryId: number; start: string}
-  | {
-      state: "starting";
-      operationId: string;
-      start: string;
-      claimedAt: Timestamp;
-    }
-  | {
-      state: "outcome-unknown";
-      operationId: string;
-      start: string;
-      claimedAt: Timestamp;
-      error: string;
-    }
-  | {
-      state: "stopping";
-      entryId: number;
-      start: string;
-      queueId: string;
-    };
-
 export type ActiveTimerClaim =
   | {version: 1; state: "local"; bookId: string; operationId: string; start: string}
   | {version: 1; state: "remote"; bookId: string; entryId: number; start: string}
@@ -1423,69 +1360,6 @@ export type ActiveTimerClaim =
 export type TimerClaim =
   | ActiveTimerClaim
   | {version: 1; state: "idle"; cleared: ActiveTimerClaim | null};
-
-export interface BookForTimer {
-  title: string;
-  activeTimer: ActiveTimer | null;
-}
-
-function decodeActiveTimer(
-  value: unknown,
-  fail: DecodeFailure,
-): ActiveTimer {
-  const decoded = record(value, "active timer", fail);
-  if (decoded.state === "stopping") {
-    exactKeys(decoded, ["state", "entryId", "start", "queueId"], "active timer", fail);
-    return {
-      state: "stopping",
-      entryId: positiveInteger(decoded.entryId, "active timer entry id", fail),
-      start: isoTimestamp(decoded.start, "active timer start", fail),
-      queueId: string(decoded.queueId, "active timer queue id", fail, 600),
-    };
-  }
-  if (decoded.state === "starting" || decoded.state === "outcome-unknown") {
-    const outcomeUnknown = decoded.state === "outcome-unknown";
-    exactKeys(
-      decoded,
-      ["state", "operationId", "start", "claimedAt", ...(outcomeUnknown ?
-        ["error"] : [])],
-      "active timer",
-      fail,
-    );
-    const common = {
-      operationId: string(
-        decoded.operationId,
-        "active timer operation id",
-        fail,
-        100,
-      ),
-      start: isoTimestamp(decoded.start, "active timer start", fail),
-      claimedAt: firestoreTimestamp(
-        decoded.claimedAt,
-        "active timer claim time",
-        fail,
-      ),
-    };
-    if (!outcomeUnknown) return {state: "starting", ...common};
-    return {
-      state: "outcome-unknown",
-      ...common,
-      error: string(decoded.error, "active timer error", fail, 1000),
-    };
-  }
-  exactKeys(decoded, ["entryId", "operationId", "start"], "active timer", fail);
-  const start = isoTimestamp(decoded.start, "active timer start", fail);
-  if (decoded.entryId === undefined) {
-    return decoded.operationId === undefined ? {start} : {
-      start,
-      operationId: string(decoded.operationId, "active timer operation id", fail, 100),
-    };
-  }
-  return {
-    entryId: positiveInteger(decoded.entryId, "active timer entry id", fail),
-    start,
-  };
-}
 
 export function decodeTimerClaim(
   value: unknown,
@@ -1559,26 +1433,6 @@ export function decodeTimerClaim(
   return fail("Timer claim state must be idle, local, remote, starting, stopping, or outcome-unknown.");
 }
 
-export function decodeActiveTimerFromBook(
-  value: unknown,
-  fail: DecodeFailure = throwDecodeError,
-): ActiveTimer | null {
-  const decoded = record(value, "book", fail);
-  return decoded.activeTimer === null || decoded.activeTimer === undefined ?
-    null : decodeActiveTimer(decoded.activeTimer, fail);
-}
-
-export function decodeBookForTimer(
-  value: unknown,
-  fail: DecodeFailure = throwDecodeError,
-): BookForTimer {
-  const decoded = record(value, "book", fail);
-  return {
-    title: string(decoded.title, "book title", fail, 500),
-    activeTimer: decodeActiveTimerFromBook(decoded, fail),
-  };
-}
-
 export interface TogglProject {
   id: number;
   workspaceId: number;
@@ -1618,18 +1472,6 @@ export function decodeStartedTogglEntry(
     id: positiveInteger(decoded.id, "Toggl entry id", fail),
     start: isoTimestamp(decoded.start, "Toggl entry start", fail),
   };
-}
-
-export function decodeStoppedTogglDuration(
-  value: unknown,
-  fail: DecodeFailure = throwDecodeError,
-): number {
-  const decoded = record(value, "Toggl stop response", fail);
-  const duration = finiteNumber(decoded.duration, "Toggl entry duration", fail);
-  if (!Number.isInteger(duration) || duration < 0) {
-    fail("Toggl entry duration must be a non-negative integer.");
-  }
-  return duration;
 }
 
 export function decodeTogglTimerEntry(value: unknown): StartedTogglEntry & { duration: number } {
@@ -1950,7 +1792,6 @@ export interface StoredIssue {
   code: string | null;
   message: string;
   uid: string | null;
-  detailEmail: string | null;
 }
 
 export function decodeStoredIssue(value: unknown): StoredIssue | null {
@@ -1967,14 +1808,12 @@ export function decodeStoredIssue(value: unknown): StoredIssue | null {
   if (value.uid !== null && value.uid !== undefined &&
       (typeof value.uid !== "string" || value.uid.length === 0 ||
        value.uid.length > 128)) return null;
-  let detailEmail: string | null = null;
   if (value.detail !== null && value.detail !== undefined) {
     if (!isRecord(value.detail)) return null;
     if (Object.keys(value.detail).some((key) => key !== "email")) return null;
     if (value.detail.email !== undefined &&
         (typeof value.detail.email !== "string" ||
          value.detail.email.length > 320)) return null;
-    detailEmail = value.detail.email ?? null;
   }
   return {
     createdAt: value.createdAt,
@@ -1983,7 +1822,6 @@ export function decodeStoredIssue(value: unknown): StoredIssue | null {
     code: value.code ?? null,
     message: value.message,
     uid: value.uid ?? null,
-    detailEmail,
   };
 }
 

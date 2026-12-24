@@ -33,21 +33,6 @@ const GENERIC_SUBJECTS = new Set([
   'non fiction',
 ]);
 
-// Returns { title, authorNames, pageCount, ...metadata fields }. The first
-// three are lookup conveniences for the modal; the migration reads only the
-// metadata fields (title/pageCount are user-owned on existing books).
-// coverUrl stores the -M size; -S/-L are the same URL with the suffix
-// swapped, so one stored URL serves every display size.
-export interface OpenLibraryBookRecord {
-  title?: string;
-  authors?: { name: string }[];
-  number_of_pages?: number;
-  cover?: { small?: string; medium?: string; large?: string };
-  publishers?: { name: string }[];
-  publish_date?: string;
-  subjects?: { name: string }[];
-}
-
 type Data = Record<string, unknown>;
 
 function isRecord(value: unknown): value is Data {

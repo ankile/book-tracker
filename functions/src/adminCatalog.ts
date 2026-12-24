@@ -352,14 +352,7 @@ function wireEdition(edition: EditionData): Record<string, unknown> {
   };
 }
 
-// The plan path fails the whole call on a malformed link; the scan hands in
-// its own reporter so one bad book is dropped from the page instead.
-function linkFrom(
-  snapshot: DocumentSnapshot,
-  fail: CatalogDataFail = (message) => {
-    throw new Error(message);
-  },
-): LinkState {
+function linkFrom(snapshot: DocumentSnapshot): LinkState {
   const workId = snapshot.get("workId");
   const editionId = snapshot.get("editionId");
   const matchMethod = snapshot.get("matchMethod");
@@ -370,7 +363,7 @@ function linkFrom(
         (typeof matchMethod !== "string" ||
          !MATCH_METHODS.includes(matchMethod as MatchMethod)) ||
       linkedAt !== undefined && linkedAt !== null && !(linkedAt instanceof Timestamp)) {
-    fail(`Invalid catalog link at ${snapshot.ref.path}.`);
+    throw new Error(`Invalid catalog link at ${snapshot.ref.path}.`);
   }
   return {
     workId: workId ?? null,

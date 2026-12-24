@@ -138,7 +138,6 @@ interface AdminIdentity {
 }
 
 function adminCallable<Request>(
-  endpointName: string,
   decode: (_value: unknown, _fail: DecodeFailure) => Request,
   handler: (
     _request: Request,
@@ -257,7 +256,7 @@ async function readIssuesFor(
   };
 }
 
-exports.overview = adminCallable("admin.overview", decodeEmptyCallableRequest, async () => {
+exports.overview = adminCallable(decodeEmptyCallableRequest, async () => {
   // listUsers returns one capped page; stopping there would silently
   // truncate the table and undercount every total, so follow pageToken
   // until the API stops handing one back.
@@ -386,7 +385,6 @@ exports.overview = adminCallable("admin.overview", decodeEmptyCallableRequest, a
 // any other cross-user read; the apply itself writes its own
 // catalog-mutation record.
 exports.catalogapply = adminCallable<AdminCatalogApplyRequest>(
-  "admin.catalogapply",
   decodeAdminCatalogApplyRequest,
   async (request, identity) => applyAdminCatalogOperation(db, identity.uid, request),
   {auditView: true},
@@ -396,7 +394,6 @@ exports.catalogapply = adminCallable<AdminCatalogApplyRequest>(
 // record, but the same App Check, operator and whole-record validation as
 // everything else here.
 exports.review = adminCallable<AdminReviewRequest>(
-  "admin.review",
   decodeAdminReviewRequest,
   async (request) => reviewCatalogRecords(db, request),
 );

@@ -5,7 +5,6 @@ import { test } from 'node:test';
 
 const manifestPath = new URL('../static/manifest.json', import.meta.url);
 const appTemplatePath = new URL('../src/app.html', import.meta.url);
-const serviceWorkerPath = new URL('../src/service-worker.ts', import.meta.url);
 const robotsPath = new URL('../static/robots.txt', import.meta.url);
 const staticDir = new URL('../static/', import.meta.url);
 const profileCardPath = new URL('social/profile-card.jpg', staticDir);

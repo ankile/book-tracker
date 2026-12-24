@@ -19,7 +19,7 @@
   import { completeBookDraft } from "../utils/bookDraft.ts";
   import type { Author, AuthorChip } from "../interfaces/author.ts";
   import type { Book } from "../interfaces/book.ts";
-  import type { BookMetadata, BookLookupResult } from "../interfaces/metadata.ts";
+  import type { BookMetadata } from "../interfaces/metadata.ts";
   import type {
     CatalogSearchResult,
     CatalogSelection,

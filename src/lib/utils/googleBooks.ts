@@ -29,20 +29,6 @@ const NONFICTION_CATEGORIES = new Set([
   'transportation', 'travel', 'true crime',
 ]);
 
-// Returns the metadata fields Google Books can answer, plus title/authors/
-// pageCount for the modal. Fields it has nothing for come back empty, so a
-// caller can merge without special-casing absence.
-export interface GoogleVolume {
-  title?: string;
-  authors?: string[];
-  publisher?: string;
-  publishedDate?: string;
-  pageCount?: number;
-  categories?: string[];
-  imageLinks?: { thumbnail?: string };
-  language?: string;
-}
-
 type Data = Record<string, unknown>;
 
 function isRecord(value: unknown): value is Data {
