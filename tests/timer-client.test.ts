@@ -39,13 +39,24 @@ const documentTarget = new Target();
 Object.defineProperty(globalThis, 'window', { value: windowTarget, configurable: true });
 Object.defineProperty(globalThis, 'document', { value: documentTarget, configurable: true });
 Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurable: true });
-// installId() keeps this install's id in localStorage.
+// installId() keeps this install's id in localStorage; timer-recovery keeps
+// its last idle sweep timestamp per uid in sessionStorage.
 const stored = new Map<string, string>();
 Object.defineProperty(globalThis, 'localStorage', {
   configurable: true,
   value: {
     getItem: (key: string) => stored.get(key) ?? null,
     setItem: (key: string, value: string) => void stored.set(key, value),
+  },
+});
+const sessionStored = new Map<string, string>();
+Object.defineProperty(globalThis, 'sessionStorage', {
+  configurable: true,
+  value: {
+    getItem: (key: string) => sessionStored.get(key) ?? null,
+    setItem: (key: string, value: string) => void sessionStored.set(key, value),
+    removeItem: (key: string) => void sessionStored.delete(key),
+    clear: () => sessionStored.clear(),
   },
 });
 
@@ -55,7 +66,7 @@ const { startTimerV2 } = await import('../src/lib/firebase/timerStart.ts');
 const { warmTimerCallables, forgetTimerContext, CONTEXT_FRESH_MS, WARMUP_WAIT_MS } = await import('../src/lib/firebase/timerWarmup.ts');
 const { reconcileTimerOutbox, pendingOperation, legacyAcknowledgeable, submitTimerOperation, waitForTimerStop, RECEIPT_TIMEOUT_MS, START_REPLAY_MS, REFUSAL_RECENT_MS } = await import('../src/lib/firebase/timeTracking.ts');
 const { clockProbe, rememberClockSample, knownClockOffset, forgetClockOffset, installId, serverNow, CLOCK_JUMP_MS } = await import('../src/lib/firebase/timerClock.ts');
-const { startTimerRecovery, recoveryNeeded } = await import('../src/lib/timer-recovery.ts');
+const { startTimerRecovery, recoveryNeeded, SWEEP_MIN_INTERVAL_MS } = await import('../src/lib/timer-recovery.ts');
 // This install's id for the whole suite: a timer a test starts here is
 // stopped "on this device" only while every test sees the same id.
 const suiteInstall = installId();
@@ -132,6 +143,7 @@ function start(connection: Connection, answers: boolean[] = []) {
 
 test.beforeEach(() => {
   reset();
+  sessionStored.clear();
   forgetTimerContext();
   forgetClockOffset();
   clearErrors();
@@ -307,6 +319,29 @@ test('recovery waits while hidden and runs when the app returns to the foregroun
     await settle();
     assert.equal(callsNamed('sweep').length, 2, 'online reconnect forces a sweep immediately');
   });
+});
+
+test('recovery skips duplicate idle sweeps across page reloads within the session throttle window', async () => {
+  state.handlers.set('sweep', () => ({ processed: 0 }));
+  userStore.set({ timeTracking: threeggle });
+  booksStore.set([]);
+
+  await recovering(settle);
+  assert.equal(callsNamed('sweep').length, 1, 'initial launch in session sweeps once');
+
+  // Hard navigation / reload within SWEEP_MIN_INTERVAL_MS skips an idle sweep.
+  await recovering(settle);
+  assert.equal(callsNamed('sweep').length, 1, 'reload inside throttle window skips redundant sweep');
+
+  // An expired timestamp in sessionStorage sweeps again on reload.
+  sessionStored.set('book-tracker:timer-sweep:reader', String(Date.now() - SWEEP_MIN_INTERVAL_MS - 1_000));
+  await recovering(settle);
+  assert.equal(callsNamed('sweep').length, 2, 'reload after throttle window sweeps again');
+
+  // A future-dated timestamp (clock jump backward) is ignored and sweeps.
+  sessionStored.set('book-tracker:timer-sweep:reader', String(Date.now() + 60_000));
+  await recovering(settle);
+  assert.equal(callsNamed('sweep').length, 3, 'future timestamp does not suppress sweeping');
 });
 
 for (const last of ['profile', 'books'] as const) {

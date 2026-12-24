@@ -31,16 +31,31 @@ export function recoveryNeeded(
   );
 }
 
-// Minimum interval between idle foreground sweeps when no local outbox rows
-// or active v2 timers exist. Launch, reconnects, and the 5-minute interval
-// still sweep immediately; rapid tab/app switches within the window avoid
-// cold-starting timetracking-sweep on an empty queue.
+// Minimum interval between idle sweeps when no local outbox rows or active
+// v2 timers exist. Persisted in sessionStorage per uid so hard navigations
+// and reloads within the window do not re-sweep an empty queue or pull in
+// firebase/functions on non-timer routes; first launch in a session,
+// reconnects, and the 5-minute interval still sweep immediately.
 export const SWEEP_MIN_INTERVAL_MS = 300_000;
+const SWEEP_STORAGE_PREFIX = "book-tracker:timer-sweep:";
+
+function readLastSweepAt(uid: string): number {
+  if (typeof sessionStorage === "undefined") return 0;
+  const raw = sessionStorage.getItem(`${SWEEP_STORAGE_PREFIX}${uid}`);
+  if (raw === null) return 0;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= Date.now() ? parsed : 0;
+}
+
+function writeLastSweepAt(uid: string, at: number): void {
+  if (typeof sessionStorage === "undefined") return;
+  sessionStorage.setItem(`${SWEEP_STORAGE_PREFIX}${uid}`, String(at));
+}
 
 export function startTimerRecovery(uid: string): () => void {
   let stopped = false;
   let running = false;
-  let lastSweepAt = 0;
+  let lastSweepAt = readLastSweepAt(uid);
   let user: UserDocument | null | undefined;
   let books: Book[] | undefined;
   const recover = async (forceSweep = false) => {
@@ -77,14 +92,19 @@ export function startTimerRecovery(uid: string): () => void {
         // The sweep runs on the server whether or not this client waits for
         // it; at its deadline the next pass picks up whatever is left.
         const { timerSweep } = await import("./firebase/functions.ts");
+        let swept = true;
         await timerSweep({}).catch((error: unknown) => {
           if (
             !(error instanceof FirebaseError) ||
             error.code !== "functions/deadline-exceeded"
           )
             throw error;
+          swept = false;
         });
-        lastSweepAt = Date.now();
+        if (swept) {
+          lastSweepAt = Date.now();
+          writeLastSweepAt(uid, lastSweepAt);
+        }
       }
       if (!stopped && navigator.onLine && auth.currentUser?.uid === uid) {
         await surfaceRefusedStarts(uid);
