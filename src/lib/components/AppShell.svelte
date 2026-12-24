@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { user, hasPersistedSession } from '$lib/firebase/auth.ts';
+  import { ensureAppCheck } from '$lib/firebase/index.ts';
   import Navbar from '$lib/components/Navbar.svelte';
   import Footer from '$lib/components/Footer.svelte';
   import EmailVerificationBanner from '$lib/components/EmailVerificationBanner.svelte';
@@ -20,6 +21,7 @@
   // the app layout straight away while Auth restores it over the network;
   // one without gets the splash (Auth answers from local state there).
   const resumingSession = hasPersistedSession();
+  if (resumingSession) ensureAppCheck();
   markLaunch('shell', { resuming: resumingSession });
   onMount(() => {
     if ('serviceWorker' in navigator) {

@@ -1,4 +1,5 @@
-import * as functions from "firebase-functions/v1";
+import {HttpsError} from "firebase-functions/v1/https";
+import type {CallableContext} from "firebase-functions/v1/https";
 import {getFirestore} from "firebase-admin/firestore";
 
 const db = getFirestore();
@@ -16,13 +17,13 @@ const db = getFirestore();
 // sign-up trigger creates one) or one that an operator purge removed.
 export function assertLiveAccount(exists: boolean, deletedAt: unknown): void {
   if (deletedAt !== undefined) {
-    throw new functions.https.HttpsError(
+    throw new HttpsError(
       "failed-precondition",
       "This account has been deleted.",
     );
   }
   if (!exists) {
-    throw new functions.https.HttpsError(
+    throw new HttpsError(
       "failed-precondition",
       "This account is not active.",
     );
@@ -38,16 +39,16 @@ export async function requireLiveUser(uid: string): Promise<void> {
 // Sign-up is open, so a verified email address is the throttle every data
 // endpoint sits behind (owner decision 2026-08-31).
 export function requireVerifiedUid(
-  context: functions.https.CallableContext,
+  context: CallableContext,
 ): string {
   if (context.auth === undefined) {
-    throw new functions.https.HttpsError(
+    throw new HttpsError(
       "unauthenticated",
       "Sign in to continue.",
     );
   }
   if (context.auth.token.email_verified !== true) {
-    throw new functions.https.HttpsError(
+    throw new HttpsError(
       "failed-precondition",
       "Verify your email before using this feature.",
     );

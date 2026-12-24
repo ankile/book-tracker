@@ -1,6 +1,6 @@
 import {FieldValue, getFirestore} from "firebase-admin/firestore";
 import type {DocumentReference, DocumentSnapshot} from "firebase-admin/firestore";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 import {takeColdStart} from "./phaseTiming";
 import {deadToken} from "./liveActivityApns";
 import type {ApnsPush, ApnsTransport} from "./liveActivityApns";

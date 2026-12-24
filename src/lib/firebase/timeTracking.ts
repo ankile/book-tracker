@@ -14,12 +14,6 @@ import type { Unsubscribe } from "firebase/firestore";
 import { FirebaseError } from "firebase/app";
 import { db } from "./db.ts";
 import { auth } from "./auth.ts";
-import {
-  timerAccept,
-  timerAcknowledge,
-  timerClear,
-  timerReplace,
-} from "./functions.ts";
 import { acceptWarmupSettled } from "./timerWarmup.ts";
 import {
   clockProbe,
@@ -331,6 +325,7 @@ async function sendRow(
     await acceptWarmupSettled();
     // The clock fields let the server correct this device's times by its
     // clock offset, as it stands now, even on a replay hours after the tap.
+    const { timerAccept } = await import("./functions.ts");
     const probe = clockProbe();
     const live = knownClockOffset();
     const reply = await timerAccept({
@@ -355,9 +350,11 @@ async function sendRow(
     return { confirmed, ...(outcome === undefined ? {} : { outcome }) };
   }
   if (row.method === "clear") {
+    const { timerClear } = await import("./functions.ts");
     await timerClear({ intent: row.intent, remoteChecked: true });
     return { confirmed: false };
   }
+  const { timerReplace } = await import("./functions.ts");
   await timerReplace({
     sourceOperationId: row.sourceId,
     intent: row.intent,
@@ -768,6 +765,7 @@ export async function surfaceRefusedStarts(
         ? `Reading “${row.intent.description}” did not start because Threeggle's activity changed. Start it again if you are still reading.`
         : `Threeggle was tracking “${receipt.current.description}”, so reading “${row.intent.description}” did not start. Start it again to switch.`,
     );
+    const { timerAcknowledge } = await import("./functions.ts");
     await timerAcknowledge({
       operationId: row.intent.operationId,
       remoteChecked: true,

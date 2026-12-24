@@ -1,5 +1,5 @@
 import * as functions from "firebase-functions/v1";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 import {getAuth, UserRecord} from "firebase-admin/auth";
 import {AggregateField, getFirestore, Timestamp} from "firebase-admin/firestore";
 import {ADMIN_MAX_INSTANCES, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} from "./runtime";

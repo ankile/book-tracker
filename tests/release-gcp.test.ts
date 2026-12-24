@@ -102,7 +102,7 @@ const OTHERS = [
 ];
 
 test('the queue trigger\'s timeout is the one release-gcp.ts checks against', async () => {
-  const source = await readFile('functions/src/timeTracking.ts', 'utf8');
+  const source = await readFile('functions/src/timeTrackingSyncQueue.ts', 'utf8');
   const start = source.indexOf('exports.syncqueue = onDocumentWritten(');
   assert.notEqual(start, -1);
   const options = source.slice(start, source.indexOf('async (event)', start));

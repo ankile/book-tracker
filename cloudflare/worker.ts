@@ -75,10 +75,21 @@ const FORWARDED_REQUEST_HEADERS: readonly string[] = [
   'user-agent',
 ];
 
+const PROFILE_PREFIX = '/profiles/';
 const PROFILE_TRAILING_SLASH = /^\/profiles\/([^/]+)\/$/;
 
 export function isRenderedPath(pathname: string): boolean {
-  return pathname === '/sitemap.xml' || pathname.startsWith('/profiles/');
+  return pathname === '/sitemap.xml' || pathname.startsWith(PROFILE_PREFIX);
+}
+
+// Multi-segment paths under /profiles/ (for example SvelteKit's /__data.json
+// probes) and bare /profiles/ never match a publicweb route, so answering 404
+// at the edge keeps them off Cloud Run without affecting single-segment
+// /profiles/<username> or /profiles/<username>.json responses.
+function isInvalidProfileSubpath(pathname: string): boolean {
+  if (!pathname.startsWith(PROFILE_PREFIX)) return false;
+  const rest = pathname.slice(PROFILE_PREFIX.length);
+  return rest.length === 0 || rest.includes('/');
 }
 
 export function cacheControlFor(pathname: string): string {
@@ -153,6 +164,9 @@ export function upstreamUrl(pathname: string, release: string = RELEASE): URL {
 async function renderedResponse(request: Request, url: URL): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return textResponse(405, 'Method not allowed.\n', {Allow: 'GET, HEAD'});
+  }
+  if (isInvalidProfileSubpath(url.pathname)) {
+    return textResponse(404, request.method === 'HEAD' ? '' : 'Not found.\n', {'X-Robots-Tag': 'noindex'});
   }
   const upstream = upstreamUrl(url.pathname);
   const headers = new Headers();

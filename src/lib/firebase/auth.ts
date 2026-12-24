@@ -15,7 +15,7 @@ import {
   createUserWithEmailAndPassword,
   signOut as firebaseSignOut
 } from 'firebase/auth';
-import { app } from './index.ts';
+import { app, ensureAppCheck } from './index.ts';
 import { browser } from '$app/environment';
 import { clearErrors } from '../stores/errors.ts';
 import { refreshVerification, sendVerificationEmail, syncVerifiedClaim } from './emailVerification.ts';
@@ -75,6 +75,7 @@ function createUserStore(): UserStore {
       // verified-only path, so it is repaired here rather than left to the
       // hourly token rotation. A failure surfaces like any other auth
       // problem instead of being swallowed.
+      if (u !== null) ensureAppCheck();
       if (u !== null) void syncVerifiedClaim(u).then((changed) => { if (changed) set(current); });
     });
   }
@@ -88,10 +89,12 @@ function createUserStore(): UserStore {
 export const user = createUserStore();
 
 export async function signIn(email: string, password: string): Promise<void> {
+  ensureAppCheck();
   await signInWithEmailAndPassword(auth, email, password);
 }
 
 export async function signUp(email: string, password: string): Promise<void> {
+  ensureAppCheck();
   const credential = await createUserWithEmailAndPassword(auth, email, password);
   // The account exists and is signed in from here on. A failed send is
   // reported like any other auth failure, and the in-app banner offers a
@@ -167,6 +170,7 @@ const appleSession: AppleSession = {
 };
 
 export async function finishApple(token: AppleToken, linkTo?: string): Promise<void> {
+  ensureAppCheck();
   await completeApple(token, linkTo, appleSession);
   if (linkTo !== undefined) user.reemit();
 }

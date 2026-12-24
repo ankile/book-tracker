@@ -314,15 +314,16 @@ test('install refuses a shell that references chunks outside its own precache', 
   assert.deepEqual([...worker.caches.keys()], [], 'the half-filled cache is dropped');
 });
 
-test('install revalidates the shell and static files but reuses HTTP-cached hashed chunks', async () => {
+test('install revalidates the shell and manifest but reuses HTTP-cached hashed chunks and static icons', async () => {
   const worker = await startWorker('revalidate', {
     ...releaseA,
-    files: ['/manifest.json', '/robots.txt', '/.DS_Store', '/social/profile-card.jpg'],
+    files: ['/manifest.json', '/icons/icon-192.png', '/robots.txt', '/.DS_Store', '/social/profile-card.jpg'],
   });
   await worker.install();
   const modes = Object.fromEntries(worker.fetches.map((request) => [new URL(request.url).pathname, request.cache ?? 'default']));
   assert.equal(modes['/'], 'no-cache');
   assert.equal(modes['/manifest.json'], 'no-cache');
+  assert.equal(modes['/icons/icon-192.png'], 'default');
   assert.equal(modes['/_app/immutable/chunks/a.js'], 'default');
   assert.equal(modes['/robots.txt'], undefined);
   assert.equal(modes['/.DS_Store'], undefined);

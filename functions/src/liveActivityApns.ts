@@ -2,7 +2,7 @@ import {connect, constants} from "node:http2";
 import type {ClientHttp2Session} from "node:http2";
 import {Buffer} from "node:buffer";
 import {createPrivateKey, sign} from "node:crypto";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 import {APNS_TOPIC} from "./liveActivityProtocol";
 import type {Environment} from "./liveActivityProtocol";
 

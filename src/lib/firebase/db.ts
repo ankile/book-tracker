@@ -31,7 +31,7 @@ import {
 } from 'firebase/firestore';
 import { derived, get, type Readable, type Unsubscriber } from 'svelte/store';
 import { FirebaseError } from 'firebase/app';
-import { app } from './index.ts';
+import { app, ensureAppCheck } from './index.ts';
 import { auth } from './auth.ts';
 import { issueReportPayload, type IssueInput } from '../utils/issueReport.ts';
 import { addError } from '../stores/errors.ts';
@@ -119,6 +119,7 @@ import { emulatorPorts } from './emulatorPorts.ts';
 // Node has a navigator of its own (server rendering in dev) but no window.
 const singleWindow = typeof window !== 'undefined'
   && ownsCacheOutright(navigator as Navigator & { standalone?: boolean }, nativeShell() !== null);
+ensureAppCheck();
 const db = initializeFirestore(app, {
   localCache: persistentLocalCache({
     tabManager: singleWindow

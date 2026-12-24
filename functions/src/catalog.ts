@@ -1,5 +1,5 @@
 import * as functions from "firebase-functions/v1";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 import {takeColdStart} from "./phaseTiming";
 import {
   DocumentReference,
@@ -32,7 +32,7 @@ import {
 } from "./decoders";
 import {consumeQuota} from "./quota";
 import {requireLiveUser, requireVerifiedUid} from "./callerGuards";
-import {sharedWorkOwnerId} from "./catalogProjection";
+import {sharedWorkOwnerId} from "./sharedWorkOwner";
 import {readerIdentity, sharingConsent, validTimeZone} from "../../shared/sharingConsent";
 import {CATALOG_LIMITS} from "../../shared/catalogLimits";
 import {externalIndexDigestInput, normalizeCatalogTitle} from "../../shared/catalogIdentity";
@@ -433,20 +433,74 @@ async function resolveCatalogAuthor(
   };
 }
 
+async function resolveCatalogAuthors(
+  authorIds: readonly string[],
+  cache: Map<string, Promise<ResolvedAuthor>> = new Map(),
+): Promise<ResolvedAuthor[]> {
+  const missingIds = [...new Set(authorIds.filter((id) => !cache.has(id)))];
+  if (missingIds.length > 0) {
+    const snapshots = await db.getAll(
+      ...missingIds.map((id) => db.collection("catalogAuthors").doc(id)),
+    );
+    const parsed = snapshots.map((snapshot) => ({
+      id: snapshot.id,
+      refPath: snapshot.ref.path,
+      author: storedCatalogAuthor(snapshot),
+    }));
+    const redirectIds = new Set<string>();
+    for (const entry of parsed) {
+      if (entry.author.status === "merged") {
+        if (entry.author.mergedInto === undefined || entry.author.mergedInto === entry.id) {
+          throw new CatalogDataError(`Broken catalog author redirect at ${entry.refPath}.`);
+        }
+        redirectIds.add(entry.author.mergedInto);
+      }
+    }
+    const targetList = [...redirectIds];
+    const targetSnapshots = targetList.length === 0
+      ? []
+      : await db.getAll(...targetList.map((id) => db.collection("catalogAuthors").doc(id)));
+    const targets = new Map<string, StoredCatalogAuthor>();
+    for (const snapshot of targetSnapshots) {
+      targets.set(snapshot.id, storedCatalogAuthor(snapshot));
+    }
+    for (const entry of parsed) {
+      let resolvedAuthor: ResolvedAuthor;
+      if (entry.author.status === "active") {
+        resolvedAuthor = {
+          authorId: entry.id,
+          canonicalName: entry.author.canonicalName,
+          sortName: entry.author.sortName,
+          kind: entry.author.kind,
+          nameKeys: entry.author.nameKeys,
+        };
+      } else {
+        const targetId = entry.author.mergedInto!;
+        const target = targets.get(targetId);
+        if (target === undefined || target.status !== "active") {
+          throw new CatalogDataError(`Catalog author redirect is not one hop at ${entry.refPath}.`);
+        }
+        resolvedAuthor = {
+          authorId: targetId,
+          canonicalName: target.canonicalName,
+          sortName: target.sortName,
+          kind: target.kind,
+          nameKeys: target.nameKeys,
+        };
+      }
+      cache.set(entry.id, Promise.resolve(resolvedAuthor));
+    }
+  }
+  const resolved = await Promise.all(authorIds.map((authorId) => cache.get(authorId)!));
+  const byId = new Map(resolved.map((author) => [author.authorId, author]));
+  return [...byId.values()];
+}
+
 async function workAuthors(
   work: StoredWork,
   cache: Map<string, Promise<ResolvedAuthor>> = new Map(),
 ): Promise<ResolvedAuthor[]> {
-  const resolved = await Promise.all(work.authorIds.map((authorId) => {
-    const cached = cache.get(authorId);
-    if (cached !== undefined) return cached;
-    const pending = readSnapshot(db.collection("catalogAuthors").doc(authorId))
-      .then((snapshot) => resolveCatalogAuthor(readSnapshot, snapshot));
-    cache.set(authorId, pending);
-    return pending;
-  }));
-  const byId = new Map(resolved.map((author) => [author.authorId, author]));
-  return [...byId.values()];
+  return resolveCatalogAuthors(work.authorIds, cache);
 }
 
 export function externalIndexId(externalId: CatalogExternalId): string {
@@ -545,22 +599,21 @@ function editionSummary(
 // One exact-identifier lookup for both indexes: the index row names a work
 // and an edition, and the edition must still carry the identifier that led
 // here. A miss returns null after the single index read.
-async function exactIndexResult(
-  indexRef: DocumentReference,
+async function exactIndexResultFromSnapshot(
+  index: DocumentSnapshot,
   reason: string,
   agrees: (_index: DocumentSnapshot, _edition: StoredEdition) => boolean,
 ): Promise<CatalogSearchResult | null> {
-  const index = await indexRef.get();
   if (!index.exists) return null;
   const workId = index.get("workId");
   const editionId = index.get("editionId");
   if (typeof workId !== "string" || typeof editionId !== "string") {
     throw new CatalogDataError(`Invalid catalog index ${index.ref.path}.`);
   }
-  const [workSnapshot, editionSnapshot] = await Promise.all([
-    db.collection("works").doc(workId).get(),
-    db.collection("editions").doc(editionId).get(),
-  ]);
+  const [workSnapshot, editionSnapshot] = await db.getAll(
+    db.collection("works").doc(workId),
+    db.collection("editions").doc(editionId),
+  );
   const resolved = await resolveWork(readSnapshot, workSnapshot);
   const edition = storedEdition(editionSnapshot);
   const editionWork = edition.workId === workId ? resolved :
@@ -582,24 +635,40 @@ async function exactIndexResult(
   };
 }
 
-async function exactIsbnResult(isbn13: string): Promise<CatalogSearchResult | null> {
-  return exactIndexResult(
-    db.collection("isbnIndex").doc(isbn13),
-    "Exact ISBN match",
-    (_index, edition) => edition.isbn13 === isbn13,
-  );
-}
-
-async function exactExternalIdResult(
-  externalId: CatalogExternalId,
-): Promise<CatalogSearchResult | null> {
-  return exactIndexResult(
-    db.collection("externalIdIndex").doc(externalIndexId(externalId)),
-    "Exact external ID match",
-    (index, edition) => index.get("provider") === externalId.provider &&
-      index.get("externalId") === externalId.id &&
-      edition.externalIds[externalId.provider] === externalId.id,
-  );
+async function resolveWorksBatch(workIds: readonly string[]): Promise<ResolvedWork[]> {
+  if (workIds.length === 0) return [];
+  const snapshots = await db.getAll(...workIds.map((id) => db.collection("works").doc(id)));
+  const parsed = snapshots.map((snapshot) => ({
+    id: snapshot.id,
+    refPath: snapshot.ref.path,
+    work: storedWork(snapshot),
+  }));
+  const redirectIds = new Set<string>();
+  for (const entry of parsed) {
+    if (entry.work.status === "merged") {
+      if (entry.work.mergedInto === undefined || entry.work.mergedInto === entry.id) {
+        throw new CatalogDataError(`Broken catalog redirect at ${entry.refPath}.`);
+      }
+      redirectIds.add(entry.work.mergedInto);
+    }
+  }
+  const targetList = [...redirectIds];
+  const targetSnapshots = targetList.length === 0
+    ? []
+    : await db.getAll(...targetList.map((id) => db.collection("works").doc(id)));
+  const targets = new Map<string, StoredWork>();
+  for (const snapshot of targetSnapshots) {
+    targets.set(snapshot.id, storedWork(snapshot));
+  }
+  return parsed.map((entry) => {
+    if (entry.work.status !== "merged") return {id: entry.id, work: entry.work};
+    const targetId = entry.work.mergedInto!;
+    const target = targets.get(targetId);
+    if (target === undefined || target.status === "merged") {
+      throw new CatalogDataError(`Catalog redirect is not one hop at ${entry.refPath}.`);
+    }
+    return {id: targetId, work: target};
+  });
 }
 
 function tokenSimilarity(left: string, right: string): number {
@@ -656,9 +725,7 @@ async function titleResults(
     const candidateIds = [...new Set(indexRows.docs.map((row) => row.get("workId")))]
       .filter((id): id is string => typeof id === "string" && !seenRowWorkIds.has(id));
     for (const id of candidateIds) seenRowWorkIds.add(id);
-    const resolved = await Promise.all(candidateIds.map(async (id) =>
-      resolveWork(readSnapshot, await db.collection("works").doc(id).get()),
-    ));
+    const resolved = await resolveWorksBatch(candidateIds);
     // Two rows (or a merge redirect met on a later page) can resolve to the
     // same work; a work is scored once.
     const byId = new Map<string, ResolvedWork>();
@@ -668,6 +735,8 @@ async function titleResults(
       }
     }
     for (const id of byId.keys()) scoredWorkIds.add(id);
+    const pageAuthorIds = [...byId.values()].flatMap((candidate) => candidate.work.authorIds);
+    await resolveCatalogAuthors(pageAuthorIds, authorCache);
     const hydrated = await Promise.all([...byId.values()].map(async (candidate) => ({
       candidate,
       authors: await workAuthors(candidate.work, authorCache),
@@ -788,14 +857,14 @@ export async function createCatalogEntry(
       if (typeof indexedWorkId !== "string" || typeof indexedEditionId !== "string") {
         throw new CatalogDataError(`Invalid catalog index ${indexed.ref.path}.`);
       }
-      const resolved = await resolveWork(
-        read,
-        await read(db.collection("works").doc(indexedWorkId)),
+      const [workSnap, editionSnap] = await tx.getAll(
+        db.collection("works").doc(indexedWorkId),
+        db.collection("editions").doc(indexedEditionId),
       );
-      const surviving = await resolveEdition(
-        read,
-        await read(db.collection("editions").doc(indexedEditionId)),
-      );
+      const [resolved, surviving] = await Promise.all([
+        resolveWork(read, workSnap),
+        resolveEdition(read, editionSnap),
+      ]);
       return {workId: resolved.id, editionId: surviving.id, created: false};
     }
     // Every collection this transaction appends to is checked against its
@@ -908,14 +977,14 @@ export async function addCatalogEdition(
       if (typeof indexedWorkId !== "string" || typeof indexedEditionId !== "string") {
         throw new CatalogDataError(`Invalid catalog index ${indexed.ref.path}.`);
       }
-      const indexedWork = await resolveWork(
-        read,
-        await read(db.collection("works").doc(indexedWorkId)),
+      const [workSnap, editionSnap] = await tx.getAll(
+        db.collection("works").doc(indexedWorkId),
+        db.collection("editions").doc(indexedEditionId),
       );
-      const surviving = await resolveEdition(
-        read,
-        await read(db.collection("editions").doc(indexedEditionId)),
-      );
+      const [indexedWork, surviving] = await Promise.all([
+        resolveWork(read, workSnap),
+        resolveEdition(read, editionSnap),
+      ]);
       return {workId: indexedWork.id, editionId: surviving.id, created: false};
     }
     if (!workSnapshot.exists) {
@@ -973,7 +1042,10 @@ export async function setWordEstimate(
   const measuredAt = Timestamp.now();
   const {bookId, editionId, ...measurement} = request;
   const storedOn = await db.runTransaction(async (tx): Promise<string> => {
-    const book = await tx.get(db.doc(`users/${uid}/books/${bookId}`));
+    const [book, editionSnapshot] = await tx.getAll(
+      db.doc(`users/${uid}/books/${bookId}`),
+      db.collection("editions").doc(editionId),
+    );
     if (!book.exists) wordEstimatePrecondition("That book is not in your Book Tracker library.");
     if (book.get("editionId") !== editionId) {
       wordEstimatePrecondition("That book is not linked to this edition in Book Tracker.");
@@ -984,7 +1056,7 @@ export async function setWordEstimate(
       );
     }
     const read: SnapshotReader = (ref) => tx.get(ref);
-    const edition = await resolveEdition(read, await read(db.collection("editions").doc(editionId)));
+    const edition = await resolveEdition(read, editionSnapshot);
     const wordEstimate: StoredWordEstimate = {...measurement, createdBy: uid, measuredAt};
     tx.update(db.collection("editions").doc(edition.id), {wordEstimate});
     return edition.id;
@@ -1327,6 +1399,9 @@ async function workReaders(resolved: ResolvedWork, cursor: string | null): Promi
       "This work is too large to summarize safely.",
     );
   }
+  // Overlap workSummary (author reads) with owner consent and book history queries.
+  const summaryPromise = workSummary(resolved);
+  summaryPromise.catch(() => undefined);
   const ownerPage = ownersSnapshot.docs.slice(0, SHARED_OWNER_LIMIT);
   const nextCursor = ownersSnapshot.size > SHARED_OWNER_LIMIT
     ? ownerPage.at(-1)?.id ?? null
@@ -1444,7 +1519,7 @@ async function workReaders(resolved: ResolvedWork, cursor: string | null): Promi
       incomplete,
       omittedAttempts,
     ),
-    workSummary(resolved),
+    summaryPromise,
   ]);
   // Merged aliases are not editions a reader can stand on.
   const editions = editionSnapshot.docs
@@ -1473,6 +1548,7 @@ const callable = functions
     serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
     maxInstances: CALLABLE_MAX_INSTANCES,
     enforceAppCheck: true,
+    memory: "1GB",
   });
 
 exports.search = callable.https.onCall(async (
@@ -1486,15 +1562,32 @@ exports.search = callable.https.onCall(async (
   await requireLiveUser(uid);
   let matchedBy: "isbn" | "externalId" | "title" | "none" = "none";
   let results: CatalogSearchResult[] = [];
+  const indexRefs: DocumentReference[] = [];
+  const isbnIdx = request.isbn13 !== undefined ? indexRefs.push(db.collection("isbnIndex").doc(request.isbn13)) - 1 : -1;
+  const externalIdx = request.externalId !== undefined
+    ? indexRefs.push(db.collection("externalIdIndex").doc(externalIndexId(request.externalId))) - 1
+    : -1;
+  const indexSnapshots = indexRefs.length === 0 ? [] : await db.getAll(...indexRefs);
   if (request.isbn13 !== undefined) {
-    const exact = await exactIsbnResult(request.isbn13);
+    const exact = await exactIndexResultFromSnapshot(
+      indexSnapshots[isbnIdx],
+      "Exact ISBN match",
+      (_index, edition) => edition.isbn13 === request.isbn13,
+    );
     if (exact !== null) {
       results = [exact];
       matchedBy = "isbn";
     }
   }
   if (results.length === 0 && request.externalId !== undefined) {
-    const exact = await exactExternalIdResult(request.externalId);
+    const externalId = request.externalId;
+    const exact = await exactIndexResultFromSnapshot(
+      indexSnapshots[externalIdx],
+      "Exact external ID match",
+      (index, edition) => index.get("provider") === externalId.provider &&
+        index.get("externalId") === externalId.id &&
+        edition.externalIds[externalId.provider] === externalId.id,
+    );
     if (exact !== null) {
       results = [exact];
       matchedBy = "externalId";

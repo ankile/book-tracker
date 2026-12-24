@@ -1,5 +1,5 @@
 import { connectFunctionsEmulator, getFunctions, httpsCallable } from 'firebase/functions';
-import { app } from './index.ts';
+import { app, ensureAppCheck } from './index.ts';
 import type {
   CatalogAddEditionRequest,
   CatalogAddEditionResponse,
@@ -90,6 +90,7 @@ export interface AdminOverview {
   };
 }
 
+ensureAppCheck();
 export const fns = getFunctions(app, 'europe-west1');
 
 if (import.meta.env.DEV && import.meta.env.VITE_EMULATOR) {
@@ -157,7 +158,7 @@ export async function workReaders(request: WorkReadersRequest): Promise<WorkRead
 
 export const timerInspect = httpsCallable<{token: string}, unknown>(fns, 'timetracking-inspect', interactive);
 export const timerConnect = httpsCallable<unknown, unknown>(fns, 'timetracking-connect');
-export const timerContext = httpsCallable<{includeProjects?: boolean} | {warmup: true}, unknown>(fns, 'timetracking-context', interactive);
+export const timerContext = httpsCallable<{includeProjects?: boolean; revision?: string} | {warmup: true}, unknown>(fns, 'timetracking-context', interactive);
 export const timerAccept = httpsCallable<unknown, unknown>(fns, 'timetracking-accept', interactive);
 export const timerRetry = httpsCallable<{operationId: string}, unknown>(fns, 'timetracking-retry');
 export const timerReplace = httpsCallable<unknown, unknown>(fns, 'timetracking-replace');

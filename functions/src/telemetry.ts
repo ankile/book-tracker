@@ -1,5 +1,5 @@
 import * as functions from "firebase-functions/v1";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 import {getFirestore} from "firebase-admin/firestore";
 import {decodeIssueReport} from "./decoders";
 import {logIssue} from "./logging";

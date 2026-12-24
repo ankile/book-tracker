@@ -21,15 +21,23 @@ const secrets = getFirestore("secrets");
 export function credentialRef(uid: string, revision: string) {
   return secrets.doc(`timeTrackingTokens/${uid}/revisions/${revision}`);
 }
+export async function timerCredentialByRevision(
+  uid: string,
+  revision: string,
+): Promise<string | null> {
+  const doc = await credentialRef(uid, revision).get();
+  const token: unknown = doc.get("apiToken");
+  return typeof token === "string" && token.length > 0 ? token : null;
+}
 export async function timerCredential(
   uid: string,
   connection: Connection,
 ): Promise<string | null> {
   if (connection.provider === "none") return null;
-  const doc =
-    connection.revision === "legacy"
-      ? await secrets.doc(`togglTokens/${uid}`).get()
-      : await credentialRef(uid, connection.revision).get();
+  if (connection.revision !== "legacy") {
+    return timerCredentialByRevision(uid, connection.revision);
+  }
+  const doc = await secrets.doc(`togglTokens/${uid}`).get();
   const token: unknown = doc.get("apiToken");
   return typeof token === "string" && token.length > 0 ? token : null;
 }

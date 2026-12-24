@@ -10,7 +10,7 @@ final class LiveActivityControllerTests: XCTestCase {
     override func setUp() async throws {
         system = FakeActivitySystem()
         reports = []
-        controller = LiveActivityController(system: system) { [unowned self] in reports.append($0) }
+        controller = LiveActivityController(system: system, initialTokenGrace: .zero) { [unowned self] in reports.append($0) }
     }
 
     private func shown(_ timerId: String, _ token: String?) -> ReportChange {
@@ -166,5 +166,81 @@ final class LiveActivityControllerTests: XCTestCase {
                 ReportedActivity(timerId: "t2", updateToken: nil),
             ]
         ))
+    }
+
+    func testTokenArrivingWithinGraceWindowCoalescesInitialNilReport() async throws {
+        var coalesced: [ReportChange] = []
+        let graceController = LiveActivityController(system: system, initialTokenGrace: .milliseconds(80)) {
+            coalesced.append($0)
+        }
+        let activity = system.existing("t1")
+        graceController.startObserving()
+        XCTAssertEqual(coalesced, [], "nil report is held briefly while waiting for the real push token")
+
+        activity.receiveToken(Data([0x0a]))
+        await settle()
+        XCTAssertEqual(coalesced, [shown("t1", "0a")])
+
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(coalesced, [shown("t1", "0a")], "expired grace timer does not send a trailing nil report")
+    }
+
+    func testFallbackNilReportFiresIfTokenDoesNotArriveInGraceWindow() async throws {
+        var delayed: [ReportChange] = []
+        let graceController = LiveActivityController(system: system, initialTokenGrace: .milliseconds(40)) {
+            delayed.append($0)
+        }
+        let activity = system.existing("t1")
+        graceController.startObserving()
+        XCTAssertEqual(delayed, [])
+
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(delayed, [shown("t1", nil)])
+
+        activity.receiveToken(Data([0x0b]))
+        await settle()
+        XCTAssertEqual(delayed, [shown("t1", nil), shown("t1", "0b")])
+    }
+
+    func testEndingBeforeGraceWindowCancelsPendingNilReport() async throws {
+        var delayed: [ReportChange] = []
+        let graceController = LiveActivityController(system: system, initialTokenGrace: .milliseconds(80)) {
+            delayed.append($0)
+        }
+        let activity = system.existing("t1")
+        graceController.startObserving()
+        activity.dismiss()
+        await settle()
+
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(delayed, [ReportChange(ended: ["t1"])])
+    }
+
+    func testSnapshotDuringGraceWindowCancelsDuplicatePendingNilReport() async throws {
+        var delayed: [ReportChange] = []
+        let graceController = LiveActivityController(system: system, initialTokenGrace: .milliseconds(60)) {
+            delayed.append($0)
+        }
+        _ = system.existing("t1")
+        graceController.startObserving()
+        let snap = graceController.snapshot()
+        XCTAssertEqual(snap, ReportChange(activities: [ReportedActivity(timerId: "t1", updateToken: nil)]))
+
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(delayed, [], "snapshot already reported nil, so grace timer must not duplicate it")
+    }
+
+    func testRepeatedIdenticalDesiredRecoversAfterDismissal() async {
+        controller.startObserving()
+        controller.setDesired(readingTimer("t1"))
+        await settle()
+        XCTAssertEqual(system.requested.count, 1)
+
+        system.requested[0].activity.dismiss()
+        await settle()
+
+        controller.setDesired(readingTimer("t1"))
+        await settle()
+        XCTAssertEqual(system.requested.count, 2, "identical desired message still reconciles against actual live state")
     }
 }

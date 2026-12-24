@@ -1,5 +1,5 @@
 import * as functions from "firebase-functions/v1";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 import {takeColdStart} from "./phaseTiming";
 import {
   AppleTokenError,
@@ -100,6 +100,7 @@ exports.applenative = functions
     serviceAccount: APPLE_AUTH_RUNTIME_SERVICE_ACCOUNT,
     maxInstances: APPLE_AUTH_MAX_INSTANCES,
     enforceAppCheck: true,
+    memory: "1GB",
   })
   .https.onCall((data: unknown, context) =>
     exchangeAppleToken(data, context.auth?.uid ?? null, {

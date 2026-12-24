@@ -4,7 +4,7 @@ import {join} from "node:path";
 import {promisify} from "node:util";
 import {gzip as gzipCallback} from "node:zlib";
 import {clearTimeout, setTimeout} from "node:timers";
-import {logger} from "firebase-functions";
+import {logger} from "firebase-functions/logger";
 import {onRequest} from "firebase-functions/v2/https";
 import {getFirestore} from "firebase-admin/firestore";
 import {
@@ -24,6 +24,7 @@ import {
 } from "./publicProfileRenderer";
 import {PUBLICWEB_RUNTIME_SERVICE_ACCOUNT} from "./runtime";
 import {publicProfileReader} from "./publicProfileRepository";
+import {takeColdStart} from "./phaseTiming";
 
 const USERNAME_PATTERN = /^[a-z0-9-]{3,30}$/;
 const PROFILE_ROUTE = /^\/profiles\/([^/]+)$/;
@@ -42,12 +43,13 @@ const PROFILE_JSON_ROUTE = /^\/profiles\/([^/]+)\.json$/;
 // 404s live in separately bounded pools, so the flood's 404s cannot evict
 // real profiles, and while the budget is exhausted a memoised profile is
 // served stale for up to RESPONSE_CACHE_STALE_MS instead of failing. Privacy lag for a profile
-// flipped private composes across tiers: up to 60 s here (300 s while the
-// origin is being flooded) + 300 s shared CDN + 60 s browser, with no
+// flipped private composes across tiers: up to 240 s here (300 s while the
+// origin is being flooded) + 300 s shared CDN = at most 10 minutes publicly,
+// matching the privacy window promised in Settings, plus 60 s browser, with no
 // purge path (SEC-031).
 const PROFILE_CACHE_CONTROL = "public, max-age=60, s-maxage=300";
 const SITEMAP_CACHE_CONTROL = "public, max-age=300, s-maxage=300";
-const RESPONSE_CACHE_TTL_MS = 60_000;
+const RESPONSE_CACHE_TTL_MS = 240_000;
 const RESPONSE_CACHE_STALE_MS = 300_000;
 // Bounds cached bodies, not just entries. Size from what firestore.rules
 // lets a stranger store, not from today's data: a profile at the rules
@@ -934,10 +936,22 @@ function profileShell(): string {
 // diagnosis needs: misses, refusals (miss-budget, capacity, cooldown) and
 // failures (deadline, late-settlement, unavailable, error).
 const UNLOGGED_CACHE_OUTCOMES = new Set(["fresh", "transient", "shared", "load"]);
+// Tracks the single loadId that started while the container was cold, so
+// concurrent requests finishing out of order or refusals cannot steal
+// coldStart attribution.
+let coldStartLoadId: number | null = null;
 
 export function logCacheEvent(event: {outcome: string; loadId?: number; durationMs?: number}): void {
+  if (event.outcome === "load") {
+    if (event.loadId !== undefined && takeColdStart()) {
+      coldStartLoadId = event.loadId;
+    }
+    return;
+  }
   if (UNLOGGED_CACHE_OUTCOMES.has(event.outcome)) return;
-  logger.info("publicweb.cache", event);
+  const coldStart = event.loadId !== undefined && event.loadId === coldStartLoadId;
+  if (coldStart && event.outcome !== "deadline") coldStartLoadId = null;
+  logger.info("publicweb.cache", {...event, coldStart});
 }
 
 export const RESPONSE_CACHE_OPTIONS: TtlCacheOptions<PublicWebResponse> = {
@@ -979,6 +993,8 @@ export const publicweb = onRequest(
     timeoutSeconds: 30,
     maxInstances: 2,
     concurrency: 16,
+    memory: "512MiB",
+    cpu: 1,
     serviceAccount: PUBLICWEB_RUNTIME_SERVICE_ACCOUNT,
   },
   (request, response) => servePublicWeb(request, response),

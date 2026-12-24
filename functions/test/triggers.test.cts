@@ -1113,11 +1113,9 @@ test("runs every function as its dedicated least-privilege identity", () => {
   for (const [name, deployedFunction] of exported) {
     assert.equal(deployedFunction.__endpoint.maxInstances, caps[name], `${name} maxInstances`);
   }
-  // The admin callables are CPU-bound (gen-1 CPU scales with memory) and
-  // the overview is the slowest call in the project. The time-tracking
-  // callables sit behind a reader's timer tap, where the 1.4 GHz tier
-  // shortens cold boot and every request. Everything else keeps the
-  // defaults.
+  // Interactive gen-1 endpoints run at 1 GB (1.4 GHz instead of 400 MHz) to
+  // cut ~2 s cold starts and request CPU time. Auth triggers and telemetry
+  // stay on the 256 MB default.
   for (const adminFunction of [
     functions.admin.overview,
     functions.admin.catalogapply,
@@ -1126,35 +1124,75 @@ test("runs every function as its dedicated least-privilege identity", () => {
     assert.equal(adminFunction.__endpoint.availableMemoryMb, 1024);
     assert.equal(adminFunction.__endpoint.timeoutSeconds, 120);
   }
+  const highCpuGen1 = new Set([
+    "functions.admin.overview",
+    "functions.admin.catalogapply",
+    "functions.admin.review",
+    "functions.auth.applenative",
+    "functions.booksapi.lookupisbn",
+    "functions.catalog.create",
+    "functions.catalog.addedition",
+    "functions.catalog.setwordestimate",
+    "functions.catalog.ensureauthors",
+    "functions.catalog.search",
+    "functions.catalog.workreaders",
+    "functions.liveactivity.registerdevice",
+    "functions.liveactivity.report",
+  ]);
   for (const [name, deployedFunction] of exported) {
-    if (!name.startsWith("functions.timetracking.") || name.endsWith(".syncqueue")) continue;
-    assert.equal(deployedFunction.__endpoint.availableMemoryMb, 1024, `${name} memory`);
-  }
-  for (const [name, deployedFunction] of exported) {
-    if (name.startsWith("functions.admin.") || name.startsWith("functions.timetracking.") || deployedFunction.__endpoint.platform !== "gcfv1") continue;
+    if (name.startsWith("functions.timetracking.") && !name.endsWith(".syncqueue")) {
+      assert.equal(deployedFunction.__endpoint.availableMemoryMb, 1024, `${name} memory`);
+      continue;
+    }
+    if (highCpuGen1.has(name)) {
+      assert.equal(deployedFunction.__endpoint.availableMemoryMb, 1024, `${name} memory`);
+      continue;
+    }
+    if (deployedFunction.__endpoint.platform !== "gcfv1") continue;
     // Unset memory is a ResetValue sentinel, never a number.
     assert.notEqual(typeof deployedFunction.__endpoint.availableMemoryMb, "number", `${name} memory`);
   }
+  assert.equal(functions.publicweb.__endpoint.availableMemoryMb, 512);
+  assert.equal((functions.publicweb.__endpoint as {cpu?: unknown}).cpu, 1);
+  assert.equal(functions.timetracking.syncqueue.__endpoint.availableMemoryMb, 512);
+  assert.equal(functions.liveactivity.sync.__endpoint.availableMemoryMb, 512);
 });
 
-test("FUNCTION_TARGET loads only the invoked export group", () => {
+test("FUNCTION_TARGET loads only the invoked export group and skips unrelated firebase-functions generations", () => {
   const {spawnSync}: typeof import("node:child_process") = require("node:child_process");
   const entry = join(__dirname, "..", "lib", "functions", "src", "index.js");
   const setup = join(__dirname, "setup.cts");
-  for (const [target, expectedKeys] of [
-    ["publicweb", ["publicweb"]],
-    ["timetracking-accept", ["timetracking"]],
-    ["timetracking.syncqueue", ["timetracking"]],
-    ["syncbooksharingprojection", ["syncbooksharingprojection"]],
-    ["unexpected-future-target", Object.keys(functions).sort()],
+  for (const [target, expectedKeys, forbiddenPaths] of [
+    ["", Object.keys(functions).sort(), []],
+    ["publicweb", ["publicweb"], ["firebase-functions/lib/v1/", "firebase-functions/lib/v2/providers/firestore"]],
+    ["catalog-search", ["catalog"], ["firebase-functions/lib/v2/providers/"]],
+    ["timetracking-accept", ["timetracking"], ["firebase-functions/lib/v2/providers/"]],
+    ["timetracking.syncqueue", ["timetracking"], ["firebase-functions/lib/v1/index.js"]],
+    ["liveactivity-report", ["liveactivity"], ["firebase-functions/lib/v2/providers/"]],
+    ["liveactivity-sync", ["liveactivity"], ["firebase-functions/lib/v1/"]],
+    ["syncbooksharingprojection", ["syncbooksharingprojection"], ["firebase-functions/lib/v1/"]],
+    ["unexpected-future-target", Object.keys(functions).sort(), []],
   ] as const) {
+    const script = [
+      `const loaded = require(${JSON.stringify(entry)});`,
+      `const cacheKeys = Object.keys(require.cache);`,
+      `console.log(JSON.stringify({keys: Object.keys(loaded).sort(), cacheKeys}));`,
+    ].join("");
     const result = spawnSync(
       process.execPath,
-      ["--require", setup, "-e", `console.log(JSON.stringify(Object.keys(require(${JSON.stringify(entry)})).sort()))`],
+      ["--require", setup, "-e", script],
       {encoding: "utf8", env: {...process.env, FUNCTION_TARGET: target}},
     );
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout.trim()), [...expectedKeys], target);
+    const parsed = JSON.parse(result.stdout.trim()) as {keys: string[]; cacheKeys: string[]};
+    assert.deepEqual(parsed.keys, [...expectedKeys], target);
+    for (const forbidden of forbiddenPaths) {
+      assert.equal(
+        parsed.cacheKeys.some((file) => file.includes(forbidden)),
+        false,
+        `${target} unexpectedly loaded ${forbidden}`,
+      );
+    }
   }
 });
 

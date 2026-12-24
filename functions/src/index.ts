@@ -1,10 +1,6 @@
 import {env} from "node:process";
-import * as functions from "firebase-functions/v1";
-import {onDocumentDeleted} from "firebase-functions/v2/firestore";
 import {initializeApp} from "firebase-admin/app";
-import {FieldPath, FieldValue, getFirestore} from "firebase-admin/firestore";
 import type {QueryDocumentSnapshot} from "firebase-admin/firestore";
-import {AUTH_TRIGGER_MAX_INSTANCES, EVENT_INGRESS, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} from "./runtime";
 
 initializeApp();
 
@@ -28,7 +24,7 @@ const EXPORT_GROUPS = [
   "liveactivity",
   "publicweb",
 ] as const;
-const target = env.FUNCTION_TARGET;
+const target = env.FUNCTION_TARGET || undefined;
 function matchesTarget(name: string): boolean {
   if (!target) return true;
   return target === name || target.startsWith(`${name}-`) || target.startsWith(`${name}.`);
@@ -36,6 +32,22 @@ function matchesTarget(name: string): boolean {
 const targetKnown = !target || EXPORT_GROUPS.some(matchesTarget);
 function shouldExport(name: string): boolean {
   return !targetKnown || matchesTarget(name);
+}
+function isExactSubtarget(group: string, sub: string): boolean {
+  return target === `${group}-${sub}` || target === `${group}.${sub}`;
+}
+
+function loadV1(): typeof import("firebase-functions/v1") {
+  return require("firebase-functions/v1") as typeof import("firebase-functions/v1");
+}
+function loadV2Firestore(): typeof import("firebase-functions/v2/firestore") {
+  return require("firebase-functions/v2/firestore") as typeof import("firebase-functions/v2/firestore");
+}
+function loadFirestore(): typeof import("firebase-admin/firestore") {
+  return require("firebase-admin/firestore") as typeof import("firebase-admin/firestore");
+}
+function loadRuntime(): typeof import("./runtime") {
+  return require("./runtime") as typeof import("./runtime");
 }
 
 // No trigger touches book content: the client maintains finished in the
@@ -56,6 +68,9 @@ function shouldExport(name: string): boolean {
 // error, an ingress misclassification) would orphan the subcollection
 // silently and permanently.
 if (shouldExport("deletebookupdates")) {
+  const {onDocumentDeleted} = loadV2Firestore();
+  const {getFirestore} = loadFirestore();
+  const {EVENT_INGRESS, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} = loadRuntime();
   exports.deletebookupdates = onDocumentDeleted(
     {
       document: "users/{userId}/books/{bookId}",
@@ -78,6 +93,9 @@ if (shouldExport("deletebookupdates")) {
 
 // Create a user document when a new user signs up
 if (shouldExport("createUserDocument")) {
+  const functions = loadV1();
+  const {getFirestore} = loadFirestore();
+  const {AUTH_TRIGGER_MAX_INSTANCES, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} = loadRuntime();
   exports.createUserDocument = functions
     .region("europe-west1")
     // failurePolicy: the user document is created only here (users/{uid} has
@@ -144,10 +162,12 @@ const PROFILE_TOMBSTONE_PAGE = 100;
 async function deleteTogglCredential(uid: string): Promise<void> {
   // The secrets database (SEC-004); deleting a missing document is a
   // no-op, so a redelivery converges.
+  const {getFirestore} = loadFirestore();
   await getFirestore("secrets").doc(`togglTokens/${uid}`).delete();
 }
 
 async function tombstoneUser(uid: string): Promise<void> {
+  const {FieldValue, getFirestore} = loadFirestore();
   const db = getFirestore();
   const userRef = db.collection("users").doc(uid);
   await db.runTransaction(async (tx) => {
@@ -158,6 +178,7 @@ async function tombstoneUser(uid: string): Promise<void> {
 }
 
 async function tombstoneProfiles(uid: string): Promise<void> {
+  const {FieldPath, FieldValue, getFirestore} = loadFirestore();
   const db = getFirestore();
   let after: QueryDocumentSnapshot | undefined;
   for (;;) {
@@ -194,6 +215,9 @@ async function tombstoneProfiles(uid: string): Promise<void> {
 }
 
 if (shouldExport("deleteUserDocument")) {
+  const functions = loadV1();
+  const {getFirestore} = loadFirestore();
+  const {AUTH_TRIGGER_MAX_INSTANCES, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} = loadRuntime();
   exports.deleteUserDocument = functions
     .region("europe-west1")
     .runWith({
@@ -255,8 +279,30 @@ if (shouldExport("auth")) exports.auth = require("./appleAuth");
 if (shouldExport("booksapi")) exports.booksapi = require("./booksapi");
 if (shouldExport("catalog")) exports.catalog = require("./catalogEndpoints");
 if (shouldExport("telemetry")) exports.telemetry = require("./telemetry");
-if (shouldExport("timetracking")) exports.timetracking = require("./timeTracking");
-if (shouldExport("liveactivity")) exports.liveactivity = require("./liveActivity");
+if (shouldExport("timetracking")) {
+  if (isExactSubtarget("timetracking", "syncqueue")) {
+    exports.timetracking = require("./timeTrackingSyncQueue");
+  } else if (targetKnown && target !== undefined && target !== "timetracking") {
+    exports.timetracking = require("./timeTracking");
+  } else {
+    exports.timetracking = {
+      ...require("./timeTracking"),
+      ...require("./timeTrackingSyncQueue"),
+    };
+  }
+}
+if (shouldExport("liveactivity")) {
+  if (isExactSubtarget("liveactivity", "sync")) {
+    exports.liveactivity = require("./liveActivitySync");
+  } else if (targetKnown && target !== undefined && target !== "liveactivity") {
+    exports.liveactivity = require("./liveActivity");
+  } else {
+    exports.liveactivity = {
+      ...require("./liveActivity"),
+      ...require("./liveActivitySync"),
+    };
+  }
+}
 if (shouldExport("publicweb")) {
   exports.publicweb = (require("./publicWeb") as typeof import("./publicWeb")).publicweb;
 }

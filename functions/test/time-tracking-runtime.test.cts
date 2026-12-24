@@ -235,6 +235,20 @@ test("accept reads its five documents in one getAll and never a quota counter", 
   );
 });
 
+test("accept on stop omits configuration/timeTracking and reads four documents in one getAll", async (t) => {
+  const {docs, stop} = runningTimer();
+  const store = installStore(t, docs);
+  const claimed = await queueModule.acceptTimerIntent(uid, stop, null, queueModule.NO_REQUEST_CLOCK);
+  assert.ok(claimed);
+  assert.equal(claimed.item.status, "processing");
+  assert.deepEqual(store.transactionReads, [[
+    `users/${uid}/timerOperations/${stop.operationId}`,
+    `users/${uid}/books/book`,
+    `users/${uid}/timerLifecycle/current`,
+    `users/${uid}`,
+  ]]);
+});
+
 test("a Toggl start is accepted with the controls absent or holding the retired v1 writer switch", async (t) => {
   for (const controls of [undefined, {threeggleEnabled: false, timerWriteVersion: 1}]) {
     installStore(t, {
@@ -693,7 +707,7 @@ test("a lease wait whose listener fails rejects and leaves no expiry behind", as
 // after a claim that is about to expire.
 test("syncqueue times its lease wait from the row's claimedAt", () => {
   const {readFileSync}: typeof import("node:fs") = require("node:fs");
-  const source = readFileSync(`${__dirname}/../src/timeTracking.ts`, "utf8");
+  const source = readFileSync(`${__dirname}/../src/timeTrackingSyncQueue.ts`, "utf8");
   assert.match(source, /const claimedAt: unknown = event\.data\.after\.get\("claimedAt"\);/);
   assert.match(source, /await leaseReleased\(ref, claimedAt\);/);
 });

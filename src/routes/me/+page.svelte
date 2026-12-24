@@ -255,6 +255,10 @@
   let profileDiscovery = $state<ProfileDiscovery | null | undefined>(undefined);
   $effect(() => {
     const profile = myProfile;
+    if (!settingsMounted) {
+      profileDiscovery = undefined;
+      return;
+    }
     if (!profile) {
       profileDiscovery = profile === null ? null : undefined;
       return;
@@ -264,6 +268,8 @@
     return discoveryStore.subscribe((data) => (profileDiscovery = data));
   });
   const profileDiscoverable = $derived(profileDiscovery !== null && profileDiscovery !== undefined);
+  const readingClock = $derived(() => inReadingZone(new Date(), zones));
+  const activeSelectableAuthors = $derived(selectableAuthors(authorList ?? []));
 
   // Profile-edit form. Seeded from the loaded profile exactly once: the
   // stat-sync effect below rewrites the doc while the page is open, and
@@ -1503,13 +1509,13 @@
         subtext={stats.firstBookAddedAt ? `First added ${formatMonthYear(stats.firstBookAddedAt)}` : 'In your library'} />
     </StatGrid>
 
-    <ReadingHeatmap days={sessionDays} clock={() => inReadingZone(new Date(), zones)} />
+    <ReadingHeatmap days={sessionDays} clock={readingClock} />
     <SuperlativesRow {momentum} {superlatives} />
     <SpeedSection sessions={readingSessions} books={analyticsBooks} {months} wordEstimates={wordEstimates.current} />
     <ClockSection sessions={readingSessions} />
     <CadenceSection {months} />
     <ProgressSection sessions={librarySessions} books={libraryBooks} timelines={elapsedTimelines} calendar={timelines} />
-    <AuthorLeaderboardSection books={analyticsBooks} authors={selectableAuthors(authorList ?? [])} />
+    <AuthorLeaderboardSection books={analyticsBooks} authors={activeSelectableAuthors} />
 
     {#if booksByYear.length > 0}
       <div class="books-by-year">

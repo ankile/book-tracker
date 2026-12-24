@@ -5,15 +5,21 @@ const serviceWorker = self;
 const CACHE_PREFIX = 'book-tracker-';
 const CACHE = `${CACHE_PREFIX}${version}`;
 const APP_SHELL = '/';
-const IMMUTABLE_PREFIX = '/_app/immutable/';
+const REVALIDATED_STATIC_FILES = new Set([APP_SHELL, '/manifest.json']);
 const EXCLUDED_STATIC_PREFIXES = ['/social/'];
 const EXCLUDED_STATIC_FILES = new Set(['/robots.txt', '/.DS_Store']);
+// Replaced at build time (sync-profile-shell.ts) with hashed assets that belong
+// exclusively to /admin/** and /profiles/** routes so ordinary users do not
+// download unreachable admin/public-profile chunks during SW install.
+const EXCLUDED_BUILD_ASSETS: readonly string[] = ['__SW_EXCLUDED_BUILD_ASSETS__'];
+const EXCLUDED_BUILD_SET = new Set(EXCLUDED_BUILD_ASSETS);
+const precacheBuild = build.filter((path) => !EXCLUDED_BUILD_SET.has(path));
 const precacheFiles = files.filter(
   (path) => !EXCLUDED_STATIC_FILES.has(path)
     && !path.endsWith('/.DS_Store')
     && !EXCLUDED_STATIC_PREFIXES.some((prefix) => path.startsWith(prefix)),
 );
-const PRECACHE_ASSETS = [...new Set([...build, ...precacheFiles, APP_SHELL])];
+const PRECACHE_ASSETS = [...new Set([...precacheBuild, ...precacheFiles, APP_SHELL])];
 const PRECACHE_SET = new Set(PRECACHE_ASSETS);
 // Sent by src/lib/app-update.ts when the page is about to load the new
 // version anyway (a navigation after `updated` turned true).
@@ -54,12 +60,12 @@ function shellAssetPaths(html: string): string[] {
 
 async function precache(): Promise<void> {
   const cache = await caches.open(CACHE);
-  // Hashed chunks may come from the HTTP cache (same bytes, and on a first
-  // visit the page just downloaded them). The shell and static files are
-  // revalidated: an HTTP-cached shell from an older release would reference
-  // chunks this worker never cached.
+  // Hashed chunks and static icons may come from the browser HTTP cache (same
+  // bytes across releases). The shell and manifest are revalidated: an
+  // HTTP-cached shell from an older release would reference chunks this
+  // worker never cached.
   await cache.addAll(
-    PRECACHE_ASSETS.map((path) => (path.startsWith(IMMUTABLE_PREFIX) ? path : new Request(path, { cache: 'no-cache' })))
+    PRECACHE_ASSETS.map((path) => (REVALIDATED_STATIC_FILES.has(path) ? new Request(path, { cache: 'no-cache' }) : path))
   );
   const shell = await cache.match(APP_SHELL);
   if (shell === undefined) throw new Error('App shell missing from the precache after addAll.');

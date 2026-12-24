@@ -4,7 +4,9 @@ import {
   collection,
   collectionGroup,
   query,
+  type DocumentData,
   type Query,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { derived, type Readable } from 'svelte/store';
 import {
@@ -17,6 +19,7 @@ import {
 import { cachedReadable } from '../stores/cached-readable.ts';
 import { externalIndexId } from '../utils/adminCatalog.ts';
 import { db, listenError } from './db.ts';
+import { snapshotDecoder } from './snapshotDecode.ts';
 
 // The operator's live view of the catalog: one listener per catalog
 // collection plus every account's books and every account document, and
@@ -27,11 +30,16 @@ import { db, listenError } from './db.ts';
 // query results after reconnects or server resets.
 
 function documents(source: Query, label: string, diagnosticLabel: QueryLabel): Readable<CatalogScanDocument[] | undefined> {
-  return cachedReadable<CatalogScanDocument[] | undefined>(undefined, (set) =>
-    diagnosticSnapshot(diagnosticLabel, source, (snapshot) => {
-      set(snapshot.docs.map((document) => ({ id: document.id, data: document.data() })));
-    }, listenError(label)),
-  );
+  return cachedReadable<CatalogScanDocument[] | undefined>(undefined, (set) => {
+    const decode = snapshotDecoder((document: QueryDocumentSnapshot<DocumentData>): CatalogScanDocument => ({
+      id: document.id,
+      data: document.data(),
+    }));
+    return diagnosticSnapshot(diagnosticLabel, source, (snapshot) => {
+      const next = decode(snapshot);
+      if (next !== null) set(next);
+    }, listenError(label));
+  });
 }
 
 const authors = documents(query(collection(db, 'catalogAuthors')), 'load the catalog authors for curation', 'admin-authors');
@@ -41,19 +49,26 @@ const isbnIndex = documents(query(collection(db, 'isbnIndex')), 'load the ISBN i
 
 // The index id is a SHA-256 the browser can only compute asynchronously, so
 // the snapshot is published once every row's expected id is known; a newer
-// snapshot arriving meanwhile wins.
+// snapshot arriving meanwhile wins. Unchanged rows reuse their cached hash
+// via snapshotDecoder so single-row edits never re-hash the whole index.
 const externalIdIndex: Readable<CatalogScanIndexDocument[] | undefined> =
   cachedReadable<CatalogScanIndexDocument[] | undefined>(undefined, (set) => {
     let latest = 0;
+    const decode = snapshotDecoder(
+      (document: QueryDocumentSnapshot<DocumentData>): Promise<CatalogScanIndexDocument> => {
+        const data = document.data();
+        const expected = typeof data.provider === 'string' && typeof data.externalId === 'string'
+          ? externalIndexId(data.provider, data.externalId)
+          : Promise.resolve('');
+        return expected.then((expectedId) => ({ id: document.id, data, expectedId }));
+      },
+    );
     return diagnosticSnapshot('admin-external', query(collection(db, 'externalIdIndex')), (snapshot) => {
+      const pending = decode(snapshot);
+      if (pending === null) return;
       latest += 1;
       const sequence = latest;
-      void Promise.all(snapshot.docs.map(async (document) => {
-        const data = document.data();
-        const expectedId = typeof data.provider === 'string' && typeof data.externalId === 'string' ?
-          await externalIndexId(data.provider, data.externalId) : '';
-        return { id: document.id, data, expectedId };
-      })).then((rows) => {
+      void Promise.all(pending).then((rows) => {
         if (sequence === latest) set(rows);
       });
     }, listenError('load the external ID index for curation'));
@@ -62,17 +77,19 @@ const externalIdIndex: Readable<CatalogScanIndexDocument[] | undefined> =
 // Books live only under users/{uid}/books; any other path is a schema
 // violation worth a crash, not a row.
 const books: Readable<CatalogScanBookDocument[] | undefined> =
-  cachedReadable<CatalogScanBookDocument[] | undefined>(undefined, (set) =>
-    diagnosticSnapshot('admin-books', query(collectionGroup(db, 'books')), (snapshot) => {
-      set(snapshot.docs.map((document) => {
-        const path = document.ref.path.split('/');
-        if (path.length !== 4 || path[0] !== 'users' || path[2] !== 'books') {
-          throw new Error(`Unexpected book collection-group path ${document.ref.path}.`);
-        }
-        return { uid: path[1], bookId: document.id, data: document.data() };
-      }));
-    }, listenError('load every reader\'s books for curation')),
-  );
+  cachedReadable<CatalogScanBookDocument[] | undefined>(undefined, (set) => {
+    const decode = snapshotDecoder((document: QueryDocumentSnapshot<DocumentData>): CatalogScanBookDocument => {
+      const path = document.ref.path.split('/');
+      if (path.length !== 4 || path[0] !== 'users' || path[2] !== 'books') {
+        throw new Error(`Unexpected book collection-group path ${document.ref.path}.`);
+      }
+      return { uid: path[1], bookId: document.id, data: document.data() };
+    });
+    return diagnosticSnapshot('admin-books', query(collectionGroup(db, 'books')), (snapshot) => {
+      const next = decode(snapshot);
+      if (next !== null) set(next);
+    }, listenError('load every reader\'s books for curation'));
+  });
 
 const users = documents(query(collection(db, 'users')), 'load the account list for curation', 'admin-users');
 
@@ -111,20 +128,35 @@ export const adminCatalogProgress: Readable<CatalogSourceProgress[]> = derived(
   ],
 );
 
-// undefined until every source has delivered its first snapshot.
+// undefined until every source has delivered its first snapshot. Firestore
+// delivers each listener callback in its own macrotask, so coalesce bursts
+// across the seven listeners (such as initial hydration or multi-collection
+// admin transactions) within one 16 ms frame into a single scanCatalog pass.
 export const adminCatalogScan: Readable<CatalogScan | undefined> = derived(
   [authors, works, editions, isbnIndex, externalIdIndex, books, liveUserIds],
-  ([$authors, $works, $editions, $isbnIndex, $externalIdIndex, $books, $liveUserIds]) => (
-    $authors === undefined || $works === undefined || $editions === undefined ||
-    $isbnIndex === undefined || $externalIdIndex === undefined || $books === undefined ||
-    $liveUserIds === undefined ? undefined : scanCatalog({
-      authors: $authors,
-      works: $works,
-      editions: $editions,
-      isbnIndex: $isbnIndex,
-      externalIdIndex: $externalIdIndex,
-      books: $books,
-      liveUserIds: $liveUserIds,
-    })
-  ),
+  ([$authors, $works, $editions, $isbnIndex, $externalIdIndex, $books, $liveUserIds], set: (value: CatalogScan | undefined) => void) => {
+    if (
+      $authors === undefined || $works === undefined || $editions === undefined ||
+      $isbnIndex === undefined || $externalIdIndex === undefined || $books === undefined ||
+      $liveUserIds === undefined
+    ) {
+      set(undefined);
+      return;
+    }
+    const timer = setTimeout(() => {
+      set(scanCatalog({
+        authors: $authors,
+        works: $works,
+        editions: $editions,
+        isbnIndex: $isbnIndex,
+        externalIdIndex: $externalIdIndex,
+        books: $books,
+        liveUserIds: $liveUserIds,
+      }));
+    }, 16);
+    return () => {
+      clearTimeout(timer);
+    };
+  },
+  undefined as CatalogScan | undefined,
 );

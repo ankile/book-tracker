@@ -219,6 +219,22 @@ test('the trailing-slash profile URL redirects permanently, as the Hosting redir
   assert.equal(assetCalls.length, 0);
 });
 
+test('multi-segment profile probes and bare /profiles/ return 404 at the edge without hitting the renderer', async () => {
+  for (const path of ['/profiles/', '/profiles/lars/__data.json', '/profiles/lars/extra/path']) {
+    const response = await run(path);
+    assert.equal(response.status, 404, path);
+    assert.equal(response.headers.get('X-Robots-Tag'), 'noindex', path);
+    assert.equal(response.headers.get(RELEASE_HEADER), RELEASE, path);
+    assertPolicy(response, PROFILE_CACHE_CONTROL);
+
+    const head = await run(path, {method: 'HEAD'});
+    assert.equal(head.status, 404, `HEAD ${path}`);
+    assert.equal(await head.text(), '');
+  }
+  assert.equal(originCalls.length, 0);
+  assert.equal(assetCalls.length, 0);
+});
+
 test('renderer errors pass through untouched instead of falling back to the SPA shell', async () => {
   originHandler = () => new Response('<html>missing</html>', {
     status: 404,

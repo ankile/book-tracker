@@ -69,8 +69,12 @@ export function identityTokens(value: string): Set<string> {
 // Jaccard agreement between two token sets; 0 when either is empty.
 export function tokenAgreement(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
   if (left.size === 0 || right.size === 0) return 0;
-  const intersection = [...left].filter((token) => right.has(token)).length;
-  return intersection / new Set([...left, ...right]).size;
+  let intersection = 0;
+  const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
+  for (const token of smaller) {
+    if (larger.has(token)) intersection += 1;
+  }
+  return intersection / (left.size + right.size - intersection);
 }
 
 function isbn13CheckDigit(first12: string): string {

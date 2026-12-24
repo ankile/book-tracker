@@ -6,7 +6,7 @@ import { gzipSync } from 'node:zlib';
 
 // Vite's build manifest: every chunk with its static imports, so the code a
 // route loads before it can render is the static closure of its entries.
-interface ManifestChunk { file: string; imports?: string[]; dynamicImports?: string[]; isEntry?: boolean; name?: string; src?: string }
+interface ManifestChunk { file: string; imports?: string[]; dynamicImports?: string[]; css?: string[]; isEntry?: boolean; name?: string; src?: string }
 const manifest: Record<string, ManifestChunk> = JSON.parse(
   readFileSync('.svelte-kit/output/client/.vite/manifest.json', 'utf8')
 );
@@ -152,9 +152,14 @@ test('the production JavaScript bundle stays within its transfer budget', () => 
   // word-estimates and history-listener lifecycle instrumentation; build
   // measures 420.3 KiB across all chunks). Per-route entry and
   // public-profile budgets are unchanged; no dependency was added.
+  // Total raised 422 -> 426 KiB for the signed-out / split (Wave 2 perf
+  // pass): separating firebase-core from firebase-firestore, lazily loading
+  // ReadingHome on /, and dynamically importing functions.ts from timer code
+  // adds ~3 KiB of per-chunk gzip framing across all chunks (measured 423.3
+  // KiB) while cutting signed-out / from ~290+ KiB gz to 84.8 KiB gz.
   assert.ok(
-    totalBytes <= 422 * 1024,
-    `Expected at most 422 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
+    totalBytes <= 426 * 1024,
+    `Expected at most 426 KiB of compressed JavaScript, received ${(totalBytes / 1024).toFixed(1)} KiB`
   );
   assert.ok(
     largestChunk.bytes <= 170 * 1024,
@@ -211,4 +216,79 @@ test('the public profile route can reach only its known dynamic imports', () => 
     assert.match(imported, /^\.svelte-kit\/generated\/(?:client-optimized\/nodes\/\d+|shared\/error-template)\.js$/);
   }
   assert.deepEqual([...fromApp].sort(), ['chunk:db', 'src/lib/components/AppShell.svelte']);
+});
+
+test('signed-out / loads neither Firestore nor Functions, and /finished loads no Functions', () => {
+  const homeNode = routeNodes['/'];
+  const finishedNode = routeNodes['/finished'];
+  const appShellKey = Object.keys(manifest).find((key) => manifest[key].src === 'src/lib/components/AppShell.svelte');
+  assert.ok(homeNode, 'home route node not found');
+  assert.ok(finishedNode, 'finished route node not found');
+  assert.ok(appShellKey, 'AppShell chunk not found');
+
+  const signedOutHomeFiles = staticClosure([...entryKeys, rootLayout, homeNode, appShellKey]);
+  for (const marker of ['firestore.googleapis.com', 'cloudfunctions.net', 'timetracking-accept']) {
+    assert.ok(!contains(signedOutHomeFiles, marker), `signed-out / statically loads ${marker}`);
+  }
+  const signedOutBytes = gzipTotal(signedOutHomeFiles);
+  assert.ok(signedOutBytes <= 95 * 1024, `Signed-out / static closure is ${(signedOutBytes / 1024).toFixed(1)} KiB`);
+
+  const finishedFiles = staticClosure([...entryKeys, rootLayout, finishedNode]);
+  for (const marker of ['cloudfunctions.net', 'timetracking-accept']) {
+    assert.ok(!contains(finishedFiles, marker), `/finished statically loads ${marker}`);
+  }
+});
+
+test('service worker precache keeps every app route closure and excludes admin/profile-only chunks', () => {
+  const swSource = readFileSync('public/service-worker.js', 'utf8');
+  assert.doesNotMatch(swSource, /__SW_EXCLUDED_BUILD_ASSETS__/, 'SW exclusion sentinel was replaced at build time');
+  // Parse the excluded set emitted into the built service worker.
+  const excludedMatch = /=\[("\/_app\/immutable\/[^\]]*)\],\w+=new Set\(/.exec(swSource);
+  assert.ok(excludedMatch, 'service worker defines an excluded build asset set');
+  const excludedPaths = new Set<string>(JSON.parse(`[${excludedMatch[1]}]`));
+  assert.ok(excludedPaths.size >= 10, `expected admin/profile chunks excluded, got ${excludedPaths.size}`);
+
+  const appRouterPath = '.svelte-kit/generated/client-optimized/app.js';
+  const appRouter = readFileSync(appRouterPath, 'utf8');
+  const fullRoutes = [...appRouter.matchAll(/"([^"]+)": \[([^\n]+)\],?/g)];
+  const fullClosureAssets = (roots: Iterable<string>): Set<string> => {
+    const visited = new Set<string>();
+    const assets = new Set<string>();
+    const visit = (key: string) => {
+      if (visited.has(key)) return;
+      visited.add(key);
+      const chunk = manifest[key];
+      if (!chunk) return;
+      assets.add(`/${chunk.file}`);
+      for (const css of chunk.css ?? []) assets.add(`/${css}`);
+      for (const imp of chunk.imports ?? []) visit(imp);
+      if (key !== appRouterPath) {
+        for (const dyn of chunk.dynamicImports ?? []) visit(dyn);
+      }
+    };
+    for (const root of roots) visit(root);
+    return assets;
+  };
+
+  // Every non-admin, non-profile route closure (including nested layouts,
+  // dynamic imports, and CSS) must remain precached.
+  const keptRoots = new Set<string>([...entryKeys, rootLayout, '.svelte-kit/generated/client-optimized/nodes/1.js']);
+  const excludedRouteNodeFiles = new Set<string>();
+  for (const [, route, rawNodes] of fullRoutes) {
+    const isExcluded = route === '/admin' || route.startsWith('/admin/') || route.startsWith('/profiles/');
+    for (const [, node] of rawNodes.matchAll(/\b(\d+)\b/g)) {
+      const key = `.svelte-kit/generated/client-optimized/nodes/${node}.js`;
+      if (!manifest[key]) continue;
+      if (isExcluded) excludedRouteNodeFiles.add(`/${manifest[key].file}`);
+      else keptRoots.add(key);
+    }
+  }
+  for (const assetPath of fullClosureAssets(keptRoots)) {
+    assert.equal(excludedPaths.has(assetPath), false, `app route asset ${assetPath} was excluded from SW precache`);
+  }
+  // Every /admin/** (including its layout node) and /profiles/** route node must be excluded.
+  assert.ok(excludedRouteNodeFiles.size >= 6, `expected admin/profile route nodes, got ${excludedRouteNodeFiles.size}`);
+  for (const nodeFile of excludedRouteNodeFiles) {
+    assert.equal(excludedPaths.has(nodeFile), true, `excluded route node ${nodeFile} was left in SW precache`);
+  }
 });

@@ -704,6 +704,8 @@ test("an exact title with the wrong author is not returned", async (t) => {
   // A title search costs on the order of 100 reads (~$0.00006), so it has no
   // quota: it must not read or write a quota document at all.
   t.mock.method(db, "doc", (path: string): never => assert.fail(`search read ${path}`));
+  t.mock.method(db, "getAll", async (...refs: Array<{get(): Promise<unknown>}>) =>
+    Promise.all(refs.map((ref) => ref.get())));
   t.mock.method(db, "runTransaction", (): never =>
     assert.fail("search runs no quota transaction"));
   t.mock.method(db, "collection", (name: string) => {
@@ -803,6 +805,8 @@ test("a title shared by more than one index page still finds the requested autho
   });
   const pageLimits: number[] = [];
   t.mock.method(db, "doc", (path: string): never => assert.fail(`search read ${path}`));
+  t.mock.method(db, "getAll", async (...refs: Array<{get(): Promise<unknown>}>) =>
+    Promise.all(refs.map((ref) => ref.get())));
   t.mock.method(db, "runTransaction", (): never =>
     assert.fail("search runs no quota transaction"));
   t.mock.method(db, "collection", (name: string) => {
@@ -892,6 +896,7 @@ test("users create missing works and resolve existing identifiers", async (t) =>
   });
   t.mock.method(db, "runTransaction", async (handler: Handler<{
     get(value: {kind: string; name: string} | Ref): Promise<unknown>;
+    getAll(...references: Ref[]): Promise<unknown[]>;
     create(reference: Ref, data: Row): void;
   }>) => handler({
     get: async (value: {kind: string; name: string} | Ref) => {
@@ -900,6 +905,7 @@ test("users create missing works and resolve existing identifiers", async (t) =>
       }
       return snap(value);
     },
+    getAll: async (...references: Ref[]) => references.map(snap),
     create: (reference: Ref, data: Row) => {
       assert.equal(rows.has(reference.path), false, reference.path);
       rows.set(reference.path, data);
@@ -1443,6 +1449,7 @@ test("users add an edition to an existing work and resolve an indexed identifier
   });
   t.mock.method(db, "runTransaction", async (handler: Handler<{
     get(value: {kind: string; name: string} | Ref): Promise<unknown>;
+    getAll(...references: Ref[]): Promise<unknown[]>;
     create(reference: Ref, data: Row): void;
   }>) => handler({
     get: async (value: {kind: string; name: string} | Ref) => {
@@ -1451,6 +1458,7 @@ test("users add an edition to an existing work and resolve an indexed identifier
       }
       return snap(value);
     },
+    getAll: async (...references: Ref[]) => references.map(snap),
     create: (reference: Ref, data: Row) => {
       assert.equal(rows.has(reference.path), false, reference.path);
       rows.set(reference.path, data);
@@ -1530,9 +1538,11 @@ test("word estimates land on the caller's linked edition and nowhere else", asyn
   });
   t.mock.method(db, "runTransaction", async (handler: Handler<{
     get(reference: Ref): Promise<unknown>;
+    getAll(...references: Ref[]): Promise<unknown[]>;
     update(reference: Ref, data: Row): void;
   }>) => handler({
     get: async (reference: Ref) => snap(reference),
+    getAll: async (...references: Ref[]) => references.map(snap),
     update: (reference: Ref, data: Row) => {
       updates.push({path: reference.path, data});
     },

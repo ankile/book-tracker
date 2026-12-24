@@ -258,6 +258,7 @@ export function sessionsInReadingTime<T extends { createdAt: TimestampLike }>(
   sessions: readonly T[],
   zones: readonly ReadingZone[],
 ): Array<InReadingTime<T>> {
+  if (zones.length === 0) return [...sessions] as Array<InReadingTime<T>>;
   // The assertion states what the spread does: T with one field replaced.
   return sessions.map((session) => (
     { ...session, createdAt: stamp(session.createdAt, zones) } as InReadingTime<T>
@@ -274,6 +275,7 @@ export function booksInReadingTime<T extends { createdAt: TimestampLike; finishe
   books: readonly T[],
   zones: readonly ReadingZone[],
 ): Array<BookInReadingTime<T>> {
+  if (zones.length === 0) return [...books] as Array<BookInReadingTime<T>>;
   return books.map((book) => ({
     ...book,
     createdAt: stamp(book.createdAt, zones),
