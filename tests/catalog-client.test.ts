@@ -68,6 +68,12 @@ test('catalog search requests prefer a valid normalized ISBN and require authors
   });
   assert.equal(buildCatalogSearchRequest({isbn: '', title: 'Book', authorNames: []}), null);
   assert.deepEqual(buildCatalogSearchRequest({
+    isbn: '9780441172719', title: 'Dune', authorNames: [],
+  }), {isbn13: '9780441172719'});
+  assert.deepEqual(buildCatalogSearchRequest({
+    isbn: '9780441172719', title: '', authorNames: ['Frank Herbert'],
+  }), {isbn13: '9780441172719'});
+  assert.deepEqual(buildCatalogSearchRequest({
     isbn: 'invalid', title: 'The Left Hand of Darkness', authorNames: ['Ursula K. Le Guin'],
   }), {title: 'The Left Hand of Darkness', authorNames: ['Ursula K. Le Guin']});
 });

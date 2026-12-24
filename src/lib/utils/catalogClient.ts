@@ -346,15 +346,18 @@ export function buildCatalogSearchRequest({
   const isbn13 = normalizeIsbn(isbn);
   const trimmedTitle = title.trim();
   const normalizedAuthors = normalizeCatalogAuthorNames(authorNames);
+  // The server requires at least one author whenever `title` is present,
+  // even alongside an ISBN, so only attach title + authors together.
+  const hasTitleSearch = normalizeCatalogTitle(trimmedTitle).length >= 3 && normalizedAuthors.length > 0;
+  const trimmedAuthors = hasTitleSearch ? authorNames.map((name) => name.trim()).filter(Boolean) : [];
   if (isbn13 !== null) {
     return {
       isbn13,
-      ...(normalizeCatalogTitle(trimmedTitle).length >= 3 ? {title: trimmedTitle} : {}),
-      ...(normalizedAuthors.length > 0 ? {authorNames: authorNames.map((name) => name.trim()).filter(Boolean)} : {}),
+      ...(hasTitleSearch ? {title: trimmedTitle, authorNames: trimmedAuthors} : {}),
     };
   }
-  if (normalizeCatalogTitle(trimmedTitle).length < 3 || normalizedAuthors.length === 0) return null;
-  return {title: trimmedTitle, authorNames: authorNames.map((name) => name.trim()).filter(Boolean)};
+  if (!hasTitleSearch) return null;
+  return {title: trimmedTitle, authorNames: trimmedAuthors};
 }
 
 export function selectionForResult(result: CatalogSearchResult): CatalogSelection {
