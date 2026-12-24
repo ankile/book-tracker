@@ -145,6 +145,7 @@ test('db-audit passes clean catalog state and reports catalog, projection, updat
 
   const cleanAudit = runAudit();
   assert.doesNotMatch(cleanAudit, /^catalog\./m);
+  assert.doesNotMatch(cleanAudit, /^book-sharing\./m);
 
   await Promise.all([
     db.doc(`catalogAuthors/${catalogTesterAuthorId}`).set({

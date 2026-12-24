@@ -167,7 +167,6 @@ Migration scripts in this repository follow these rules:
 - Emulator mode refuses to connect without an emulator host.
 - Dry-runs print planned changes without writing.
 - Write mode logs the applied result selected inside each transaction.
-- Scripts that call external catalogs cache responses in ignored local files.
 
 Database-specific options and extra flags are documented in the relevant
 script header. Do not infer them from another migration.

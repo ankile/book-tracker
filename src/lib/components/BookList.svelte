@@ -703,7 +703,7 @@
       <div class="row">
         <div class="col">
           <div class="book-identity">
-            <!-- Covers are hot-linked from Open Library (see migrate-enrich-books.ts).
+            <!-- Covers are hot-linked from metadata providers (see bookMetadata.ts).
                  The placeholder keeps the column width uniform for the books
                  without one, so the list's left edge never goes ragged. -->
             <!-- A linked book's cover is the way to its shared work: an

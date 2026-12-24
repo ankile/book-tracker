@@ -9,7 +9,7 @@ export const E2E_PASSWORD = 'valid-test-password';
 
 export function requireLocalEmulators(label = 'Browser tests'): void {
   for (const host of [process.env.FIRESTORE_EMULATOR_HOST, process.env.FIREBASE_AUTH_EMULATOR_HOST]) {
-    if (!/^127\.0\.0\.1:\d+$/.test(host ?? '')) {
+    if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(host ?? '')) {
       throw new Error(`${label} require the local Auth and Firestore emulators.`);
     }
   }

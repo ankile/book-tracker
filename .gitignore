@@ -10,6 +10,8 @@
 /.svelte-kit/
 
 .DS_Store
+*.log
+__pycache__/
 
 # Playwright test artifacts
 /playwright-report/

@@ -39,11 +39,10 @@ function shouldExport(name: string): boolean {
 }
 
 // No trigger touches book content: the client maintains finished in the
-// same writeBatch as every page mutation (src/lib/utils/finished.ts), and
-// migrate-normalize-books.ts repairs any drift a stale cached client
-// leaves behind. The bookIsFinished backstop trigger was deleted
-// 2026-08-11; note that eur3 rejects newly created gen1 Firestore
-// triggers, so any future book trigger must be gen2 (lowercase name).
+// same writeBatch as every page mutation (src/lib/utils/finished.ts).
+// The bookIsFinished backstop trigger was deleted 2026-08-11; note that eur3
+// rejects newly created gen1 Firestore triggers, so any future book trigger
+// must be gen2 (lowercase name).
 
 // Cascade-delete a book's updates subcollection. Runs server-side because
 // the client may delete a book while offline, where it cannot reliably
@@ -82,9 +81,10 @@ if (shouldExport("createUserDocument")) {
   exports.createUserDocument = functions
     .region("europe-west1")
     // failurePolicy: the user document is created only here (users/{uid} has
-    // no client write rule and savetoken refuses to create it), so a dropped
-    // sign-up event would leave an account that can never connect Toggl. The
-    // handler is idempotent (merge-set + conditional lifecycle create).
+    // no client write rule and timetracking-connect refuses to create it), so a
+    // dropped sign-up event would leave an account that can never connect a
+    // time tracker. The handler is idempotent (merge-set + conditional
+    // lifecycle create).
     .runWith({
       serviceAccount: FUNCTIONS_RUNTIME_SERVICE_ACCOUNT,
       maxInstances: AUTH_TRIGGER_MAX_INSTANCES,
@@ -203,12 +203,13 @@ if (shouldExport("deleteUserDocument")) {
     })
     .auth.user()
     .onDelete(async (user) => {
-      // Tombstone FIRST, credential second: savetoken re-checks the
-      // tombstone after writing a credential and undoes itself, so any
-      // credential that lands after this delete step is written by a call
-      // that will see the already-set tombstone and remove it (review F4 —
-      // the reverse order left a race where a still-valid ID token could
-      // strand a live credential on a deleted account).
+      // Tombstone FIRST, credential second: activateConnection re-checks the
+      // tombstone inside its activation transaction (and after repair writes)
+      // and removes any staged credential, so any credential that lands after
+      // this delete step is written by a call that will see the already-set
+      // tombstone and remove it (review F4 — the reverse order left a race
+      // where a still-valid ID token could strand a live credential on a
+      // deleted account).
       await tombstoneUser(user.uid);
       // Each cleanup must run even if another subsystem is temporarily down,
       // and retries converge both. The sharing setting is kept like every

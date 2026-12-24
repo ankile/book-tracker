@@ -48,6 +48,10 @@ test('audit traverses books beneath a missing user document and reports progress
   );
   assert.match(
     auditBefore,
+    new RegExp(`book\\.missing\\.currentPageUpdateId users/${phantomUid}/books/legacy`),
+  );
+  assert.match(
+    auditBefore,
     new RegExp(
       `book\\.progress-source-null-baseline users/${phantomUid}/books/unexplained-baseline ` +
       '\\[page 12 has no establishing update\\]',

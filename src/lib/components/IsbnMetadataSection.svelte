@@ -15,6 +15,7 @@
     metadata,
     onresult,
     notices,
+    inset = false,
   }: {
     inputId: string;
     isbn: string;
@@ -23,9 +24,16 @@
     metadata: BookMetadata;
     onresult: (sources: IsbnSources) => void;
     notices?: Snippet;
+    inset?: boolean;
   } = $props();
 
   let lookingUp = $state(false);
+  let lookupRequest = 0;
+
+  // Discard any in-flight lookup if the modal closes and unmounts this section.
+  $effect(() => () => {
+    lookupRequest += 1;
+  });
 
   async function lookupISBN() {
     if (!isbn.trim()) {
@@ -38,22 +46,25 @@
       return;
     }
     isbn = normalized;
+    const request = ++lookupRequest;
     lookingUp = true;
     error = '';
     try {
       const sources = await lookupIsbnSources(normalized, {
         google: async (isbn13) => (await lookupIsbn({ isbn: isbn13 })).data,
       });
+      if (request !== lookupRequest) return;
       if (sources.openLibrary === null && sources.google === null && sources.nb === null) {
         error = 'No book found for this ISBN';
         return;
       }
       onresult(sources);
     } catch (failure) {
+      if (request !== lookupRequest) return;
       error = 'Failed to look up ISBN. Please try again.';
       console.error('ISBN lookup error:', failure);
     } finally {
-      lookingUp = false;
+      if (request === lookupRequest) lookingUp = false;
     }
   }
 </script>
@@ -74,10 +85,10 @@
 </div>
 
 {#if notices}{@render notices()}{/if}
-{#if error}<div class="lookup-error" role="alert">{error}</div>{/if}
+{#if error}<div class="lookup-error" class:inset role="alert">{error}</div>{/if}
 
 {#if metadata.coverUrl || metadata.subjects.length > 0}
-  <div class="metadata-preview">
+  <div class="metadata-preview" class:inset>
     {#if metadata.coverUrl}
       <img class="cover-thumb" src={metadata.coverUrl} alt="Cover of {title}" referrerpolicy="no-referrer" />
     {/if}
@@ -145,6 +156,10 @@
     margin-top: 0.75rem;
     font-size: 0.85rem;
     color: #6c757d;
+  }
+
+  .inset {
+    margin-inline: 2em;
   }
 
   .cover-thumb {

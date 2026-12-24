@@ -128,10 +128,10 @@ the works and books that predate it (MIGRATIONS.md).
   bounded by the structural caps in `functions/src/catalogLimits.ts`. There
   is no consent or provenance gate: every account's books may seed the
   catalog.
-- **The migration.** `migrate-cross-user-works.ts` builds the catalog from the
-  personal books that already exist and links them. Its ids are deterministic
-  so a re-run creates nothing new. It never deletes: legacy per-user author
-  documents are retained, and tombstoned accounts are skipped entirely.
+- **The historical migration.** `migrate-cross-user-works.ts` (completed
+  2026-09-01, archived at tag `pre-cleanup-20261224-08544ff`) built the
+  initial catalog from existing personal books and linked them without
+  deleting legacy per-user author documents or touching tombstoned accounts.
 - **Admins.** Curation after the fact, never a precondition for creation.
 
 ## Sharing

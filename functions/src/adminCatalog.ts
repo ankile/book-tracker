@@ -687,8 +687,8 @@ async function externalIndexChanges(
 
 // The edition a book stands for when an admin links it without naming one,
 // minted from the book's own fields with the book's owner as creator. Its
-// id is a digest of the work and the book path — the formula the backfill
-// (book-edition-backfill.ts) uses too — so an apply, a repeated apply and a
+// id is a digest of the work and the book path — matching the completed
+// edition backfill formula — so an apply, a repeated apply and a
 // later relink all name one document: an edition already
 // there is reused, and an ISBN already indexed to the work joins that
 // edition instead. An ISBN indexed to another work is a conflict for the

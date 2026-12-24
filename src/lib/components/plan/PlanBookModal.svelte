@@ -310,6 +310,7 @@
 
   <IsbnMetadataSection
     inputId="plan-isbn"
+    inset
     bind:isbn
     bind:error
     {title}
