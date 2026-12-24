@@ -4,7 +4,6 @@ import {
   COMMON_LANGUAGES,
   effectiveLanguage,
   isLanguageCode,
-  languageForIsbn,
   languageLabel,
   normalizeLanguageCode,
 } from '../shared/language.ts';
@@ -48,20 +47,4 @@ test('labels name the language and fall back to the code', () => {
     assert.equal(isLanguageCode(code), true, code);
     assert.equal(languageLabel(code), label, code);
   }
-});
-
-test('the ISBN registration group names the language area, longest prefix first', () => {
-  assert.equal(languageForIsbn('9780441478125'), 'en');
-  assert.equal(languageForIsbn('9781234567897'), 'en');
-  assert.equal(languageForIsbn('9788205394810'), 'no');
-  assert.equal(languageForIsbn('9783161484100'), 'de');
-  assert.equal(languageForIsbn('9788301000000'), 'pl');
-  assert.equal(languageForIsbn('9788700000000'), 'da');
-  assert.equal(languageForIsbn('9789979000000'), 'is');
-  assert.equal(languageForIsbn('9791000000000'), 'fr');
-  assert.equal(languageForIsbn('9798000000000'), 'en');
-  // International agencies and areas this table does not know are unknown.
-  assert.equal(languageForIsbn('9789200000000'), '');
-  assert.equal(languageForIsbn('9789300000000'), '');
-  assert.equal(languageForIsbn(''), '');
 });

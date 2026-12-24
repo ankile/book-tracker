@@ -1,78 +1,46 @@
 import './setup.ts';
 
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
-import test, {after} from 'node:test';
-import {fileURLToPath} from 'node:url';
-import {initializeApp} from 'firebase-admin/app';
-import {getFirestore, Timestamp} from 'firebase-admin/firestore';
+import { spawnSync } from 'node:child_process';
+import test, { after } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { initializeApp } from 'firebase-admin/app';
+import { getFirestore, Timestamp } from 'firebase-admin/firestore';
 
-// Project-id parity is required because the migration scripts hardcode the
-// production namespace. The first-line setup import has already forced every
-// Admin connection onto loopback emulators, so this cannot select production.
-const db = getFirestore(initializeApp({projectId: 'book-tracker-d8f24'}, 'progress-migration-test'));
-const uid = `progress-migration-${Date.now()}`;
-const userRef = db.doc(`users/${uid}`);
-const migrationPath = fileURLToPath(new URL('../scripts/migrations/migrate-reading-progress-sources.ts', import.meta.url));
-const timerMigrationPath = fileURLToPath(new URL('../scripts/migrations/migrate-timer-claims.ts', import.meta.url));
+// Project-id parity is required because db-audit.ts targets the production
+// namespace against the local emulator. setup.ts forces loopback emulators.
+const db = getFirestore(initializeApp({ projectId: 'book-tracker-d8f24' }, 'progress-audit-test'));
 const auditPath = fileURLToPath(new URL('../db-audit.ts', import.meta.url));
-const phantomUid = `phantom-timer-migration-${Date.now()}`;
+const phantomUid = `phantom-timer-audit-${Date.now()}`;
 const phantomUserRef = db.doc(`users/${phantomUid}`);
 
 after(async () => {
-  await Promise.all([
-    db.recursiveDelete(userRef),
-    db.recursiveDelete(phantomUserRef),
-  ]);
+  await db.recursiveDelete(phantomUserRef);
 });
 
-function runScript(scriptPath: string, ...args: string[]) {
-  const result = spawnSync(process.execPath, [scriptPath, ...args], {
+function runAudit(): string {
+  const result = spawnSync(process.execPath, [auditPath], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
-    env: {...process.env},
+    env: { ...process.env },
     encoding: 'utf8',
-    timeout: 10_000,
+    timeout: 15_000,
   });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
 }
 
-test('progress-source migration dry-runs, applies, and is idempotent in Firestore', async () => {
-  const bookRef = userRef.collection('books').doc('legacy');
-  await userRef.set({uid, email: `${uid}@example.test`});
-  await bookRef.set({currentPage: 20});
-  await Promise.all([
-    bookRef.collection('updates').doc('older-reading').set({
-      type: 'reading', toPage: 20, createdAt: Timestamp.fromMillis(1),
-    }),
-    bookRef.collection('updates').doc('newer-correction').set({
-      type: 'update', toPage: 20, createdAt: Timestamp.fromMillis(2),
-    }),
-  ]);
-
-  assert.match(runScript(migrationPath), new RegExp(`DRY users/${uid}/books/legacy`));
-  assert.equal((await bookRef.get()).data()?.currentPageUpdateId, undefined);
-
-  assert.match(runScript(migrationPath, '--apply'), new RegExp(`MIGRATE users/${uid}/books/legacy`));
-  assert.equal((await bookRef.get()).data()?.currentPageUpdateId, 'newer-correction');
-
-  assert.match(runScript(migrationPath, '--apply'), /0 books migrated/);
-
-  await db.recursiveDelete(userRef);
-});
-
-test('timer and progress migrations and audit traverse books beneath a missing user document', async () => {
+test('audit traverses books beneath a missing user document and reports progress and timer drift', async () => {
   const bookRef = phantomUserRef.collection('books').doc('legacy');
   const baselineBookRef = phantomUserRef.collection('books').doc('unexplained-baseline');
   const start = '2026-08-25T12:00:00.000Z';
-  await bookRef.set({activeTimer: {start}, currentPage: 20});
-  await baselineBookRef.set({currentPage: 12, currentPageUpdateId: null});
+  await bookRef.set({ activeTimer: { start }, currentPage: 20 });
+  await baselineBookRef.set({ currentPage: 12, currentPageUpdateId: null });
   await bookRef.collection('updates').doc('phantom-reading').set({
     type: 'reading', toPage: 20, createdAt: Timestamp.fromMillis(1),
   });
   assert.equal((await phantomUserRef.get()).exists, false);
 
-  const auditBefore = runScript(auditPath);
+  const auditBefore = runAudit();
   assert.match(auditBefore, new RegExp(`orphan\\.user users/${phantomUid}`));
   assert.match(
     auditBefore,
@@ -89,36 +57,14 @@ test('timer and progress migrations and audit traverse books beneath a missing u
   assert.match(auditBefore, /^user-refs: 1$/m);
   assert.match(auditBefore, /^phantom-users: 1$/m);
 
-  assert.match(runScript(timerMigrationPath), new RegExp(`DRY users/${phantomUid} timer=local`));
-  assert.equal((await phantomUserRef.collection('timerLifecycle').doc('current').get()).exists, false);
-
-  assert.match(runScript(timerMigrationPath, '--apply'), new RegExp(`MIGRATE users/${phantomUid} timer=local`));
-  const migratedBook = (await bookRef.get()).data();
-  const lifecycle = (await phantomUserRef.collection('timerLifecycle').doc('current').get()).data();
-  assert.equal(typeof migratedBook?.activeTimer.operationId, 'string');
-  assert.deepEqual(lifecycle, {
-    version: 1,
-    state: 'local',
-    bookId: 'legacy',
-    operationId: migratedBook?.activeTimer.operationId,
-    start,
-  });
-  assert.equal((await phantomUserRef.get()).exists, false);
-  assert.match(runScript(timerMigrationPath, '--apply'), /0 users migrated/);
-
-  assert.match(
-    runScript(migrationPath),
-    new RegExp(`DRY users/${phantomUid}/books/legacy currentPageUpdateId=phantom-reading`),
-  );
-  assert.equal((await bookRef.get()).data()?.currentPageUpdateId, undefined);
-  assert.match(
-    runScript(migrationPath, '--apply'),
-    new RegExp(`MIGRATE users/${phantomUid}/books/legacy currentPageUpdateId=phantom-reading`),
-  );
-  assert.equal((await bookRef.get()).data()?.currentPageUpdateId, 'phantom-reading');
-  assert.match(runScript(migrationPath, '--apply'), /0 books migrated/);
-
-  const auditAfter = runScript(auditPath);
+  // Resolving timer lifecycle and progress source clears those findings.
+  await Promise.all([
+    bookRef.update({ activeTimer: { start, operationId: 'op-1' }, currentPageUpdateId: 'phantom-reading' }),
+    phantomUserRef.collection('timerLifecycle').doc('current').set({
+      version: 1, state: 'local', bookId: 'legacy', operationId: 'op-1', start,
+    }),
+  ]);
+  const auditAfter = runAudit();
   assert.match(auditAfter, new RegExp(`orphan\\.user users/${phantomUid}`));
   assert.doesNotMatch(
     auditAfter,

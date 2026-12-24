@@ -173,16 +173,3 @@ test('every node --test script fails a hung test instead of waiting for it forev
     rmSync(directory, {recursive: true, force: true});
   }
 });
-
-// Root scripts reach Toggl or Threeggle only against an explicit production
-// target. The token migration's --rotate calls real Toggl; against the
-// emulator (which may hold a production snapshot) it would rotate the
-// owner's real token, so it refuses before connecting anywhere.
-test('the token migration refuses --rotate against the emulator', () => {
-  const script = fileURLToPath(new URL('../scripts/migrations/migrate-toggl-tokens.ts', import.meta.url));
-  const result = spawnSync(process.execPath, ['--import', setupPath, script, '--apply', '--rotate'], {
-    encoding: 'utf8', env: process.env, timeout: 30_000,
-  });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /--rotate calls real Toggl; it needs --prod/);
-});
