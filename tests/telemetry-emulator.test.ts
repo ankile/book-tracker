@@ -91,12 +91,6 @@ await adminAccountRef.set({uid: ADMIN_UID});
 // was there before so the run's rows can be removed afterwards.
 const auditBefore = new Set((await db.collection('adminAudit').listDocuments()).map((ref) => ref.id));
 
-async function rowsFor(uid: string | null) {
-  return (await db.collection('logEvents').where('uid', '==', uid).get()).docs.filter((d) =>
-    d.id.startsWith(run) || d.get('message')?.includes?.(run) || uid?.startsWith(run),
-  );
-}
-
 async function quota(uid: string) {
   return (await db.doc(`users/${uid}/functionQuotas/issueReports`).get()).data();
 }

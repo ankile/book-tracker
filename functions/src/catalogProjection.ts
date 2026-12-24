@@ -8,7 +8,7 @@ import {
 } from "firebase-admin/firestore";
 import {onDocumentWritten} from "firebase-functions/v2/firestore";
 import {EVENT_INGRESS, FUNCTIONS_RUNTIME_SERVICE_ACCOUNT} from "./runtime";
-import {sharingConsent} from "./sharingConsent";
+import {sharingConsent} from "../../shared/sharingConsent";
 
 // Page size only, not a bound on the owner: both directions page to the end
 // (see withdrawOwner and refreshOwner).

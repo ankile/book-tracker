@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   parseNbItem, deriveFictionFromNbGenres, extractModsCoverUrl, extractModsGenres, extractModsLanguage,
-  flipCatalogueName, nbCoverCandidate,
+  flipCatalogueName,
 } from "../src/lib/utils/nasjonalbiblioteket.ts";
 
 const item = {
@@ -68,14 +68,6 @@ test("a sanitized public cover can accompany the catalogue item", () => {
     parseNbItem(item, [], "https://media.aja.bs.no/cover/original.jpg").coverUrl,
     "https://media.aja.bs.no/cover/original.jpg",
   );
-
-  // In-copyright NB scans can return 403; the migration verifies this
-  // separate candidate before storing it.
-  assert.equal(
-    nbCoverCandidate("URN:NBN:no-nb_digibok_2016011906027"),
-    "https://www.nb.no/services/image/resolver/URN:NBN:no-nb_digibok_2016011906027_C1/full/0,400/0/native.jpg",
-  );
-  assert.equal(nbCoverCandidate(""), "");
 });
 
 test("catalogue names flip into display order", () => {

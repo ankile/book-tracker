@@ -1,9 +1,8 @@
 import type { BookLookupResult, BookMetadata } from '../interfaces/metadata.ts';
 
 // ISBN-derived book metadata: the field set, its empty defaults, and the
-// parser for Open Library `api/books?jscmd=data` records. Shared by the
-// add/edit modal's Look up button and migrate-enrich-books.ts so the two
-// write identical shapes. The fields are advisory display data. Rules
+// parser for Open Library `api/books?jscmd=data` records, used by the
+// add/edit and plan modals' Look up button. The fields are advisory display data. Rules
 // allowlist and validate them, but authorization must never trust catalog
 // metadata to describe an owner's permissions.
 //
@@ -33,46 +32,37 @@ const GENERIC_SUBJECTS = new Set([
   'non fiction',
 ]);
 
-// Returns { title, authorNames, pageCount, ...metadata fields }. The first
-// three are lookup conveniences for the modal; the migration reads only the
-// metadata fields (title/pageCount are user-owned on existing books).
-// coverUrl stores the -M size; -S/-L are the same URL with the suffix
-// swapped, so one stored URL serves every display size.
-export interface OpenLibraryBookRecord {
-  title?: string;
-  authors?: { name: string }[];
-  number_of_pages?: number;
-  cover?: { small?: string; medium?: string; large?: string };
-  publishers?: { name: string }[];
-  publish_date?: string;
-  subjects?: { name: string }[];
-}
+export type Data = Record<string, unknown>;
 
-type Data = Record<string, unknown>;
-
-function isRecord(value: unknown): value is Data {
+export function isRecord(value: unknown): value is Data {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function requireRecord(value: unknown, source: string): Data {
+export function requireRecord(value: unknown, source: string): Data {
   if (!isRecord(value)) {
     throw new TypeError(`${source} must be an object.`);
   }
   return value;
 }
 
-function optionalRecord(value: unknown): Data | undefined {
+export function optionalRecord(value: unknown): Data | undefined {
   return isRecord(value) ? value : undefined;
 }
 
-function optionalString(value: unknown): string | undefined {
+export function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-function optionalPageCount(value: unknown): number | undefined {
+export function optionalPageCount(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? value
     : undefined;
+}
+
+export function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
 }
 
 function namedEntries(value: unknown): string[] {

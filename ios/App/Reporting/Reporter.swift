@@ -49,12 +49,6 @@ protocol BackgroundTaskRunner {
     @MainActor func begin(_ name: String, onExpire: @escaping @MainActor () -> Void) -> () -> Void
 }
 
-extension BackgroundTaskRunner {
-    @MainActor func begin(_ name: String) -> () -> Void {
-        begin(name, onExpire: {})
-    }
-}
-
 /// Posts token changes to the report endpoint. A change it could not deliver
 /// stays queued, in order, and is retried when the network returns and on
 /// foreground. Nothing is reported until a secret is registered.

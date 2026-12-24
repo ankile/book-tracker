@@ -11,7 +11,6 @@
     authorNamesById,
     bookKey,
     booksByWork,
-    catalogAuthorNames,
     createEditionDraft,
     creatorLabel,
     duplicateFindingsFor,

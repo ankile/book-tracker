@@ -20,23 +20,24 @@
   import AuthorInput from '../AuthorInput.svelte';
   import CatalogMatchPanel from '../CatalogMatchPanel.svelte';
   import Input from '../Input.svelte';
+  import IsbnMetadataSection from '../IsbnMetadataSection.svelte';
   import ModalCard from '../ModalCard.svelte';
+  import NewAuthorDetails from '../NewAuthorDetails.svelte';
   import { CatalogDraft } from '../catalogDraft.svelte.ts';
   import { Database } from '../../firebase/db.ts';
   import { user } from '../../firebase/auth.ts';
-  import { catalogAddEdition, catalogCreate, lookupIsbn } from '../../firebase/functions.ts';
-  import { effectiveLanguage, languageLabel } from '../../../../shared/language.ts';
+  import { catalogAddEdition, catalogCreate } from '../../firebase/functions.ts';
   import type { Author, AuthorChip } from '../../interfaces/author.ts';
   import type { Book } from '../../interfaces/book.ts';
   import type { CatalogSearchResult } from '../../interfaces/catalog.ts';
   import type { PlannedEntry } from '../../interfaces/readingPlan.ts';
-  import { AUTHOR_KINDS, resolveChip } from '../../utils/authors.ts';
+  import { splitPersonName } from '../../utils/authors.ts';
   import { completeBookDraft } from '../../utils/bookDraft.ts';
-  import { fillMissingItems, fillMissingPageCount, fillMissingText, MAX_BOOK_AUTHORS } from '../../utils/bookForm.ts';
-  import { EMPTY_METADATA, selectLookupMetadata } from '../../utils/bookMetadata.ts';
+  import { applyCatalogFill, applyIsbnFill, MAX_BOOK_AUTHORS } from '../../utils/bookForm.ts';
+  import { EMPTY_METADATA } from '../../utils/bookMetadata.ts';
   import { buildCatalogSearchRequest, linkedBooksForWork } from '../../utils/catalogClient.ts';
   import { normalizeIsbn } from '../../utils/isbn.ts';
-  import { lookupIsbnSources } from '../../utils/isbnLookup.ts';
+  import type { IsbnSources } from '../../utils/isbnLookup.ts';
   import { acceptReportedWrite } from '../../utils/offlineWrite.ts';
   import { validateBookTitle } from '../../utils/validation.ts';
 
@@ -89,7 +90,6 @@
   let isbn = $state('');
   let metadata = $state<BookMetadata>({ ...EMPTY_METADATA });
   const catalog = new CatalogDraft();
-  let lookingUp = $state(false);
   let error = $state('');
   let settling = $state(false);
   let write = $state({ accepted: false });
@@ -127,16 +127,11 @@
       subjects: entry.subjects, fiction: entry.fiction, language: entry.language,
     };
     authorChips = entry === null ? [] : entry.authors.map((author) => (
-      author.id === null ? { id: null, name: author.name, kind: 'person', ...splitName(author.name) } : { id: author.id, name: author.name }
+      author.id === null ? { id: null, name: author.name, kind: 'person', ...splitPersonName(author.name) } : { id: author.id, name: author.name }
     ));
     catalog.seed(entry?.catalogLink ?? null, entry?.catalogLink?.matchMethod === 'isbn' ? normalizeIsbn(entry.isbn) : null);
     error = '';
   });
-
-  function splitName(name: string): { givenName: string; familyName: string } {
-    const parts = name.trim().split(/\s+/);
-    return { givenName: parts.slice(0, -1).join(' '), familyName: parts.at(-1) ?? '' };
-  }
 
   const catalogAuthorNames = $derived(authorChips.map((chip) => chip.name).filter(Boolean));
   $effect(() => {
@@ -164,53 +159,21 @@
 
   function selectCatalogResult(result: CatalogSearchResult, touched = true) {
     catalog.select(result, touched, isbn);
-    title = fillMissingText(title, result.edition?.title || result.work.canonicalTitle);
-    authorChips = fillMissingItems(
-      authorChips,
-      result.work.authors.slice(0, MAX_BOOK_AUTHORS).map((author) => resolveChip(author.canonicalName, authorList)),
-    );
-    pageCount = fillMissingPageCount(pageCount, [result.edition?.suggestedPageCount ?? undefined]);
-    metadata = {
-      coverUrl: fillMissingText(metadata.coverUrl, result.edition?.coverUrl || result.work.coverUrl),
-      publisher: fillMissingText(metadata.publisher, result.edition?.publisher ?? ''),
-      publishedDate: fillMissingText(metadata.publishedDate, result.edition?.publishedDate ?? ''),
-      subjects: fillMissingItems(metadata.subjects, result.work.subjects),
-      fiction: metadata.fiction ?? result.work.fiction,
-      language: fillMissingText(metadata.language, effectiveLanguage(result.edition?.language ?? '', result.work.language)),
-    };
+    const filled = applyCatalogFill({ title, authorChips, pageCount, metadata }, result, authorList);
+    title = filled.title;
+    authorChips = filled.authorChips;
+    pageCount = filled.pageCount;
+    metadata = filled.metadata;
+    if (filled.truncatedAuthorsMessage !== null) catalog.message = filled.truncatedAuthorsMessage;
   }
 
-  async function lookupISBN() {
-    const normalized = normalizeIsbn(isbn);
-    if (normalized === null) {
-      error = 'Not a valid ISBN-10 or ISBN-13 (check digit mismatch?)';
-      return;
-    }
-    isbn = normalized;
-    lookingUp = true;
-    error = '';
-    try {
-      const { openLibrary, google, nb } = await lookupIsbnSources(normalized, {
-        google: async (isbn13) => (await lookupIsbn({ isbn: isbn13 })).data,
-      });
-      const primary = openLibrary ?? google ?? nb;
-      if (primary === null) {
-        error = 'No book found for this ISBN';
-        return;
-      }
-      title = fillMissingText(title, primary.title);
-      authorChips = fillMissingItems(
-        authorChips,
-        primary.authorNames.slice(0, MAX_BOOK_AUTHORS).map((name) => resolveChip(name, authorList)),
-      );
-      pageCount = fillMissingPageCount(pageCount, [primary.pageCount, google?.pageCount, nb?.pageCount]);
-      metadata = selectLookupMetadata(openLibrary, google, nb);
-    } catch (failure) {
-      error = 'Failed to look up ISBN. Please try again.';
-      console.error('ISBN lookup error:', failure);
-    } finally {
-      lookingUp = false;
-    }
+  function applyLookupResult(sources: IsbnSources) {
+    const filled = applyIsbnFill({ title, authorChips, pageCount, metadata }, sources, authorList);
+    if (filled === null) return;
+    title = filled.title;
+    authorChips = filled.authorChips;
+    pageCount = filled.pageCount;
+    metadata = filled.metadata;
   }
 
   function plannedAuthors(chips: AuthorChip[]): PlannedAuthor[] {
@@ -310,75 +273,10 @@
     height: 1em;
   }
 
-  .new-author-detail {
-    display: flex;
-    gap: 0.4rem;
-    margin: 0.4rem 2em 0;
-  }
-
-  .new-author-detail .detail-kind {
-    flex: 0 0 auto;
-    width: auto;
-  }
-
-  .new-author-detail input {
-    min-width: 0;
-  }
-
-  .isbn-container {
-    display: flex;
-    gap: 0.5rem;
-    align-items: flex-start;
-  }
-
-  .isbn-input-wrapper {
-    flex: 1;
-  }
-
-  .lookup-button {
-    padding: 0.375rem 0.75rem;
-    background-color: #1b7179;
-    color: white;
-    border: none;
-    border-radius: 4px;
-    cursor: pointer;
-    font-size: 0.9rem;
-    white-space: nowrap;
-    height: fit-content;
-    min-height: 44px;
-    margin-top: 1.6rem;
-  }
-
-  .lookup-button:disabled {
-    background-color: #6c757d;
-    cursor: not-allowed;
-  }
-
-  .error {
-    color: #d9534f;
-    font-size: 0.85rem;
-    margin: 0.25rem 2em 0;
-  }
-
   .hint {
     color: #53636a;
     font-size: 0.85rem;
     margin: 0.25rem 2em 0;
-  }
-
-  .metadata-preview {
-    display: flex;
-    gap: 0.75rem;
-    align-items: flex-start;
-    margin: 0.75rem 2em 0;
-    font-size: 0.85rem;
-    color: #6c757d;
-  }
-
-  .cover-thumb {
-    width: 3.5rem;
-    flex: 0 0 auto;
-    border-radius: 3px;
   }
 </style>
 
@@ -399,19 +297,7 @@
     <AuthorInput bind:chips={authorChips} authors={authorList} inputId="plan-author" disabled={settling} />
   </Input>
 
-  {#each authorChips.filter((c) => c.id === null) as chip (chip)}
-    <div class="new-author-detail">
-      <select class="form-select detail-kind" aria-label={`Kind of new author ${chip.name}`} disabled={settling} bind:value={chip.kind}>
-        {#each AUTHOR_KINDS as kind (kind)}<option value={kind}>{kind}</option>{/each}
-      </select>
-      {#if chip.kind === 'person'}
-        <input type="text" class="form-control" placeholder="First name(s)" aria-label={`First name(s) of ${chip.name}`} disabled={settling} bind:value={chip.givenName} />
-        <input type="text" class="form-control" placeholder="Last name" aria-label={`Last name of ${chip.name}`} required disabled={settling} bind:value={chip.familyName} />
-      {:else}
-        <input type="text" class="form-control" placeholder="Name" aria-label={`Name of ${chip.name}`} required disabled={settling} bind:value={chip.name} />
-      {/if}
-    </div>
-  {/each}
+  <NewAuthorDetails bind:chips={authorChips} disabled={settling} />
 
   <div class="space"></div>
 
@@ -422,38 +308,23 @@
 
   <div class="space"></div>
 
-  <div class="isbn-container">
-    <div class="isbn-input-wrapper">
-      <Input label="ISBN number (optional)" inputId="plan-isbn">
-        <input id="plan-isbn" class="form-control" type="text" bind:value={isbn} placeholder="ISBN" />
-      </Input>
-    </div>
-    <button type="button" class="lookup-button" onclick={lookupISBN} disabled={lookingUp || !isbn.trim()}>
-      {lookingUp ? 'Looking up...' : 'Look up'}
-    </button>
-  </div>
-
-  {#if isbnMatches.length > 0}
-    <p class="hint" role="status">You already have {isbnMatches.map((book) => book.title).join(', ')} with this ISBN.</p>
-  {/if}
-  {#if duplicatePlanned.length > 0}
-    <p class="hint" role="status">Already in your plan: {duplicatePlanned.map((planned) => planned.title).join(', ')}.</p>
-  {/if}
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
-
-  {#if metadata.coverUrl || metadata.subjects.length > 0}
-    <div class="metadata-preview">
-      {#if metadata.coverUrl}
-        <img class="cover-thumb" src={metadata.coverUrl} alt="Cover of {title}" referrerpolicy="no-referrer" />
+  <IsbnMetadataSection
+    inputId="plan-isbn"
+    inset
+    bind:isbn
+    bind:error
+    {title}
+    {metadata}
+    onresult={applyLookupResult}>
+    {#snippet notices()}
+      {#if isbnMatches.length > 0}
+        <p class="hint" role="status">You already have {isbnMatches.map((book) => book.title).join(', ')} with this ISBN.</p>
       {/if}
-      <div>
-        {#if metadata.fiction !== null}<div>{metadata.fiction ? 'Fiction' : 'Non-fiction'}</div>{/if}
-        {#if metadata.subjects.length > 0}<div>{metadata.subjects.slice(0, 6).join(' · ')}</div>{/if}
-        {#if metadata.publisher || metadata.publishedDate}<div>{[metadata.publisher, metadata.publishedDate].filter(Boolean).join(', ')}</div>{/if}
-        {#if metadata.language}<div>{languageLabel(metadata.language)}</div>{/if}
-      </div>
-    </div>
-  {/if}
+      {#if duplicatePlanned.length > 0}
+        <p class="hint" role="status">Already in your plan: {duplicatePlanned.map((planned) => planned.title).join(', ')}.</p>
+      {/if}
+    {/snippet}
+  </IsbnMetadataSection>
 
   <CatalogMatchPanel
     suggestions={catalog.results}

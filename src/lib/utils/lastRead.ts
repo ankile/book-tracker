@@ -12,8 +12,8 @@
 // correction are 'update' rows with zero or negative pagesRead: they
 // correct the record, they are not reading.
 //
-// Plain module with no Firebase imports: migrate-last-read-at.ts and
-// db-audit.ts share this exact rule with the client.
+// Plain module with no Firebase imports: db-audit.ts shares this exact rule
+// with the client.
 
 export interface ReadActivityRow<T extends { toMillis(): number }> {
   id: string;

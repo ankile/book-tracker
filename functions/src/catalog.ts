@@ -33,7 +33,7 @@ import {
 import {consumeQuota} from "./quota";
 import {requireLiveUser, requireVerifiedUid} from "./callerGuards";
 import {sharedWorkOwnerId} from "./catalogProjection";
-import {readerIdentity, sharingConsent, validTimeZone} from "./sharingConsent";
+import {readerIdentity, sharingConsent, validTimeZone} from "../../shared/sharingConsent";
 import {CATALOG_LIMITS} from "../../shared/catalogLimits";
 import {externalIndexDigestInput, normalizeCatalogTitle} from "../../shared/catalogIdentity";
 import {matchedWordEstimate} from "../../shared/wordEstimate";

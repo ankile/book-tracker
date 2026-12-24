@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { initializeApp, deleteApp, getApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
-import { getFirestore, Timestamp } from "firebase-admin/firestore";
+import { getApp } from "firebase-admin/app";
+import { getFirestore } from "firebase-admin/firestore";
 import { test, expect, type Page } from "@playwright/test";
+import { createTimerBrowserFixture, loginAs } from "./helpers.ts";
 
 // The iPhone shell's bridge (docs/ios-live-activity.md), against a fake
 // window.webkit.messageHandlers.bookTracker that records every message.
@@ -17,85 +17,16 @@ declare global {
   }
 }
 
-async function fixture() {
-  if (
-    // Loopback only, on whatever ports the run chose (emulator-exec.ts).
-    !/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "") ||
-    !/^127\.0\.0\.1:\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? "")
-  )
-    throw new Error("Local emulators required.");
-  const uid = `shell-browser-${randomUUID()}`,
-    email = `${uid}@example.test`,
-    password = "local-browser-test-password";
-  const app = initializeApp({ projectId: "book-tracker-d8f24" }, uid),
-    db = getFirestore(app),
-    auth = getAuth(app),
-    user = db.doc(`users/${uid}`),
-    book = user.collection("books").doc("reading");
-  await auth.createUser({ uid, email, password, emailVerified: true });
-  await user.set({ uid, email, timeTracking: { provider: "none", revision: randomUUID() } });
-  await db
-    .doc("configuration/timeTracking")
-    .set({ threeggleEnabled: false, timerWriteVersion: 2 });
-  await user
-    .collection("timerLifecycle")
-    .doc("current")
-    .set({ version: 1, state: "idle", cleared: null });
-  const author = db.doc(`catalogAuthors/${uid}`);
-  await author.set({
-    canonicalName: "Shell Author",
-    alternateNames: [],
-    nameKeys: ["shell author"],
-    sortName: "Shell Author",
-    kind: "entity",
-    status: "active",
-    mergedFrom: [],
-    createdAt: Timestamp.now(),
-    updatedAt: Timestamp.now(),
+const fixture = () =>
+  createTimerBrowserFixture({
+    prefix: "shell-browser",
+    authorName: "Shell Author",
+    bookTitle: "Shell reading book",
+    timerWriteVersion: 2,
   });
-  await book.set({
-    owner: user,
-    authorIds: [uid],
-    title: "Shell reading book",
-    activeTimer: null,
-    currentPage: 10,
-    currentPageUpdateId: null,
-    pageCount: 100,
-    finished: false,
-    pagesRead: 10,
-    timeRead: 20,
-    isbn: "",
-    coverUrl: "",
-    publisher: "",
-    publishedDate: "",
-    subjects: [],
-    fiction: null,
-    createdAt: Timestamp.now(),
-    updatedAt: Timestamp.now(),
-  });
-  return {
-    uid,
-    email,
-    password,
-    db,
-    user,
-    book,
-    cleanup: async () => {
-      await db.recursiveDelete(user);
-      await author.delete();
-      await auth.deleteUser(uid);
-      await db.doc("configuration/timeTracking").delete();
-      await deleteApp(app);
-    },
-  };
-}
 
-async function logIn(page: Page, f: { email: string; password: string }) {
-  await page.goto("/");
-  await page.getByLabel("Email address", { exact: true }).fill(f.email);
-  await page.getByLabel("Password", { exact: true }).fill(f.password);
-  await page.getByRole("button", { name: "Log in", exact: true }).click();
-}
+const logIn = (page: Page, f: { email: string; password: string }) =>
+  loginAs(page, f.email, { password: f.password, waitForNav: false });
 
 const messages = (page: Page) => page.evaluate(() => window.shellMessages);
 const timerMessages = async (page: Page) =>

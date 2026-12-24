@@ -1,5 +1,12 @@
 import { normalizeLanguageCode } from '../../../shared/language.ts';
 import type { BookLookupResult } from '../interfaces/metadata.ts';
+import {
+  optionalPageCount,
+  optionalRecord,
+  optionalString,
+  requireRecord,
+  stringList,
+} from './bookMetadata.ts';
 
 // Nasjonalbiblioteket (api.nb.no) — the third metadata source, and the
 // only one that reliably knows Norwegian editions. Free, no API key, and
@@ -28,59 +35,8 @@ export function nbModsUrl(itemId: string): string {
   return `https://api.nb.no/catalog/v1/metadata/${itemId}/mods`;
 }
 
-// The scanned cover page of a digitised book. Restricted for in-copyright
-// titles (403), so callers must verify before storing — nbCoverCandidate
-// only builds the URL.
-export function nbCoverCandidate(urn: string): string {
-  return urn ? `https://www.nb.no/services/image/resolver/${urn}_C1/full/0,400/0/native.jpg` : '';
-}
-
-// MODS genres come from a separate request; pass [] when not fetched.
-export interface NbItem {
-  metadata?: {
-    title?: string;
-    creators?: string[];
-    pageCount?: number;
-    originInfo?: { publisher?: string; issued?: string };
-    identifiers?: { urn?: string };
-  };
-}
-
 export interface NbBookLookupResult extends BookLookupResult {
   urn: string;
-}
-
-type Data = Record<string, unknown>;
-
-function isRecord(value: unknown): value is Data {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function requireRecord(value: unknown): Data {
-  if (!isRecord(value)) {
-    throw new TypeError('Nasjonalbiblioteket item must be an object.');
-  }
-  return value;
-}
-
-function optionalRecord(value: unknown): Data | undefined {
-  return isRecord(value) ? value : undefined;
-}
-
-function optionalString(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-function optionalPageCount(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-    ? value
-    : undefined;
-}
-
-function strings(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === 'string')
-    : [];
 }
 
 export function parseNbItem(
@@ -89,17 +45,17 @@ export function parseNbItem(
   publicCoverUrl: string = '',
   language: string = '',
 ): NbBookLookupResult {
-  const data = requireRecord(item);
+  const data = requireRecord(item, 'Nasjonalbiblioteket item');
   const md = optionalRecord(data.metadata) ?? {};
   const originInfo = optionalRecord(md.originInfo);
   const identifiers = optionalRecord(md.identifiers);
-  const validGenres = strings(genres);
+  const validGenres = stringList(genres);
   const subjects = [...new Set(
     validGenres.map((genre) => genre.trim()).filter((genre) => genre !== '' && !GENRE_STOPWORDS.has(genre.toLowerCase()))
   )];
   return {
     title: optionalString(md.title) ?? '',
-    authorNames: strings(md.creators).map(flipCatalogueName),
+    authorNames: stringList(md.creators).map(flipCatalogueName),
     pageCount: optionalPageCount(md.pageCount),
     coverUrl: publicCoverUrl,
     publisher: optionalString(originInfo?.publisher) ?? '',

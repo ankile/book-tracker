@@ -7,27 +7,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { deleteApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { Timestamp, getFirestore } from 'firebase-admin/firestore';
-import { expect, test, type Page } from '@playwright/test';
-
-const PROJECT_ID = 'book-tracker-d8f24';
-const PASSWORD = 'valid-test-password';
-
-function requireLocalEmulators(): void {
-  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
-    throw new Error('Word-speed browser tests require the local Firestore emulator.');
-  }
-  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '')) {
-    throw new Error('Word-speed browser tests require the local Auth emulator.');
-  }
-}
-
-async function login(page: Page, email: string): Promise<void> {
-  await page.goto('/');
-  await page.getByLabel('Email address', { exact: true }).fill(email);
-  await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
-  await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toBeVisible();
-}
+import { expect, test } from '@playwright/test';
+import { E2E_PASSWORD as PASSWORD, E2E_PROJECT_ID as PROJECT_ID, loginAs as login, requireLocalEmulators } from './helpers.ts';
 
 const wordEstimate = (pageCountBasis: number, wordsPerPage: number) => ({
   method: 'random-pages', countingVersion: 1, pageCountBasis, chosenPages: 0, randomPages: 16,

@@ -3,20 +3,7 @@ import { deleteApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, Timestamp, getFirestore } from 'firebase-admin/firestore';
 import { expect, test, type ConsoleMessage, type Page } from '@playwright/test';
-
-const PROJECT_ID = 'book-tracker-d8f24';
-const TEST_PASSWORD = 'valid-test-password';
-
-function requireLocalEmulators(): void {
-  const firestoreHost = process.env.FIRESTORE_EMULATOR_HOST;
-  const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
-  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(firestoreHost ?? '')) {
-    throw new Error(`Expected the local Firestore emulator, got ${firestoreHost ?? 'unset'}`);
-  }
-  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(authHost ?? '')) {
-    throw new Error(`Expected the local Auth emulator, got ${authHost ?? 'unset'}`);
-  }
-}
+import { E2E_PASSWORD as TEST_PASSWORD, E2E_PROJECT_ID as PROJECT_ID, requireLocalEmulators } from './helpers.ts';
 
 function capturePermissionErrors(page: Page, errors: string[]): void {
   page.on('console', (message: ConsoleMessage) => {

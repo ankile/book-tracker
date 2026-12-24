@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Timestamp } from 'firebase/firestore';
 import {
+  applyCatalogFill,
+  applyIsbnFill,
   bookDeletionPolicy,
   executeBookWrite,
   fillMissingItems,
@@ -386,4 +388,128 @@ test('a book can be deleted only without a timer, local timers included', () => 
     'This timer stop is queued. Reconnect and wait for it to finish before deleting the book.');
   assert.equal(guidance(v2('outcome-unknown')),
     'Check Toggl, stop or delete any timer created there, then clear the unresolved timer before deleting this book.');
+});
+
+test('applyCatalogFill fills missing fields, caps authors with a truncation notice, and preserves entered values', () => {
+  const existingAuthor: Author = {
+    id: 'a-1', name: 'Author One', nameLower: 'author one', alternateNames: [], sortName: 'One', kind: 'person',
+  };
+  const manyAuthors = Array.from({ length: MAX_BOOK_AUTHORS + 2 }, (_, i) => ({
+    authorId: `cat-${i + 1}`,
+    canonicalName: i === 0 ? 'Author One' : `Author ${i + 1}`,
+    sortName: `${i + 1}`,
+    kind: 'person' as const,
+  }));
+  const result = {
+    workId: 'w-1',
+    editionId: 'e-1',
+    confidence: 'exact-edition' as const,
+    reason: 'ISBN match',
+    work: {
+      workId: 'w-1',
+      canonicalTitle: 'Work Title',
+      alternateTitles: [],
+      authorIds: manyAuthors.map((a) => a.authorId),
+      authors: manyAuthors,
+      coverUrl: 'https://covers.example/work.jpg',
+      subjects: ['History'],
+      fiction: false,
+      language: 'no',
+      status: 'active' as const,
+      mergedFrom: [],
+    },
+    edition: {
+      editionId: 'e-1',
+      workId: 'w-1',
+      isbn13: '9780441478125',
+      title: 'Edition Title',
+      publisher: 'Edition Press',
+      publishedDate: '2024',
+      language: 'en',
+      translatorNames: [],
+      format: 'full' as const,
+      suggestedPageCount: 320,
+      coverUrl: 'https://covers.example/edition.jpg',
+    },
+  };
+
+  const blank = applyCatalogFill(
+    { title: '', authorChips: [], pageCount: undefined, metadata: { ...EMPTY_METADATA } },
+    result,
+    [existingAuthor],
+  );
+  assert.equal(blank.title, 'Edition Title');
+  assert.equal(blank.pageCount, 320);
+  assert.equal(blank.authorChips.length, MAX_BOOK_AUTHORS);
+  assert.equal(blank.authorChips[0]?.id, 'a-1');
+  assert.match(blank.truncatedAuthorsMessage ?? '', /first 6 were copied/);
+  assert.deepEqual(blank.metadata, {
+    coverUrl: 'https://covers.example/edition.jpg',
+    publisher: 'Edition Press',
+    publishedDate: '2024',
+    subjects: ['History'],
+    fiction: false,
+    language: 'en',
+  });
+
+  // Already-entered fields and authors are kept untouched, with no truncation notice.
+  const preset = applyCatalogFill(
+    {
+      title: 'My Title',
+      authorChips: [{ id: 'a-1', name: 'Author One' }],
+      pageCount: 250,
+      metadata: { ...EMPTY_METADATA, coverUrl: 'https://mine/c.jpg', fiction: true, language: 'de' },
+    },
+    result,
+    [existingAuthor],
+  );
+  assert.equal(preset.title, 'My Title');
+  assert.equal(preset.pageCount, 250);
+  assert.equal(preset.authorChips.length, 1);
+  assert.equal(preset.truncatedAuthorsMessage, null);
+  assert.equal(preset.metadata.coverUrl, 'https://mine/c.jpg');
+  assert.equal(preset.metadata.fiction, true);
+  assert.equal(preset.metadata.language, 'de');
+});
+
+test('applyIsbnFill returns null when all sources miss and fills missing fields with source fallbacks', () => {
+  const emptyDraft = { title: '', authorChips: [], pageCount: undefined, metadata: { ...EMPTY_METADATA } };
+  assert.equal(applyIsbnFill(emptyDraft, { openLibrary: null, google: null, nb: null }, []), null);
+
+  const filled = applyIsbnFill(
+    emptyDraft,
+    {
+      openLibrary: {
+        title: 'Dune',
+        authorNames: ['Frank Herbert'],
+        pageCount: undefined,
+        coverUrl: 'https://ol.example/m.jpg',
+        publisher: 'Chilton',
+        publishedDate: '1965',
+        subjects: ['Science fiction'],
+        fiction: true,
+        language: '',
+      },
+      google: {
+        title: 'Dune (Google)',
+        authorNames: ['Frank Herbert'],
+        pageCount: 412,
+        coverUrl: 'https://google.example/m.jpg',
+        publisher: 'Ace',
+        publishedDate: '1990',
+        subjects: ['Fiction'],
+        fiction: true,
+        language: 'en',
+      },
+      nb: null,
+    },
+    [],
+  );
+  assert.ok(filled);
+  assert.equal(filled.title, 'Dune');
+  assert.equal(filled.pageCount, 412);
+  assert.equal(filled.authorChips[0]?.name, 'Frank Herbert');
+  assert.equal(filled.metadata.coverUrl, 'https://google.example/m.jpg');
+  assert.equal(filled.metadata.publisher, 'Chilton');
+  assert.equal(filled.metadata.language, 'en');
 });

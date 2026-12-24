@@ -352,14 +352,7 @@ function wireEdition(edition: EditionData): Record<string, unknown> {
   };
 }
 
-// The plan path fails the whole call on a malformed link; the scan hands in
-// its own reporter so one bad book is dropped from the page instead.
-function linkFrom(
-  snapshot: DocumentSnapshot,
-  fail: CatalogDataFail = (message) => {
-    throw new Error(message);
-  },
-): LinkState {
+function linkFrom(snapshot: DocumentSnapshot): LinkState {
   const workId = snapshot.get("workId");
   const editionId = snapshot.get("editionId");
   const matchMethod = snapshot.get("matchMethod");
@@ -370,7 +363,7 @@ function linkFrom(
         (typeof matchMethod !== "string" ||
          !MATCH_METHODS.includes(matchMethod as MatchMethod)) ||
       linkedAt !== undefined && linkedAt !== null && !(linkedAt instanceof Timestamp)) {
-    fail(`Invalid catalog link at ${snapshot.ref.path}.`);
+    throw new Error(`Invalid catalog link at ${snapshot.ref.path}.`);
   }
   return {
     workId: workId ?? null,
@@ -694,8 +687,8 @@ async function externalIndexChanges(
 
 // The edition a book stands for when an admin links it without naming one,
 // minted from the book's own fields with the book's owner as creator. Its
-// id is a digest of the work and the book path — the formula the backfill
-// (book-edition-backfill.ts) uses too — so an apply, a repeated apply and a
+// id is a digest of the work and the book path — matching the completed
+// edition backfill formula — so an apply, a repeated apply and a
 // later relink all name one document: an edition already
 // there is reused, and an ISBN already indexed to the work joins that
 // edition instead. An ISBN indexed to another work is a conflict for the

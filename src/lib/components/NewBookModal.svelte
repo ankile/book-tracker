@@ -3,36 +3,32 @@
   import Input from "$lib/components/Input.svelte";
   import AuthorInput from "$lib/components/AuthorInput.svelte";
   import CatalogMatchPanel from "$lib/components/CatalogMatchPanel.svelte";
+  import NewAuthorDetails from "$lib/components/NewAuthorDetails.svelte";
+  import IsbnMetadataSection from "$lib/components/IsbnMetadataSection.svelte";
 
   import { Database } from "../firebase/db.ts";
   import { user } from "../firebase/auth.ts";
-  import { editableBookAuthorChips, resolveChip, AUTHOR_KINDS } from "../utils/authors.ts";
+  import { editableBookAuthorChips } from "../utils/authors.ts";
   import { normalizeIsbn } from "../utils/isbn.ts";
-  import {
-    EMPTY_METADATA,
-    selectLookupMetadata,
-  } from "../utils/bookMetadata.ts";
-  import { effectiveLanguage, languageLabel } from "../../../shared/language.ts";
-  import { lookupIsbnSources } from "../utils/isbnLookup.ts";
-  import { catalogAddEdition, catalogCreate, lookupIsbn } from "../firebase/functions.ts";
+  import { EMPTY_METADATA } from "../utils/bookMetadata.ts";
+  import { catalogAddEdition, catalogCreate } from "../firebase/functions.ts";
   import { CatalogDraft } from "./catalogDraft.svelte.ts";
   import { completeBookDraft } from "../utils/bookDraft.ts";
   import type { Author, AuthorChip } from "../interfaces/author.ts";
   import type { Book } from "../interfaces/book.ts";
-  import type { BookMetadata, BookLookupResult } from "../interfaces/metadata.ts";
+  import type { BookMetadata } from "../interfaces/metadata.ts";
   import type {
     CatalogSearchResult,
     CatalogSelection,
   } from "../interfaces/catalog.ts";
   import {
+    applyCatalogFill,
+    applyIsbnFill,
     bookDeletionPolicy,
     executeBookWrite,
-    fillMissingItems,
-    fillMissingPageCount,
-    fillMissingText,
-    MAX_BOOK_AUTHORS,
     prepareBookWrite,
   } from "../utils/bookForm.ts";
+  import type { IsbnSources } from "../utils/isbnLookup.ts";
   import { acceptReportedWrite } from "../utils/offlineWrite.ts";
   import { buildCatalogSearchRequest, linkedBooksForWork } from '../utils/catalogClient.ts';
 
@@ -94,7 +90,6 @@
 
   let isEditMode = $derived(!!book);
   let deletionPolicy = $derived(book === null ? null : bookDeletionPolicy(book.activeTimer));
-  let isLookingUp = $state(false);
   let lookupError = $state("");
   let bookWrite = $state({ accepted: false });
   let resolvingAuthors = $state(false);
@@ -194,30 +189,21 @@
   // the choice lives in the draft.
   function selectCatalogResult(result: CatalogSearchResult, touched = true) {
     catalog.select(result, touched, isbn);
-    title = fillMissingText(title, result.edition?.title || result.work.canonicalTitle);
-    const inheritingAuthors = authorChips.length === 0;
-    authorChips = fillMissingItems(
-      authorChips,
-      result.work.authors
-        .slice(0, MAX_BOOK_AUTHORS)
-        .map((author) => resolveChip(author.canonicalName, authorList)),
-    );
-    if (inheritingAuthors && result.work.authors.length > MAX_BOOK_AUTHORS) {
-      catalog.message = `This work has ${result.work.authors.length} catalog authors. The first ${MAX_BOOK_AUTHORS} were copied to your personal book.`;
-    }
-    pageCount = fillMissingPageCount(pageCount, [result.edition?.suggestedPageCount ?? undefined]);
-    metadata = {
-      coverUrl: fillMissingText(metadata.coverUrl, result.edition?.coverUrl || result.work.coverUrl),
-      publisher: fillMissingText(metadata.publisher, result.edition?.publisher ?? ''),
-      publishedDate: fillMissingText(metadata.publishedDate, result.edition?.publishedDate ?? ''),
-      subjects: fillMissingItems(metadata.subjects, result.work.subjects),
-      fiction: metadata.fiction ?? result.work.fiction,
-      // The edition's language where it overrides, else the work's default.
-      language: fillMissingText(
-        metadata.language,
-        effectiveLanguage(result.edition?.language ?? '', result.work.language),
-      ),
-    };
+    const filled = applyCatalogFill({ title, authorChips, pageCount, metadata }, result, authorList);
+    title = filled.title;
+    authorChips = filled.authorChips;
+    pageCount = filled.pageCount;
+    metadata = filled.metadata;
+    if (filled.truncatedAuthorsMessage !== null) catalog.message = filled.truncatedAuthorsMessage;
+  }
+
+  function applyLookupResult(sources: IsbnSources) {
+    const filled = applyIsbnFill({ title, authorChips, pageCount, metadata }, sources, authorList);
+    if (filled === null) return;
+    title = filled.title;
+    authorChips = filled.authorChips;
+    pageCount = filled.pageCount;
+    metadata = filled.metadata;
   }
 
   async function handleSubmit() {
@@ -321,86 +307,11 @@
     }
   }
 
-  async function lookupISBN() {
-    if (!isbn.trim()) {
-      lookupError = "Please enter an ISBN first";
-      return;
-    }
-
-    const normalized = normalizeIsbn(isbn);
-    if (normalized === null) {
-      lookupError = "Not a valid ISBN-10 or ISBN-13 (check digit mismatch?)";
-      return;
-    }
-    // The stored isbn is the normalized ISBN-13 from here on.
-    isbn = normalized;
-
-    isLookingUp = true;
-    lookupError = "";
-
-    try {
-      // The sources have field-specific precedence. Open Library supplies
-      // detailed subjects and bibliographic fields. Google Books supplies
-      // the preferred cover and fiction classification. Nasjonalbiblioteket
-      // fills gaps, especially for Norwegian editions.
-      const {openLibrary, google, nb} = await lookupIsbnSources(normalized, {
-        google: async (isbn13) => (await lookupIsbn({isbn: isbn13})).data,
-      });
-
-      if (openLibrary === null && google === null && nb === null) {
-        lookupError = "No book found for this ISBN";
-        return;
-      }
-
-      // Fill empty form fields from the first source that answered. Keep
-      // anything the user entered or that was already stored on the book.
-      const primary = openLibrary ?? google ?? nb;
-      if (primary === null) throw new Error('Metadata source selection failed.');
-
-      title = fillMissingText(title, primary.title);
-      authorChips = fillMissingItems(
-        authorChips,
-        primary.authorNames
-          .slice(0, MAX_BOOK_AUTHORS)
-          .map((name) => resolveChip(name, authorList)),
-      );
-
-      pageCount = fillMissingPageCount(pageCount, [
-        primary.pageCount,
-        google?.pageCount,
-        nb?.pageCount,
-      ]);
-
-      metadata = selectLookupMetadata(openLibrary, google, nb);
-
-    } catch (error) {
-      lookupError = "Failed to look up ISBN. Please try again.";
-      console.error("ISBN lookup error:", error);
-    } finally {
-      isLookingUp = false;
-    }
-  }
-
 </script>
 
 <style>
   .space {
     height: 1em;
-  }
-
-  .new-author-detail {
-    display: flex;
-    gap: 0.4rem;
-    margin: 0.4rem 2em 0;
-  }
-
-  .new-author-detail .detail-kind {
-    flex: 0 0 auto;
-    width: auto;
-  }
-
-  .new-author-detail input {
-    min-width: 0;
   }
 
   .delete-button {
@@ -431,70 +342,11 @@
     margin-top: 0.4rem;
   }
 
-  .isbn-container {
-    display: flex;
-    gap: 0.5rem;
-    align-items: flex-start;
-  }
-
-  .isbn-input-wrapper {
-    flex: 1;
-  }
-
-  .lookup-button {
-    padding: 0.375rem 0.75rem;
-    background-color: #007bff;
-    color: white;
-    border: none;
-    border-radius: 4px;
-    cursor: pointer;
-    font-size: 0.9rem;
-    white-space: nowrap;
-    height: fit-content;
-    margin-top: 1.6rem;
-  }
-
-  .lookup-button:hover:not(:disabled) {
-    background-color: #0056b3;
-  }
-
-  .lookup-button:disabled {
-    background-color: #6c757d;
-    cursor: not-allowed;
-  }
-
   .lookup-error {
     color: #d9534f;
     font-size: 0.85rem;
     margin-top: 0.25rem;
   }
-
-  .metadata-preview {
-    display: flex;
-    gap: 0.75rem;
-    align-items: flex-start;
-    margin-top: 0.75rem;
-    font-size: 0.85rem;
-    color: #6c757d;
-  }
-
-  .cover-thumb {
-    width: 3.5rem;
-    flex: 0 0 auto;
-    border-radius: 3px;
-  }
-
-  .metadata-text {
-    display: flex;
-    flex-direction: column;
-    gap: 0.15rem;
-    min-width: 0;
-  }
-
-  .fiction-label {
-    font-weight: 600;
-  }
-
 </style>
 
 <ModalCard
@@ -515,48 +367,7 @@
     </div>
   {/if}
 
-  <!-- Each new author gets its parts confirmed at entry: the last-token
-       split is only a prefill, so "Le Guin"-style surnames are fixed in
-       the box, not by a heuristic later. Existing authors need nothing. -->
-  {#each authorChips.filter((c) => c.id === null) as chip (chip)}
-    <div class="new-author-detail">
-      <select
-        class="form-select detail-kind"
-        aria-label={`Kind of new author ${chip.name}`}
-        disabled={resolvingAuthors}
-        bind:value={chip.kind}>
-        {#each AUTHOR_KINDS as kind (kind)}
-          <option value={kind}>{kind}</option>
-        {/each}
-      </select>
-      {#if chip.kind === "person"}
-        <input
-          type="text"
-          class="form-control"
-          placeholder="First name(s)"
-          aria-label={`First name(s) of ${chip.name}`}
-          disabled={resolvingAuthors}
-          bind:value={chip.givenName} />
-        <input
-          type="text"
-          class="form-control"
-          placeholder="Last name"
-          aria-label={`Last name of ${chip.name}`}
-          required
-          disabled={resolvingAuthors}
-          bind:value={chip.familyName} />
-      {:else}
-        <input
-          type="text"
-          class="form-control"
-          placeholder="Name"
-          aria-label={`Name of ${chip.name}`}
-          required
-          disabled={resolvingAuthors}
-          bind:value={chip.name} />
-      {/if}
-    </div>
-  {/each}
+  <NewAuthorDetails bind:chips={authorChips} disabled={resolvingAuthors} />
 
   <div class="space"></div>
 
@@ -590,46 +401,13 @@
 
   <div class="space"></div>
 
-  <div class="isbn-container">
-    <div class="isbn-input-wrapper">
-      <Input label="ISBN number (optional)" inputId="isbn">
-        <input id="isbn" class="form-control" type="text" bind:value={isbn} placeholder="ISBN" />
-      </Input>
-    </div>
-    <button
-      type="button"
-      class="lookup-button"
-      onclick={lookupISBN}
-      disabled={isLookingUp || !isbn.trim()}>
-      {isLookingUp ? 'Looking up...' : 'Look up'}
-    </button>
-  </div>
-
-  {#if lookupError}
-    <div class="lookup-error" role="alert">{lookupError}</div>
-  {/if}
-
-  {#if metadata.coverUrl || metadata.subjects.length > 0}
-    <div class="metadata-preview">
-      {#if metadata.coverUrl}
-        <img class="cover-thumb" src={metadata.coverUrl} alt="Cover of {title}" referrerpolicy="no-referrer" />
-      {/if}
-      <div class="metadata-text">
-        {#if metadata.fiction !== null}
-          <div class="fiction-label">{metadata.fiction ? "Fiction" : "Non-fiction"}</div>
-        {/if}
-        {#if metadata.subjects.length > 0}
-          <div>{metadata.subjects.slice(0, 6).join(" · ")}</div>
-        {/if}
-        {#if metadata.publisher || metadata.publishedDate}
-          <div>{[metadata.publisher, metadata.publishedDate].filter(Boolean).join(", ")}</div>
-        {/if}
-        {#if metadata.language}
-          <div>{languageLabel(metadata.language)}</div>
-        {/if}
-      </div>
-    </div>
-  {/if}
+  <IsbnMetadataSection
+    inputId="isbn"
+    bind:isbn
+    bind:error={lookupError}
+    {title}
+    {metadata}
+    onresult={applyLookupResult} />
 
   <CatalogMatchPanel
     suggestions={catalog.results}

@@ -3,8 +3,8 @@ require("./setup.cts");
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const test: typeof import("node:test").test = require("node:test");
 
-type ConsentSnapshot = import("../src/sharingConsent").ConsentSnapshot;
-const consent: typeof import("../src/sharingConsent") = require("../lib/functions/src/sharingConsent");
+type ConsentSnapshot = import("../../shared/sharingConsent.ts").ConsentSnapshot;
+const consent: typeof import("../../shared/sharingConsent.ts") = require("../lib/shared/sharingConsent");
 
 function snapshot(data: Record<string, unknown> | undefined): ConsentSnapshot {
   return {

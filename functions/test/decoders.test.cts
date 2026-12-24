@@ -9,8 +9,8 @@ interface Runnable {
 }
 interface Deployed {
   booksapi: {lookupisbn: Runnable};
-  toggl: {
-    savetoken: Runnable;
+  timetracking: {
+    connect: Runnable;
   };
 }
 
@@ -20,21 +20,6 @@ const deployed: Deployed = require("../lib/functions/src");
 const authContext = {auth: {uid: "owner", token: {email_verified: true}}};
 
 test("callable request decoders reject malformed and extra fields", () => {
-  assert.deepEqual(decoders.decodeSaveTokenRequest({token: "abc"}), {
-    token: "abc",
-  });
-  assert.throws(
-    () => decoders.decodeSaveTokenRequest({token: "abc", uid: "other"}),
-    /unexpected field "uid"/,
-  );
-  assert.throws(
-    () => decoders.decodeBookCallableRequest({bookId: "book/updates/x"}),
-    /one Firestore document id/,
-  );
-  assert.throws(
-    () => decoders.decodeBookCallableRequest({bookId: "📚".repeat(500)}),
-    /one Firestore document id/,
-  );
   assert.throws(
     () => decoders.decodeIsbnLookupRequest({isbn: "978000000000x"}),
     /checksum-valid ISBN-13/,
@@ -318,38 +303,7 @@ test("public profile and discovery decoders pin their published shapes", () => {
   );
 });
 
-test("stored Toggl configuration and timer books are decoded field by field", () => {
-  assert.deepEqual(decoders.decodeTogglConfig({
-    apiToken: "secret",
-    workspaceId: 12,
-    projectId: 34,
-  }), {
-    apiToken: "secret",
-    workspaceId: 12,
-    projectId: 34,
-  });
-  assert.deepEqual(decoders.decodeBookForTimer({
-    title: "The Book",
-    activeTimer: {entryId: 99, start: "2026-08-24T12:00:00Z"},
-  }), {
-    title: "The Book",
-    activeTimer: {entryId: 99, start: "2026-08-24T12:00:00Z"},
-  });
-  const claimedAt = Timestamp.now();
-  assert.deepEqual(decoders.decodeActiveTimerFromBook({
-    title: null,
-    activeTimer: {
-      state: "starting",
-      operationId: "operation",
-      start: "2026-08-24T12:00:00Z",
-      claimedAt,
-    },
-  }), {
-    state: "starting",
-    operationId: "operation",
-    start: "2026-08-24T12:00:00Z",
-    claimedAt,
-  });
+test("stored timer claims are decoded field by field", () => {
   assert.deepEqual(decoders.decodeTimerClaim({
     version: 1,
     state: "stopping",
@@ -383,21 +337,6 @@ test("stored Toggl configuration and timer books are decoded field by field", ()
     }),
     /operation id/,
   );
-  assert.throws(
-    () => decoders.decodeTogglConfig({
-      apiToken: "secret",
-      workspaceId: "12",
-      projectId: 34,
-    }),
-    /workspace id must be a finite number/,
-  );
-  assert.throws(
-    () => decoders.decodeBookForTimer({
-      title: "The Book",
-      activeTimer: {entryId: "99", start: "not-a-date"},
-    }),
-    /entry id must be a finite number|ISO-8601/,
-  );
   for (const start of [
     "2026-02-30T12:00:00.000Z",
     "2025-02-29T12:00:00Z",
@@ -405,20 +344,14 @@ test("stored Toggl configuration and timer books are decoded field by field", ()
     "2026-01-01T24:00:00Z",
   ]) {
     assert.throws(
-      () => decoders.decodeBookForTimer({
-        title: "The Book",
-        activeTimer: {start},
-      }),
+      () => decoders.decodeStartedTogglEntry({id: 7, start}),
       /ISO-8601/,
     );
   }
   const precise = "2024-02-29T23:59:59.123456789+05:30";
-  assert.deepEqual(decoders.decodeBookForTimer({
-    title: "The Book",
-    activeTimer: {start: precise},
-  }), {
-    title: "The Book",
-    activeTimer: {start: precise},
+  assert.deepEqual(decoders.decodeStartedTogglEntry({id: 7, start: precise}), {
+    id: 7,
+    start: precise,
   });
 });
 
@@ -433,12 +366,7 @@ test("external Toggl and Google responses are runtime checked", () => {
     id: 7,
     start: "2026-08-24T12:00:00+00:00",
   }), {id: 7, start: "2026-08-24T12:00:00+00:00"});
-  assert.equal(decoders.decodeStoppedTogglDuration({duration: 90}), 90);
   assert.equal(decoders.decodeCreatedTogglEntryId({id: 8}), 8);
-  assert.throws(
-    () => decoders.decodeStoppedTogglDuration({duration: "90"}),
-    /finite number/,
-  );
   assert.throws(
     () => decoders.decodeStartedTogglEntry({
       id: 7,
@@ -715,7 +643,6 @@ test("admin issue decoding skips malformed historical rows", () => {
     message: "stuck",
     code: null,
     uid: "owner",
-    detailEmail: null,
   });
   assert.equal(decoders.decodeStoredIssue({
     createdAt: "today",
@@ -739,7 +666,7 @@ test("malformed callable data is rejected before external requests", async (t) =
   });
 
   await assert.rejects(
-    deployed.toggl.savetoken.run({token: ""}, authContext),
+    deployed.timetracking.connect.run({provider: "invalid"}, authContext),
     (error) => hasCode(error, "invalid-argument"),
   );
   await assert.rejects(

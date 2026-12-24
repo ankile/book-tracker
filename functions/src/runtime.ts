@@ -16,8 +16,8 @@ export const PUBLICWEB_RUNTIME_SERVICE_ACCOUNT =
 
 // functions-runtime: roles/datastore.user, roles/firebaseauth.viewer
 // (admin overview lists users), roles/eventarc.eventReceiver plus
-// run.invoker on every Eventarc-fed gen2 service (toggl-syncqueue,
-// deletebookupdates, the three catalog projection triggers), and
+// run.invoker on every Eventarc-fed gen2 service (deletebookupdates,
+// the three catalog projection triggers), and
 // secretAccessor on FUNCTIONS_CONFIG_EXPORT (booksapi). Callables and
 // triggers all need Firestore writes, so they share one identity.
 //

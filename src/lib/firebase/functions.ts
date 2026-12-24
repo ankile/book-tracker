@@ -23,11 +23,6 @@ import type { IssueReport } from '../utils/issueReport.ts';
 import type { AppleNativeRequest, AppleNativeResponse } from './apple.ts';
 import { emulatorPorts } from './emulatorPorts.ts';
 
-export interface TogglConfigResponse {
-  workspaceId: number;
-  projectId: number;
-}
-
 export interface GoogleVolumeInfo {
   title?: string;
   authors?: string[];
@@ -118,8 +113,6 @@ export const INTERACTIVE_TIMEOUT_MS = 10_000;
 export const SWEEP_TIMEOUT_MS = 20_000;
 const interactive = { timeout: INTERACTIVE_TIMEOUT_MS };
 
-export const togglSaveToken = httpsCallable<{ token: string }, TogglConfigResponse>(fns, 'toggl-savetoken');
-export const togglClearToken = httpsCallable<Record<string, never>, { cleared: true }>(fns, 'toggl-cleartoken');
 export const adminOverview = httpsCallable<Record<string, never>, AdminOverview>(fns, 'admin-overview');
 export const lookupIsbn = httpsCallable<{ isbn: string }, { volume: GoogleVolumeInfo | null }>(fns, 'booksapi-lookupisbn', interactive);
 export const registerLiveActivityDevice = httpsCallable<{ deviceId: string }, { secret: string }>(fns, 'liveactivity-registerdevice');

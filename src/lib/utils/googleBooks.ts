@@ -1,16 +1,19 @@
 // Google Books volume parsing. Google supplies the preferred cover and
 // fiction classification during interactive ISBN lookup. Open Library keeps
-// precedence for detailed subjects and bibliographic fields. The historical
-// enrichment migrations still use mergeMetadata below for gap-only writes.
+// precedence for detailed subjects and bibliographic fields.
 //
 // Its value over Open Library is the fiction/non-fiction axis: categories
 // are BISAC top-level headings ("Business & Economics", "Science"), which
 // classify a book even when Open Library's free-form subjects don't.
 import { normalizeLanguageCode } from '../../../shared/language.ts';
-import type { BookLookupResult, BookMetadata, BookMetadataPatch } from '../interfaces/metadata.ts';
-import { METADATA_FIELDS } from './bookMetadata.ts';
-
-export const GOOGLE_BOOKS_URL = 'https://books.googleapis.com/books/v1/volumes';
+import type { BookLookupResult } from '../interfaces/metadata.ts';
+import {
+  optionalPageCount,
+  optionalRecord,
+  optionalString,
+  requireRecord,
+  stringList,
+} from './bookMetadata.ts';
 
 // BISAC top-level headings that are non-fiction. A category outside this
 // list and not matching the fiction test leaves the verdict unknown rather
@@ -29,60 +32,13 @@ const NONFICTION_CATEGORIES = new Set([
   'transportation', 'travel', 'true crime',
 ]);
 
-// Returns the metadata fields Google Books can answer, plus title/authors/
-// pageCount for the modal. Fields it has nothing for come back empty, so a
-// caller can merge without special-casing absence.
-export interface GoogleVolume {
-  title?: string;
-  authors?: string[];
-  publisher?: string;
-  publishedDate?: string;
-  pageCount?: number;
-  categories?: string[];
-  imageLinks?: { thumbnail?: string };
-  language?: string;
-}
-
-type Data = Record<string, unknown>;
-
-function isRecord(value: unknown): value is Data {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function requireRecord(value: unknown): Data {
-  if (!isRecord(value)) {
-    throw new TypeError('Google Books volume must be an object.');
-  }
-  return value;
-}
-
-function optionalRecord(value: unknown): Data | undefined {
-  return isRecord(value) ? value : undefined;
-}
-
-function optionalString(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-function optionalPageCount(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-    ? value
-    : undefined;
-}
-
-function strings(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === 'string')
-    : [];
-}
-
 export function parseGoogleVolume(value: unknown): BookLookupResult {
-  const volume = requireRecord(value);
-  const categories = strings(volume.categories).map((category) => category.trim()).filter((category) => category !== '');
+  const volume = requireRecord(value, 'Google Books volume');
+  const categories = stringList(volume.categories).map((category) => category.trim()).filter((category) => category !== '');
   const imageLinks = optionalRecord(volume.imageLinks);
   return {
     title: optionalString(volume.title) ?? '',
-    authorNames: strings(volume.authors),
+    authorNames: stringList(volume.authors),
     pageCount: optionalPageCount(volume.pageCount),
     // Google serves some thumbnails over http; force https or the browser
     // blocks them as mixed content on the deployed site.
@@ -108,31 +64,4 @@ export function deriveFictionFromCategories(categories: readonly string[]): bool
     if (NONFICTION_CATEGORIES.has(lower.split('/')[0].trim())) sawNonfiction = true;
   }
   return sawNonfiction ? false : null;
-}
-
-// Gap-fill only: an existing non-empty value always wins, because Open
-// Library wrote it and it is the better source for that field. Returns the
-// patch (changed fields only), so an all-empty result means nothing to do.
-export function mergeMetadata(
-  existing: BookMetadata,
-  incoming: BookMetadata,
-): BookMetadataPatch {
-  const patch: BookMetadataPatch = {};
-  for (const field of METADATA_FIELDS) {
-    const current = existing[field];
-    const filled = Array.isArray(current) ? current.length > 0 : current !== '' && current !== null && current !== undefined;
-    if (filled) continue;
-    const next = incoming[field];
-    const hasValue = Array.isArray(next) ? next.length > 0 : next !== '' && next !== null && next !== undefined;
-    if (hasValue) setMetadataField(patch, field, next);
-  }
-  return patch;
-}
-
-function setMetadataField<K extends keyof BookMetadata>(
-  target: BookMetadataPatch,
-  field: K,
-  value: BookMetadata[K],
-): void {
-  target[field] = value;
 }

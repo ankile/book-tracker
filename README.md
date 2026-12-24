@@ -90,11 +90,6 @@ Stored metadata is advisory display data. Firestore Rules allowlist the book
 fields, validate their types and sizes, and restrict writes to the owner.
 Application authorization must never depend on catalog metadata being correct.
 
-Historical enrichment scripts are gap-fill migrations. They use a deliberate
-source order and must follow the review, snapshot, rehearsal, and audit process
-in [MIGRATIONS.md](MIGRATIONS.md). The Goodreads script is a manual historical
-fallback only. It is not part of the live app or a scheduled workflow.
-
 Books without a valid ISBN appear on `/isbns` and can be repaired through the
 normal edit dialog.
 
@@ -117,8 +112,8 @@ page. Reader comparisons on `/books/[workId]` include only records whose owners
 enabled book sharing through a public profile.
 
 The collections, statuses, consent boundary, and admin operations are
-documented in [docs/catalog.md](docs/catalog.md). The migration and rollout
-boundary is in [MIGRATIONS.md](MIGRATIONS.md#shared-catalog-rollout).
+documented in [docs/catalog.md](docs/catalog.md). Migration history and the
+retained legacy-data policy are in [MIGRATIONS.md](MIGRATIONS.md).
 
 ## Requirements
 
@@ -519,7 +514,7 @@ book-tracker/
 │   └── test/                Functions tests
 ├── tests/                   App, rules, migration, PWA, and artifact tests
 ├── docs/architecture/       Sanitized map sources and rendered images
-├── scripts/migrations/      One-time and maintenance migration tools and their planners
+├── scripts/migrations/      Active maintenance and retirement migration tools
 ├── migrate-lib.ts           Target selection and connection helpers for migrations and db-*.ts
 ├── db-audit.ts              Read-only data consistency audit
 ├── db-snapshot.ts           Snapshot tool used before migrations

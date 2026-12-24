@@ -2,7 +2,6 @@ import { cachedReadable } from '../../src/lib/stores/cached-readable.ts';
 
 export const starts = new Map<string, number>();
 export const stops = new Map<string, number>();
-export const codeRoutes: string[] = [];
 export const ADMIN_UID = 'test-operator';
 
 const stores = new Map<string, ReturnType<typeof cachedReadable<string[]>>>();
@@ -27,4 +26,4 @@ export const Database = {
 };
 export const adminCatalogScan = storeFor('admin');
 export const adminOverview = async () => ({ data: {} });
-export const preloadCode = async (route: string) => { codeRoutes.push(route); };
+export const preloadCode = async () => {};

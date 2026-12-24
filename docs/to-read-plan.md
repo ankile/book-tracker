@@ -32,11 +32,9 @@ Storage as built: `users/{uid}/readingPlanEntries/{entryId}` with `kind`, `rank`
 
 Rules for the two collections must be deployed before this client ships; there is no backfill.
 
-## Design and engineering review
+## Design and engineering constraints
 
-[Fable 5.1's detailed review and our assessment](reviews/to-read-fable-5.1.md) cover desktop and mobile layouts, interactions, component reuse, storage, performance, and testing. The review was requested through the Claude CLI against the original plan commit. It is a source review, not evidence from a running implementation.
-
-The constraints below incorporate its verified findings. Of its deferral suggestions, the owner deferred undo and the proportional timeline and kept catalog search; see the decisions section. The review's sample wireframes do not change the rule that currently reading books remain included.
+The constraints below incorporate the September 2026 source review findings. Of its deferral suggestions, the owner deferred undo and the proportional timeline and kept catalog search; see the decisions section. Currently reading books remain included.
 
 ### Visual language and information hierarchy
 

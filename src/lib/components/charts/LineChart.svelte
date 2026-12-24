@@ -19,7 +19,6 @@
     points?: LinePoint[];
     referenceValue?: number | null;
     referenceLabel?: string;
-    plotHeight?: number;
     formatTick?: (value: number) => string;
     ariaLabel: string;
     xLabels?: XLabel[];
@@ -37,7 +36,6 @@
     points = [],
     referenceValue = null,
     referenceLabel = '',
-    plotHeight = 180,
     formatTick = (value) => value.toLocaleString(),
     ariaLabel,
     xLabels = [],
@@ -254,7 +252,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="plot"
-    style="height: {plotHeight}px"
+    style="height: 180px"
     bind:this={plotElement}
     role="img"
     aria-label={ariaLabel}

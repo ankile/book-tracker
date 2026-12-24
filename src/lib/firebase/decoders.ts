@@ -7,7 +7,6 @@ import {
 } from 'firebase/firestore';
 import type {
   Author,
-  AuthorKind,
   AuthorRetirement,
   LegacyEmbeddedAuthor,
 } from '../interfaces/author.ts';
@@ -27,7 +26,7 @@ import type {
 import type { BookMetadata } from '../interfaces/metadata.ts';
 import type { PlanEntry, PlannedAuthor, ReadingPlanSettings } from '../interfaces/readingPlan.ts';
 import type { Profile, ProfileDiscovery, ProfileView } from '../interfaces/profile.ts';
-import type { BookUpdate, ReadingSession } from '../interfaces/reading.ts';
+import type { BookUpdate } from '../interfaces/reading.ts';
 import { isFinished } from '../utils/finished.ts';
 import { orderedZones, type ReadingZone } from '../utils/readingZones.ts';
 
@@ -423,12 +422,6 @@ export function decodeBookUpdate(id: string, value: unknown, path: string): Book
   }
   if (type === 'update') return { ...shared, type };
   return fail(`${path}.type`, 'reading or update');
-}
-
-export function decodeReadingSession(id: string, value: unknown, path: string): ReadingSession {
-  const decoded = decodeBookUpdate(id, value, path);
-  if (decoded.type !== 'reading') fail(path, 'a reading session');
-  return decoded;
 }
 
 function nullablePositiveNumber(value: unknown, context: string): number | null {

@@ -18,7 +18,8 @@ public whoever contributed it; who read what is not.
 | `sharedWorkOwners` | `sha256(workId + "\0" + uid)` | `workId`, `uid`, `updatedAt` |
 
 `titleKeys` and `nameKeys` come from the normalizers in
-`src/lib/utils/catalog.ts`, which the backend and the migration share;
+`shared/catalogIdentity.ts` (re-exported by `src/lib/utils/catalog.ts`), which
+the client, the backend, and `db-audit.ts` share;
 `test-fixtures/catalog-normalization.json` and `test-fixtures/catalog-ids.json`
 pin the normalized text and the derived ids for both packages.
 
@@ -128,10 +129,10 @@ the works and books that predate it (MIGRATIONS.md).
   bounded by the structural caps in `functions/src/catalogLimits.ts`. There
   is no consent or provenance gate: every account's books may seed the
   catalog.
-- **The migration.** `migrate-cross-user-works.ts` builds the catalog from the
-  personal books that already exist and links them. Its ids are deterministic
-  so a re-run creates nothing new. It never deletes: legacy per-user author
-  documents are retained, and tombstoned accounts are skipped entirely.
+- **The historical migration.** `migrate-cross-user-works.ts` (completed
+  2026-09-01, archived at tag `pre-cleanup-20261224-08544ff`) built the
+  initial catalog from existing personal books and linked them without
+  deleting legacy per-user author documents or touching tombstoned accounts.
 - **Admins.** Curation after the fact, never a precondition for creation.
 
 ## Sharing
@@ -141,10 +142,9 @@ linked books feed the reader list of their works unless the account opted
 out. `users/{uid}/settings/bookSharing` (`enabled`, `timeZone`) records the
 opt-out and the reader's time zone; an absent document means on, with day
 boundaries taken in UTC until the client stores a zone (it does so on the
-first visit to /me). One predicate on each side judges it —
-`functions/src/sharingConsent.ts` for the backend, `sharing-consent.ts` for
-the migration and the audit — from the account document and the setting
-alone.
+first visit to /me). One shared predicate judges it —
+`shared/sharingConsent.ts` for both the backend and the audit — from the
+account document and the setting alone.
 
 Who a reader is shown as is a separate question. The public profile the
 account owns (`profileOwners/{uid}` → `profiles/{username}`, public and not
@@ -294,10 +294,10 @@ per-account reading aggregates and the issue log, which only the Admin SDK
 can read. It is one callable, run when the page is opened and never
 prefetched.
 
-## Migration
+## Audit and retention
 
-`migrate-cross-user-works.ts` (planner: `cross-user-work-migration.ts`) creates
-the catalog and links personal books; `db-audit.ts` reports drift before and
-after.
-The rollout order, flags and retention policy are in
-[MIGRATIONS.md](../MIGRATIONS.md#shared-catalog-rollout).
+The initial shared-catalog migration and backfill scripts completed in
+September 2026 and are archived in Git history (`pre-cleanup-20261224-08544ff`).
+`db-audit.ts` verifies catalog integrity ongoing, using the deterministic ID
+helpers in `cross-user-work-migration.ts`. Migration history and the retained
+legacy-data policy are in [MIGRATIONS.md](../MIGRATIONS.md).

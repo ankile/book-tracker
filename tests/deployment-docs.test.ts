@@ -9,7 +9,6 @@ const packageUrl = new URL('../package.json', import.meta.url);
 const functionsPackageUrl = new URL('../functions/package.json', import.meta.url);
 const firebaseRcUrl = new URL('../.firebaserc', import.meta.url);
 const functionsIndexUrl = new URL('../functions/src/index.ts', import.meta.url);
-const progressMigrationUrl = new URL('../scripts/migrations/migrate-reading-progress-sources.ts', import.meta.url);
 const firestoreIndexesUrl = new URL('../firestore.indexes.json', import.meta.url);
 
 function section(source: string, start: string, end: string): string {
@@ -333,16 +332,6 @@ test('every Firebase CLI invocation in the public README pins one version', asyn
   for (const line of invocations) {
     assert.match(line, /firebase-tools@15\.24\.0/, `unpinned Firebase CLI: ${line.trim()}`);
   }
-});
-
-test('the progress migration traverses phantom users and logs its transaction patch', async () => {
-  const migration = await readFile(progressMigrationUrl, 'utf8');
-  assert.match(migration, /collection\('users'\)\.listDocuments\(\)/);
-
-  const transaction = migration.indexOf('const appliedPatch = await db.runTransaction');
-  const appliedLog = migration.indexOf('appliedPatch.currentPageUpdateId', transaction);
-  assert.notEqual(transaction, -1, 'apply mode must return the patch chosen inside the transaction');
-  assert.ok(appliedLog > transaction, 'apply mode must log the transaction-applied patch');
 });
 
 // The new client needs the new rules and indexes, so they go first and the

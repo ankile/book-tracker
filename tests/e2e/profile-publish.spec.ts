@@ -6,26 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { deleteApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { Timestamp, getFirestore } from 'firebase-admin/firestore';
-import { expect, test, type Page } from '@playwright/test';
-
-const PROJECT_ID = 'book-tracker-d8f24';
-const PASSWORD = 'valid-test-password';
-
-function requireLocalEmulators(): void {
-  for (const host of [process.env.FIRESTORE_EMULATOR_HOST, process.env.FIREBASE_AUTH_EMULATOR_HOST]) {
-    if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(host ?? '')) {
-      throw new Error('Profile publishing browser tests require the local Auth and Firestore emulators.');
-    }
-  }
-}
-
-async function login(page: Page, email: string): Promise<void> {
-  await page.goto('/');
-  await page.getByLabel('Email address', { exact: true }).fill(email);
-  await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
-  await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toBeVisible();
-}
+import { expect, test } from '@playwright/test';
+import { E2E_PASSWORD as PASSWORD, E2E_PROJECT_ID as PROJECT_ID, loginAs as login, requireLocalEmulators } from './helpers.ts';
 
 interface PublishedDay {
   day: string;

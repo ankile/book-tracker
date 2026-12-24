@@ -975,13 +975,13 @@ service cloud.firestore {
       let before = resource.data.get('activeTimer', null);
       let after = request.resource.data.get('activeTimer', null);
       return before == after
-             || validChangedBookTimerTransition(userId, bookId, before, after);
+             || validChangedBookTimerTransition(userId, bookId);
     }
 
     // Every timer write goes through the v2 lifecycle: its claim names the
     // acknowledgement whose create rule validates the whole transition.
     // The v1 timer functions and their writers are retired.
-    function validChangedBookTimerTransition(userId, bookId, before, after) {
+    function validChangedBookTimerTransition(userId, bookId) {
       let afterClaim = getAfter(/databases/$(database)/documents/users/$(userId)/timerLifecycle/current).data;
       return afterClaim.get("version", 1) == 2
              && v2BookTransition(userId, bookId, afterClaim);

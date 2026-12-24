@@ -259,17 +259,6 @@
   border-color: #27575c;
 }
 
-.admin-console button.danger {
-  color: white;
-  background: #a8323d;
-  border-color: #a8323d;
-}
-
-.admin-console button.danger:hover:not(:disabled) {
-  background: var(--bad);
-  border-color: var(--bad);
-}
-
 .admin-console input:not([type='checkbox']),
 .admin-console select,
 .admin-console textarea {
@@ -558,17 +547,6 @@
 
 .admin-console .card > p.empty {
   max-width: none;
-}
-
-.admin-console .section-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.6rem 1rem;
-}
-
-.admin-console .section-head h2 {
-  flex: 1 1 auto;
 }
 
 .admin-console .empty {

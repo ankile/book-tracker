@@ -3,9 +3,7 @@ import { deleteApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { Timestamp, getFirestore } from 'firebase-admin/firestore';
 import { expect, test, type Page, type Route } from '@playwright/test';
-
-const PROJECT_ID = 'book-tracker-d8f24';
-const TEST_PASSWORD = 'valid-test-password';
+import { E2E_PASSWORD as TEST_PASSWORD, E2E_PROJECT_ID as PROJECT_ID, loginAs } from './helpers.ts';
 // Auth restores a persisted session by re-reading the account
 // (accounts:lookup); on a weak link that call alone can take Auth's 30 s
 // timeout. Holding it here is the slow network.
@@ -55,10 +53,7 @@ async function seedReader(suffix: string) {
 }
 
 async function signIn(page: Page, email: string, title: string) {
-  await page.goto('/');
-  await page.getByLabel('Email address', { exact: true }).fill(email);
-  await page.getByLabel('Password', { exact: true }).fill(TEST_PASSWORD);
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
+  await loginAs(page, email, { waitForNav: false });
   await expect(page.getByText(title, { exact: true })).toBeVisible();
 }
 
