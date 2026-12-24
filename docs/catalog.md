@@ -18,7 +18,8 @@ public whoever contributed it; who read what is not.
 | `sharedWorkOwners` | `sha256(workId + "\0" + uid)` | `workId`, `uid`, `updatedAt` |
 
 `titleKeys` and `nameKeys` come from the normalizers in
-`src/lib/utils/catalog.ts`, which the backend and the migration share;
+`shared/catalogIdentity.ts` (re-exported by `src/lib/utils/catalog.ts`), which
+the client, the backend, and `db-audit.ts` share;
 `test-fixtures/catalog-normalization.json` and `test-fixtures/catalog-ids.json`
 pin the normalized text and the derived ids for both packages.
 
