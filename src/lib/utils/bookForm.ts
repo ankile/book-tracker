@@ -1,8 +1,12 @@
-import type { AuthorChip } from '../interfaces/author.ts';
+import { effectiveLanguage } from '../../../shared/language.ts';
+import type { Author, AuthorChip } from '../interfaces/author.ts';
 import type { Book } from '../interfaces/book.ts';
-import type { CatalogSelection } from '../interfaces/catalog.ts';
+import type { CatalogSearchResult, CatalogSelection } from '../interfaces/catalog.ts';
 import type { BookMetadata } from '../interfaces/metadata.ts';
+import { resolveChip } from './authors.ts';
+import { selectLookupMetadata } from './bookMetadata.ts';
 import { normalizeIsbn } from './isbn.ts';
+import type { IsbnSources } from './isbnLookup.ts';
 import { validateBookPages, validateBookTitle } from './validation.ts';
 
 interface BookWriteBase {
@@ -204,4 +208,67 @@ export function executeBookWrite(writer: BookWriter, write: PreparedBookWrite): 
   return write.kind === 'add'
     ? writer.addBook(write.input)
     : writer.updateBook(write.input);
+}
+
+export interface BookDraftValues {
+  title: string;
+  authorChips: AuthorChip[];
+  pageCount: number | null | undefined;
+  metadata: BookMetadata;
+}
+
+export function applyCatalogFill(
+  current: BookDraftValues,
+  result: CatalogSearchResult,
+  authorList: readonly Author[],
+): BookDraftValues & { truncatedAuthorsMessage: string | null } {
+  const inheritingAuthors = current.authorChips.length === 0;
+  return {
+    title: fillMissingText(current.title, result.edition?.title || result.work.canonicalTitle),
+    authorChips: fillMissingItems(
+      current.authorChips,
+      result.work.authors
+        .slice(0, MAX_BOOK_AUTHORS)
+        .map((author) => resolveChip(author.canonicalName, authorList)),
+    ),
+    truncatedAuthorsMessage: inheritingAuthors && result.work.authors.length > MAX_BOOK_AUTHORS
+      ? `This work has ${result.work.authors.length} catalog authors. The first ${MAX_BOOK_AUTHORS} were copied to your personal book.`
+      : null,
+    pageCount: fillMissingPageCount(current.pageCount, [result.edition?.suggestedPageCount ?? undefined]),
+    metadata: {
+      coverUrl: fillMissingText(current.metadata.coverUrl, result.edition?.coverUrl || result.work.coverUrl),
+      publisher: fillMissingText(current.metadata.publisher, result.edition?.publisher ?? ''),
+      publishedDate: fillMissingText(current.metadata.publishedDate, result.edition?.publishedDate ?? ''),
+      subjects: fillMissingItems(current.metadata.subjects, result.work.subjects),
+      fiction: current.metadata.fiction ?? result.work.fiction,
+      language: fillMissingText(
+        current.metadata.language,
+        effectiveLanguage(result.edition?.language ?? '', result.work.language),
+      ),
+    },
+  };
+}
+
+export function applyIsbnFill(
+  current: BookDraftValues,
+  sources: IsbnSources,
+  authorList: readonly Author[],
+): BookDraftValues | null {
+  const primary = sources.openLibrary ?? sources.google ?? sources.nb;
+  if (primary === null) return null;
+  return {
+    title: fillMissingText(current.title, primary.title),
+    authorChips: fillMissingItems(
+      current.authorChips,
+      primary.authorNames
+        .slice(0, MAX_BOOK_AUTHORS)
+        .map((name) => resolveChip(name, authorList)),
+    ),
+    pageCount: fillMissingPageCount(current.pageCount, [
+      primary.pageCount,
+      sources.google?.pageCount,
+      sources.nb?.pageCount,
+    ]),
+    metadata: selectLookupMetadata(sources.openLibrary, sources.google, sources.nb),
+  };
 }

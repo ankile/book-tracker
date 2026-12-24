@@ -49,7 +49,7 @@ import {
   normalizeCatalogAuthorName,
   normalizeCatalogTitle,
 } from '../../src/lib/utils/catalog.ts'
-import { sharingConsentIsValid } from '../../sharing-consent.ts'
+import { sharingConsentIsValid } from '../../shared/sharingConsent.ts'
 
 type CatalogDoc = Record<string, unknown>
 type ExistingCatalog = {

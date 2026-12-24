@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { DocumentSnapshot, Firestore, Transaction } from 'firebase-admin/firestore'
 import { normalizeCatalogAuthorName, normalizeCatalogTitle } from './src/lib/utils/catalog.ts'
 import { normalizeIsbn } from './src/lib/utils/isbn.ts'
-import { sharingConsentIsValid } from './sharing-consent.ts'
+import { sharingConsentIsValid } from './shared/sharingConsent.ts'
 
 // The operator's copy wins a spelling or metadata disagreement between two
 // users' copies of the same book (seedPriority 0 against 1).

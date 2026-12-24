@@ -23,10 +23,9 @@ import {
   deterministicTitleIndexId,
 } from './cross-user-work-migration.ts';
 import {
-  SHARING_SETTING_KEYS,
   sharingConsentIsValid,
   validTimeZone,
-} from './sharing-consent.ts';
+} from './shared/sharingConsent.ts';
 import {
   catalogTitleKeys,
   normalizeCatalogAuthorName,
@@ -653,7 +652,12 @@ let catalogLinkedBookCount = 0;
 let bookSharingSettingCount = 0;
 const consentedSharingUsers = new Set<string>();
 
-// The backend judges consent with sharing-consent.ts; the audit adds one
+// The keys a bookSharing setting document may carry. The backend does not
+// check them (an extra key cannot forge consent), so this is an audit-only
+// shape assertion, not part of shared/sharingConsent.ts.
+const SHARING_SETTING_KEYS = ['createdAt', 'enabled', 'timeZone', 'updatedAt'] as const;
+
+// The backend judges consent with shared/sharingConsent.ts; the audit adds one
 // assertion the backend deliberately does not make, that the setting
 // document carries exactly its four keys, a boolean enabled, a valid time
 // zone and both timestamps. A row that fails the shape is reported once

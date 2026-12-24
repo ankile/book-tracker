@@ -8,7 +8,14 @@
 // classify a book even when Open Library's free-form subjects don't.
 import { normalizeLanguageCode } from '../../../shared/language.ts';
 import type { BookLookupResult, BookMetadata, BookMetadataPatch } from '../interfaces/metadata.ts';
-import { METADATA_FIELDS } from './bookMetadata.ts';
+import {
+  METADATA_FIELDS,
+  optionalPageCount,
+  optionalRecord,
+  optionalString,
+  requireRecord,
+  stringList,
+} from './bookMetadata.ts';
 
 export const GOOGLE_BOOKS_URL = 'https://books.googleapis.com/books/v1/volumes';
 
@@ -29,46 +36,13 @@ const NONFICTION_CATEGORIES = new Set([
   'transportation', 'travel', 'true crime',
 ]);
 
-type Data = Record<string, unknown>;
-
-function isRecord(value: unknown): value is Data {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function requireRecord(value: unknown): Data {
-  if (!isRecord(value)) {
-    throw new TypeError('Google Books volume must be an object.');
-  }
-  return value;
-}
-
-function optionalRecord(value: unknown): Data | undefined {
-  return isRecord(value) ? value : undefined;
-}
-
-function optionalString(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-function optionalPageCount(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-    ? value
-    : undefined;
-}
-
-function strings(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === 'string')
-    : [];
-}
-
 export function parseGoogleVolume(value: unknown): BookLookupResult {
-  const volume = requireRecord(value);
-  const categories = strings(volume.categories).map((category) => category.trim()).filter((category) => category !== '');
+  const volume = requireRecord(value, 'Google Books volume');
+  const categories = stringList(volume.categories).map((category) => category.trim()).filter((category) => category !== '');
   const imageLinks = optionalRecord(volume.imageLinks);
   return {
     title: optionalString(volume.title) ?? '',
-    authorNames: strings(volume.authors),
+    authorNames: stringList(volume.authors),
     pageCount: optionalPageCount(volume.pageCount),
     // Google serves some thumbnails over http; force https or the browser
     // blocks them as mixed content on the deployed site.

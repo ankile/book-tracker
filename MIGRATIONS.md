@@ -40,7 +40,8 @@ requires both flags and an interactive confirmation.
 The operational tools (audit, snapshot, restore, `migrate-lib.ts`) and the
 planners the audit shares (`cross-user-work-migration.ts`,
 `reading-progress-source-migration.ts`, `timer-claim-migration.ts`,
-`sharing-consent.ts`, `rules-shape.ts`) stay at the repository root. Every
+`rules-shape.ts`) stay at the repository root (sharing consent lives in
+`shared/sharingConsent.ts`). Every
 one-off migration and its own planner lives under `scripts/migrations/`, and
 every command below runs from the repository root, so the scripts' local
 caches and snapshots land in the root's ignored files.

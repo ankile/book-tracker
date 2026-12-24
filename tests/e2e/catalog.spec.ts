@@ -3,10 +3,9 @@ import { deleteApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { Timestamp, getFirestore } from 'firebase-admin/firestore';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { E2E_PASSWORD as PASSWORD, E2E_PROJECT_ID as PROJECT_ID, loginAs, requireLocalEmulators } from './helpers.ts';
 
-const PROJECT_ID = 'book-tracker-d8f24';
 const ADMIN_UID = '1Cf0CaNfgnVSvTrF5dYjzRd9Xri2';
-const PASSWORD = 'valid-test-password';
 
 function sharedWorkOwnerId(workId: string, uid: string): string {
   return createHash('sha256').update(`${workId}\0${uid}`).digest('hex');
@@ -41,22 +40,7 @@ async function waitForBookByTitle(
   throw new Error(`users/${uid}/books did not gain exactly one ${title} row.`);
 }
 
-function requireLocalEmulators(): void {
-  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
-    throw new Error('Catalog browser tests require the local Firestore emulator.');
-  }
-  if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '')) {
-    throw new Error('Catalog browser tests require the local Auth emulator.');
-  }
-}
-
-async function login(page: Page, email: string): Promise<void> {
-  await page.goto('/');
-  await page.getByLabel('Email address', {exact: true}).fill(email);
-  await page.getByLabel('Password', {exact: true}).fill(PASSWORD);
-  await page.getByRole('button', {name: 'Log in', exact: true}).click();
-  await expect(page.getByRole('navigation', {name: 'Primary navigation'})).toBeVisible();
-}
+const login = (page: Page, email: string) => loginAs(page, email);
 
 async function chooseExistingAuthor(page: Page, name: string): Promise<void> {
   await page.getByLabel('Author', {exact: true}).fill(name);

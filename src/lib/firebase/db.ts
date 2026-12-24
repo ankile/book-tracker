@@ -973,38 +973,46 @@ class Database {
     await batch.commit();
   }
 
-  // Books reference authors by id only; names live in the shared catalog and
-  // are joined client-side (bookAuthors). updateBook also deletes the
-  // legacy author/authors fields, so their presence on any doc proves an
-  // old client wrote it last — the invariant the legacy-wins read rule
-  // and the migration re-run policy both stand on.
-  static addBook({ userId, authorChips, title, pageCount, currentPage, isbn, metadata, catalogLink }: AddBookInput): Promise<void> {
-    const authorIds = storedAuthorIds(authorChips);
-    const batch = writeBatch(db);
-    const ownerRef = doc(db, 'users', userId);
-    const bookRef = doc(collection(db, 'users', userId, 'books'));
-
-    batch.set(bookRef, {
-      authorIds,
+  // Shared payload for addBook and startPlannedEntry (explicitly whitelisting
+  // metadata fields so a PlannedEntry never leaks plan-only keys into books).
+  private static initialBookDocument({
+    userId, authorChips, title, pageCount, currentPage, isbn, metadata, catalogLink,
+  }: AddBookInput) {
+    const now = Timestamp.now();
+    const finished = isFinished(currentPage, pageCount);
+    return {
+      authorIds: storedAuthorIds(authorChips),
       currentPage,
       currentPageUpdateId: null,
-      finished: isFinished(currentPage, pageCount),
-      finishedAt: isFinished(currentPage, pageCount) ? Timestamp.now() : null,
+      finished,
+      finishedAt: finished ? now : null,
       lastReadAt: null,
-      owner: ownerRef,
+      owner: doc(db, 'users', userId),
       pageCount,
       pagesRead: 0,
       timeRead: 0,
       title,
       isbn,
       ...catalogLinkFields(catalogLink),
-      // ISBN-derived metadata (utils/bookMetadata.ts shape), defaults when
-      // the caller never looked the ISBN up.
-      ...metadata,
-      updatedAt: Timestamp.now(),
-      createdAt: Timestamp.now(),
-    });
+      coverUrl: metadata.coverUrl,
+      publisher: metadata.publisher,
+      publishedDate: metadata.publishedDate,
+      subjects: metadata.subjects,
+      fiction: metadata.fiction,
+      language: metadata.language,
+      updatedAt: now,
+      createdAt: now,
+    };
+  }
 
+  // Books reference authors by id only; names live in the shared catalog and
+  // are joined client-side (bookAuthors). updateBook also deletes the
+  // legacy author/authors fields, so their presence on any doc proves an
+  // old client wrote it last — the invariant the legacy-wins read rule
+  // and the migration re-run policy both stand on.
+  static addBook(input: AddBookInput): Promise<void> {
+    const batch = writeBatch(db);
+    batch.set(doc(collection(db, 'users', input.userId, 'books')), Database.initialBookDocument(input));
     return batch.commit();
   }
 
@@ -1316,32 +1324,10 @@ class Database {
   // conversion only while the same batch creates the book, so a repeated
   // submission cannot mint a second book or reset progress.
   static startPlannedEntry({ userId, entry, authorChips, pageCount, currentPage }: StartPlannedEntryInput): Promise<void> {
-    const authorIds = storedAuthorIds(authorChips);
     const batch = writeBatch(db);
-    const ownerRef = doc(db, 'users', userId);
-    batch.set(doc(db, 'users', userId, 'books', entry.id), {
-      authorIds,
-      currentPage,
-      currentPageUpdateId: null,
-      finished: isFinished(currentPage, pageCount),
-      finishedAt: isFinished(currentPage, pageCount) ? Timestamp.now() : null,
-      lastReadAt: null,
-      owner: ownerRef,
-      pageCount,
-      pagesRead: 0,
-      timeRead: 0,
-      title: entry.title,
-      isbn: entry.isbn,
-      ...catalogLinkFields(entry.catalogLink),
-      coverUrl: entry.coverUrl,
-      publisher: entry.publisher,
-      publishedDate: entry.publishedDate,
-      subjects: entry.subjects,
-      fiction: entry.fiction,
-      language: entry.language,
-      updatedAt: Timestamp.now(),
-      createdAt: Timestamp.now(),
-    });
+    batch.set(doc(db, 'users', userId, 'books', entry.id), Database.initialBookDocument({
+      userId, authorChips, title: entry.title, pageCount, currentPage, isbn: entry.isbn, metadata: entry, catalogLink: entry.catalogLink,
+    }));
     batch.update(doc(db, 'users', userId, 'readingPlanEntries', entry.id), {
       kind: 'book',
       updatedAt: Timestamp.now(),

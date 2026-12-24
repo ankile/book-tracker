@@ -8,9 +8,8 @@ import { deleteApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { Timestamp, getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { expect, test, type Page } from '@playwright/test';
+import { E2E_PASSWORD as PASSWORD, E2E_PROJECT_ID as PROJECT_ID, loginAs as login, requireLocalEmulators } from './helpers.ts';
 
-const PROJECT_ID = 'book-tracker-d8f24';
-const PASSWORD = 'valid-test-password';
 // Twenty-five hours apart: no instant falls on the same date in both.
 const HOME = 'Pacific/Pago_Pago';
 const BROWSER = 'Pacific/Kiritimati';
@@ -18,22 +17,6 @@ const BROWSER = 'Pacific/Kiritimati';
 const READ_AT_HOME = new Date('2026-06-10T20:00:00Z');
 
 test.use({ timezoneId: BROWSER });
-
-function requireLocalEmulators(): void {
-  for (const host of [process.env.FIRESTORE_EMULATOR_HOST, process.env.FIREBASE_AUTH_EMULATOR_HOST]) {
-    if (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(host ?? '')) {
-      throw new Error('Reading zone browser tests require the local Auth and Firestore emulators.');
-    }
-  }
-}
-
-async function login(page: Page, email: string): Promise<void> {
-  await page.goto('/');
-  await page.getByLabel('Email address', { exact: true }).fill(email);
-  await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
-  await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toBeVisible();
-}
 
 async function logSession(page: Page, title: string, minutes: string, toPage: string): Promise<void> {
   await page.getByRole('button', { name: `Add a reading session for ${title}`, exact: true }).first().click();

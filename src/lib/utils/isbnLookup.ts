@@ -1,5 +1,5 @@
 import type { BookLookupResult } from '../interfaces/metadata.ts';
-import { parseOpenLibraryBook } from './bookMetadata.ts';
+import { optionalRecord, parseOpenLibraryBook, requireRecord } from './bookMetadata.ts';
 import { parseGoogleVolume } from './googleBooks.ts';
 import {
   extractModsCoverUrl,
@@ -33,19 +33,6 @@ export interface IsbnSources {
 export interface IsbnLookupDeps {
   google: (isbn13: string) => Promise<{ volume: unknown }>;
   fetch?: typeof fetch;
-}
-
-type Data = Record<string, unknown>;
-
-function requireRecord(value: unknown, context: string): Data {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError(`${context} must be an object.`);
-  }
-  return value as Data;
-}
-
-function optionalRecord(value: unknown): Data | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Data) : undefined;
 }
 
 // The per-source fetchers throw on anything unexpected; lookupIsbnSources

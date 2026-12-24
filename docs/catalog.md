@@ -141,10 +141,9 @@ linked books feed the reader list of their works unless the account opted
 out. `users/{uid}/settings/bookSharing` (`enabled`, `timeZone`) records the
 opt-out and the reader's time zone; an absent document means on, with day
 boundaries taken in UTC until the client stores a zone (it does so on the
-first visit to /me). One predicate on each side judges it —
-`functions/src/sharingConsent.ts` for the backend, `sharing-consent.ts` for
-the migration and the audit — from the account document and the setting
-alone.
+first visit to /me). One shared predicate judges it —
+`shared/sharingConsent.ts` for both the backend and the audit — from the
+account document and the setting alone.
 
 Who a reader is shown as is a separate question. The public profile the
 account owns (`profileOwners/{uid}` → `profiles/{username}`, public and not

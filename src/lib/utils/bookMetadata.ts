@@ -33,31 +33,37 @@ const GENERIC_SUBJECTS = new Set([
   'non fiction',
 ]);
 
-type Data = Record<string, unknown>;
+export type Data = Record<string, unknown>;
 
-function isRecord(value: unknown): value is Data {
+export function isRecord(value: unknown): value is Data {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function requireRecord(value: unknown, source: string): Data {
+export function requireRecord(value: unknown, source: string): Data {
   if (!isRecord(value)) {
     throw new TypeError(`${source} must be an object.`);
   }
   return value;
 }
 
-function optionalRecord(value: unknown): Data | undefined {
+export function optionalRecord(value: unknown): Data | undefined {
   return isRecord(value) ? value : undefined;
 }
 
-function optionalString(value: unknown): string | undefined {
+export function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-function optionalPageCount(value: unknown): number | undefined {
+export function optionalPageCount(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? value
     : undefined;
+}
+
+export function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
 }
 
 function namedEntries(value: unknown): string[] {
